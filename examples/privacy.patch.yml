@@ -11,6 +11,8 @@
   disabled: true
 - id: plugin-package-inventory-deepseek  # your installed plugin list inside official DeepSeek API requests
   disabled: true
+- id: deepseek-llm-api-extensions   # the registry that adds dsh_* fields to DeepSeek API requests; scarletkc/dsh-no-telemetry
+  disabled: true                    # disables it too and reports model requests still work (DSH 0.2.2-rc.5)
 - id: session-telemetry-otel          # session telemetry (feedback uploads)
   disabled: true
 - id: desktop-product-telemetry       # product telemetry

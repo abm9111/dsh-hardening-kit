@@ -78,8 +78,8 @@ Then start DSH through the launcher and audit the result:
     node lib/bin/harden-check.js --dsh "$(command -v dsh)" --profile web
 
 `harden-check` exits 1 on any FAIL. A stock DSH `web` profile reports 7 failures (no guard, four senders, two
-DeepSeek request fields). With the plugin mounted and `examples/privacy.patch.yml` merged, the senders pass;
-the DeepSeek request-field check still fails while a DeepSeek API route is enabled (see Limits).
+DeepSeek request fields). `examples/privacy.patch.yml` clears the six sender and request-field failures; mounting the
+plugin clears the seventh.
 
 To run DSH web as a macOS LaunchAgent under the launcher, see `examples/macos-launchagent/guard-launchagent.sh`
 (`--dry-run` first; it backs the plist up, verifies the guarded start and restores on failure).
@@ -93,9 +93,10 @@ To run DSH web as a macOS LaunchAgent under the launcher, see `examples/macos-la
 - `web_search` queries go to the search provider without asking, and a short value can leave in a short URL. Rule 3
   stops bulk data in one request.
 - Tool results are not redacted. A secret already inside the workspace reaches the model if a tool reads it.
-- Requests to DeepSeek's own API carry `x-deepseek-harness-user-id` and `-session-id` headers and, through
-  `deepseek-llm-api-extensions`, extra `dsh_*` body fields. No profile row turns the headers off. If you do not use
-  DeepSeek's API, disable its routes (`llm-deepseek`, `llm-deepseek-account`).
+- Requests to DeepSeek's own API carry `x-deepseek-harness-user-id` and `-session-id` headers. No profile row turns
+  them off; `harden-check` warns while a DeepSeek route is enabled. Strip them with the fetch guard in
+  [scarletkc/dsh-no-telemetry](https://github.com/scarletkc/dsh-no-telemetry), or, if you do not use DeepSeek's API,
+  disable its routes (`llm-deepseek`, `llm-deepseek-account`).
 - Started without `dsh-guarded`, a plugin that fails to import leaves DSH running unguarded (DSH only logs
   `did not activate`). Use the launcher, or run `harden-check` after every start.
 - `dsh-guarded` cannot stop a one-shot headless task from starting; its preflight covers a missing, disabled or broken
@@ -122,9 +123,16 @@ Other DSH plugins cover parts of this, some of it better. Read them before choos
 
 | Project | What it has that this kit does not |
 |---|---|
+| [kenryu42/cc-safety-net](https://github.com/kenryu42/cc-safety-net) | Deep shell-command analysis, user rule files and a `doctor` command, across several agents. On DSH it uses one `tools.guard` layer, resolves real paths and the session folder, and fails closed. Use it beside this kit for commands. |
 | [devtdq1701/dsh-secret-guard](https://github.com/devtdq1701/dsh-secret-guard) | Tool-result redaction with taint tracking, a shell deny list, and a private-address block for `web_fetch` (this kit asks instead). It also resolves real paths and the session folder. |
 | [FM112/dsh-secret-guard](https://github.com/FM112/dsh-secret-guard) | Redaction of 14 token formats in tool results |
 | [JohnXu22786/secret-guard](https://github.com/JohnXu22786/secret-guard) | Redaction, a JSONL audit journal, hot-reloaded rules, 77 tests in CI |
+| [scarletkc/dsh-no-telemetry](https://github.com/scarletkc/dsh-no-telemetry) | The telemetry rows plus a fetch guard that strips DeepSeek's identity headers and `dsh_*` body fields and blocks the telemetry host, with a packet-capture verify script (Windows-tested). It pairs well with this kit. |
+| [lxzy-7/dsh-plugin-guard](https://github.com/lxzy-7/dsh-plugin-guard) | Snapshots before plugin changes and a boot launcher that rolls back and retries when DSH web stops answering |
+| [kipozannaki/DSH-PDR-Plugin](https://github.com/kipozannaki/DSH-PDR-Plugin) | A runtime monitor that attributes file, process and network calls to the plugin that made them |
+
+Also read: [PerryLink/dsh-defend](https://github.com/PerryLink/dsh-defend) (scans tool results for secrets and injection) and
+[SparkShieldLab/deepseek-harness-security-guard](https://github.com/SparkShieldLab/deepseek-harness-security-guard) (blocks injection found in results).
 
 What this kit adds: a third enforcement layer on `tools/execute`, each layer proven alone against a real DSH, a
 startup self-test through DSH's own guard registry, a heartbeat, a launcher that refuses an unguarded start, a profile
