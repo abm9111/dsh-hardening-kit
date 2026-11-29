@@ -1,0 +1,143 @@
+# dsh-hardening-kit
+
+Fail-closed hardening for [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (DSH):
+
+- a **plugin** that keeps the model's file tools out of credential stores and other agents' transcripts, and makes
+  `web_fetch` ask before a URL that can carry data leaves;
+- **`dsh-guarded`**, a launcher that refuses to start DSH unless the plugin loads and reports active;
+- **`harden-check`**, an audit of a DSH profile: guard, telemetry senders, risky rows, default permissions, a
+  planted-key canary in a throwaway DSH, the live guard's heartbeat, and loopback-only listeners;
+- **`examples/privacy.patch.yml`**, profile rows that turn DSH's uploads and telemetry off and start new sessions in
+  `workspace-write`.
+
+Status: draft, tested on DSH 0.2.1-rc.5 on macOS. Not published to npm.
+
+## Why
+
+Two shipped behaviours make a read-then-send path for a prompt-injected session:
+
+- DSH's file tools (`read`, `read_image`, `write`, `edit`, `grep`, `glob`) run inside the Host process.
+  `dsh-fs-sandbox` confines writes "while preserving the local filesystem's read behavior" (its README), and DSH's
+  process sandbox applies to commands, not to these tools. In every permission mode the model can read `~/.ssh`,
+  `~/.aws` or another agent's session files.
+- `web_fetch` needs no approval. The `dsh-tool-web` README: "a model can send data to a public URL. Deployments that
+  need per-call confirmation must add a `tools/pre-execute` policy or disable fetch."
+
+`tests-integration/e2e.test.ts` shows the read half on a real DSH: without the plugin, a scripted model is shown a
+planted key; with it, the same script is refused three ways and an ordinary read still works.
+
+## What the plugin does
+
+1. Refuses credential stores, agent transcripts and shell histories (`src/paths.ts`) and values files (`.env`,
+   `.env.*`, `*.local.md`; `.env.example` and similar are allowed) to the file tools, in every mode. Paths are
+   compared at their real location: a symlink into a store is refused, a relative path is resolved against the
+   session's working folder, and a search may not start at or above a store.
+2. Refuses a command that spells a refused path in its home form (`~/.ssh`, `$HOME/.aws`, the absolute path). This is
+   a text tripwire, not a sandbox.
+3. Makes `web_fetch` ask when the URL can carry data: longer than 400 characters, a query string longer than 160, an
+   unbroken run of more than 63 characters, or embedded credentials.
+
+It enforces on three DSH hooks, each fail closed and each proven alone against a real DSH: a prepended
+`tools/pre-execute` listener (it can ask), the monotonic `tools.guard()`, and a `tools/execute` wrapper that checks
+again at the last step before the tool body. One hook changing upstream does not open the policy.
+
+## Guarding the guard
+
+A plugin that silently fails to load protects nothing, and DSH ships several pre-releases a week.
+
+| Failure | What catches it | Result |
+|---|---|---|
+| The plugin file is missing, does not import, or its row is off | `dsh-guarded` preflight, before DSH starts | DSH is not started (exit 78) |
+| DSH reports the row "did not activate", or it never says `active` | `dsh-guarded` boot watch (30 s) | DSH is stopped (exit 78) |
+| A service it needs was renamed and never arrives | deadline inside the plugin (`armTimeoutMs`, 15 s) | hard failure: the process exits |
+| A hook no longer registers | each layer registers on its own; one left is enough | `DEGRADED` in the log and status file |
+| No hook registers at all | count of mounted layers | hard failure: the process exits |
+| The registry stops consulting guards | startup self-test: DSH's own guard registry is asked about a credential path | degraded, or hard failure when no other layer is up |
+| A tool runs without having passed the gate | the execute wrapper checks every call again and compares call ids | the call is still refused; `DEGRADED` recorded |
+| A new DSH release breaks any of this | `.github/workflows/upstream.yml`: daily unit and real-DSH suites against the `latest`, `next` and `alpha` channels | red build before you upgrade |
+
+Hard failures exit with code 78 (`onFailure: exit`, the default). The running plugin writes a heartbeat to
+`<DSH home>/hardening-kit/status.json` (state, layers, self-test, degraded, counts).
+
+## Install (from a checkout)
+
+Requires Node 26.
+
+    git clone <this repo> && cd dsh-hardening-kit
+    npm ci && npm run check
+
+Mount the build by path in your profile, `~/.dsh/profiles/<profile>/cordis.patch.yml`:
+
+    - insert:
+        - id: dsh-hardening-kit
+          name: '/absolute/path/to/dsh-hardening-kit/lib/index.js'
+
+Then start DSH through the launcher and audit the result:
+
+    node lib/bin/dsh-guarded.js -- dsh --profile web --no-open
+    node lib/bin/harden-check.js --dsh "$(command -v dsh)" --profile web
+
+`harden-check` exits 1 on any FAIL. A stock DSH `web` profile reports 7 failures (no guard, four senders, two
+DeepSeek request fields). With the plugin mounted and `examples/privacy.patch.yml` merged, the senders pass;
+the DeepSeek request-field check still fails while a DeepSeek API route is enabled (see Limits).
+
+To run DSH web as a macOS LaunchAgent under the launcher, see `examples/macos-launchagent/guard-launchagent.sh`
+(`--dry-run` first; it backs the plist up, verifies the guarded start and restores on failure).
+
+## Limits
+
+- Commands are not confined by this kit. Rule 2 stops only the plain spelling of a path. Confine commands with an OS
+  sandbox profile (seatbelt, bubblewrap, Landlock) that denies the same paths, or run DSH in a container or VM that
+  does not mount them.
+- A search inside a workspace still returns lines from a project's own `.env` if one exists there.
+- `web_search` queries go to the search provider without asking, and a short value can leave in a short URL. Rule 3
+  stops bulk data in one request.
+- Tool results are not redacted. A secret already inside the workspace reaches the model if a tool reads it.
+- Requests to DeepSeek's own API carry `x-deepseek-harness-user-id` and `-session-id` headers and, through
+  `deepseek-llm-api-extensions`, extra `dsh_*` body fields. No profile row turns the headers off. If you do not use
+  DeepSeek's API, disable its routes (`llm-deepseek`, `llm-deepseek-account`).
+- Started without `dsh-guarded`, a plugin that fails to import leaves DSH running unguarded (DSH only logs
+  `did not activate`). Use the launcher, or run `harden-check` after every start.
+- `dsh-guarded` cannot stop a one-shot headless task from starting; its preflight covers a missing, disabled or broken
+  plugin file before the task runs.
+
+## Config (all optional)
+
+| Key | Default | Meaning |
+|---|---|---|
+| `guardTraces` | `true` | Also refuse agent transcripts and shell histories |
+| `extraRoots` | `[]` | More refused folders (absolute, or relative to the home folder) |
+| `allow` | `[]` | Carve-outs inside a refused folder |
+| `fetchAsk` | `data` | `off`, `data` (the size test above), `query` (any query string or fragment), `always` |
+| `maxUrlChars` / `maxQueryChars` / `maxOpaqueRun` | 400 / 160 / 63 | The `data` thresholds |
+| `onFailure` | `exit` | `warn` only logs a hard failure |
+| `layers` | all three | Fewer layers is a weaker guard; `harden-check` warns |
+| `armTimeoutMs` / `heartbeatMs` / `statusDir` | 15000 / 30000 / `<DSH home>/hardening-kit` | Deadline for the `tools` service, heartbeat period, status folder |
+
+An unknown key or a wrong type stops the mount.
+
+## Related projects
+
+Other DSH plugins cover parts of this, some of it better. Read them before choosing.
+
+| Project | What it has that this kit does not |
+|---|---|
+| [devtdq1701/dsh-secret-guard](https://github.com/devtdq1701/dsh-secret-guard) | Tool-result redaction with taint tracking, a shell deny list, and a private-address block for `web_fetch` (this kit asks instead). It also resolves real paths and the session folder. |
+| [FM112/dsh-secret-guard](https://github.com/FM112/dsh-secret-guard) | Redaction of 14 token formats in tool results |
+| [JohnXu22786/secret-guard](https://github.com/JohnXu22786/secret-guard) | Redaction, a JSONL audit journal, hot-reloaded rules, 77 tests in CI |
+
+What this kit adds: a third enforcement layer on `tools/execute`, each layer proven alone against a real DSH, a
+startup self-test through DSH's own guard registry, a heartbeat, a launcher that refuses an unguarded start, a profile
+audit with a planted-key canary, and a daily CI run against DSH's pre-release channels.
+
+## Develop
+
+    npm run check                                   # typecheck, unit tests, build
+    DSH_BIN=$(command -v dsh) npm run test:integration   # real DSH in a throwaway home (build first)
+
+The integration suite starts a fake OpenAI-compatible server on loopback, a real DSH in a temporary home, and a
+scripted model that asks for a planted key. Nothing leaves the machine and your real home is not touched.
+
+## License
+
+MIT

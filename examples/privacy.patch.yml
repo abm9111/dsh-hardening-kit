@@ -1,0 +1,46 @@
+# Zero-telemetry, confined-by-default rows for a DeepSeek Harness profile.
+#
+# Merge these rows into ~/.dsh/profiles/<profile>/cordis.patch.yml (or pass the file with `dsh --patch`), restart DSH,
+# then run `harden-check --profile <profile>`. Row ids change between DSH releases: re-run harden-check after every
+# upgrade. Checked against DSH 0.2.1-rc.5 with `dsh --profile web --dump-config`.
+#
+# Also set DSH_TELEMETRY_DISABLED=1 in the environment that starts DSH (any non-empty value turns telemetry off).
+
+# Uploads and telemetry
+- id: session-log-deepseek            # session log inside official DeepSeek API requests
+  disabled: true
+- id: plugin-package-inventory-deepseek  # your installed plugin list inside official DeepSeek API requests
+  disabled: true
+- id: session-telemetry-otel          # session telemetry (feedback uploads)
+  disabled: true
+- id: desktop-product-telemetry       # product telemetry
+  disabled: true
+- id: product-analytics               # client analytics with a device id
+  disabled: true
+- id: otel                            # the shared exporter the two telemetry rows use
+  disabled: true
+- id: ui-settings-session-log         # the Settings switch that turns session-log sharing back on
+  disabled: true
+
+# Risky experimental rows
+- id: auto-review                     # the Auto preset lets run_code skip review and run with full access
+  disabled: true
+- id: experimental-inspector          # an unauthenticated debug port
+  disabled: true
+
+# New sessions start confined: commands and writes stay in the workspace, wider retries ask.
+# A row's config REPLACES the shipped config, so the three shipped presets are restated here; without them the profile
+# would have no presets at all.
+- id: permission
+  config:
+    presets:
+      read-only:
+        sandbox: read-only
+        approval: ask
+      workspace-write:
+        sandbox: workspace-write
+        approval: ask
+      danger-full-access:
+        sandbox: danger-full-access
+        approval: never
+    defaultPreset: workspace-write
