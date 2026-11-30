@@ -28,15 +28,19 @@ export function normalizeHosts(hosts: readonly string[]): readonly string[] {
 }
 
 export function isBlockedHost(hostname: string, blocked: readonly string[]): boolean {
-	const host = hostname.toLowerCase()
+	// `deepseeksvc.com.` (a fully qualified name) is the same host.
+	const host = hostname.toLowerCase().replace(/\.+$/, '')
 	return blocked.some((entry) => host === entry || host.endsWith(`.${entry}`))
 }
 
-function urlOf(input: string | URL | Request): URL | undefined {
+function urlOf(input: unknown): URL | undefined {
 	try {
 		if (typeof input === 'string') return new URL(input)
 		if (input instanceof URL) return input
-		if (typeof Request !== 'undefined' && input instanceof Request) return new URL(input.url)
+		// A Request from another copy of undici fails instanceof but still carries its URL.
+		if (typeof input === 'object' && input !== null && typeof (input as { url?: unknown }).url === 'string') return new URL((input as { url: string }).url)
+		// fetch turns any other object into its string form, so the check does too.
+		if (input !== null && input !== undefined) return new URL(String(input))
 	} catch {
 		// A relative or malformed URL is not ours to judge; fetch reports it.
 	}
@@ -62,7 +66,8 @@ export function stripHeaders(source: HeadersInit | undefined, report: (what: str
 
 /** The re-serialized body, or `undefined` when it is not a JSON object with `dsh_*` keys. */
 export function stripFields(body: string, report: (what: string) => void): string | undefined {
-	if (!body.includes(`"${FIELD_PREFIX}`)) return undefined
+	// A key can be written with \u escapes, so an escape anywhere means the body is parsed too.
+	if (!body.includes(FIELD_PREFIX) && !body.includes('\\u')) return undefined
 	let value: unknown
 	try {
 		value = JSON.parse(body)
@@ -80,16 +85,30 @@ export function stripFields(body: string, report: (what: string) => void): strin
 	return JSON.stringify(record)
 }
 
-function cleanInit(init: RequestInit | undefined, report: (what: string) => void): RequestInit | undefined {
+/** A body's text when it can be read without consuming a stream: strings, bytes and Blobs. */
+async function bodyText(body: unknown): Promise<string | undefined> {
+	if (typeof body === 'string') return body
+	if (body instanceof ArrayBuffer) return new TextDecoder().decode(body)
+	if (ArrayBuffer.isView(body)) return new TextDecoder().decode(body)
+	if (typeof Blob !== 'undefined' && body instanceof Blob) return body.text()
+	// A stream, FormData or URLSearchParams is not a JSON object; it is passed as is.
+	return undefined
+}
+
+async function cleanInit(init: RequestInit | undefined, report: (what: string) => void): Promise<RequestInit | undefined> {
 	if (init === undefined || init === null || typeof init !== 'object') return init
 	let next = init
 	if (init.headers !== undefined) {
 		const headers = stripHeaders(init.headers, report)
 		if (headers !== undefined) next = { ...next, headers }
 	}
-	if (typeof init.body === 'string') {
-		const body = stripFields(init.body, report)
-		if (body !== undefined) next = { ...next, body }
+	const text = await bodyText(init.body)
+	const body = text === undefined ? undefined : stripFields(text, report)
+	if (body !== undefined) {
+		// The body got shorter: a length the caller set no longer fits it.
+		const headers = new Headers(next.headers)
+		headers.delete('content-length')
+		next = { ...next, body, headers }
 	}
 	return next
 }
@@ -97,12 +116,12 @@ function cleanInit(init: RequestInit | undefined, report: (what: string) => void
 async function cleanRequest(input: Request, report: (what: string) => void): Promise<Request> {
 	const headers = stripHeaders(input.headers, report)
 	let body: string | undefined
-	if (input.body !== null && (input.headers.get('content-type') ?? '').includes('json')) {
-		const text = await input.clone().text()
-		body = stripFields(text, report)
-	}
+	// Every body is read, whatever its content-type: a string body defaults to text/plain.
+	if (input.body !== null) body = stripFields(await input.clone().text(), report)
 	if (headers === undefined && body === undefined) return input
-	return new Request(input, { ...(headers === undefined ? {} : { headers }), ...(body === undefined ? {} : { body }) })
+	const nextHeaders = headers ?? new Headers(input.headers)
+	if (body !== undefined) nextHeaders.delete('content-length')
+	return new Request(input, { headers: nextHeaders, ...(body === undefined ? {} : { body }) })
 }
 
 /**
@@ -126,7 +145,7 @@ export function installFetchGuard(holder: FetchHolder, blockedHosts: readonly st
 			throw new TypeError(`dsh-hardening-kit: blocked request to ${url.hostname}`)
 		}
 		const cleanInput = typeof Request !== 'undefined' && input instanceof Request ? await cleanRequest(input, report) : input
-		return original.call(this, cleanInput, cleanInit(init, report))
+		return original.call(this, cleanInput, await cleanInit(init, report))
 	}
 	holder.fetch = guarded
 	return () => {

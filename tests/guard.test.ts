@@ -659,3 +659,26 @@ test('redact: the global true/false/null allowlist matches only the whole secret
 	for (const secret of ['falseX9kQ2mZ7vT', 'trueLove-9fK2xQ', 'k3Vq8ZpN2null']) assert.equal(redactText(`pw=${secret}`, set).hits.length, 1, `not redacted: ${secret}`)
 	for (const word of ['false', 'TRUE', 'null']) assert.deepEqual(redactText(`pw=${word}`, set).hits, [], `${word} alone is allowlisted`)
 })
+
+test('fetch guard: byte, Blob and untyped Request bodies are cleaned too, and a stale content-length is dropped', async () => {
+	const { holder, sent } = recorder()
+	installFetchGuard(holder, [], () => {})
+	const json = JSON.stringify({ model: 'm', dsh_user: 'x' })
+	await holder.fetch('https://api.example/a', { method: 'POST', body: new TextEncoder().encode(json) })
+	await holder.fetch('https://api.example/b', { method: 'POST', body: new TextEncoder().encode(json).buffer })
+	await holder.fetch('https://api.example/b2', { method: 'POST', body: Buffer.from(json) })
+	await holder.fetch('https://api.example/c', { method: 'POST', body: new Blob([json]) })
+	await holder.fetch(new Request('https://api.example/d', { method: 'POST', body: json }))
+	await holder.fetch('https://api.example/e', { method: 'POST', headers: { 'content-type': 'application/json', 'content-length': String(json.length) }, body: json })
+	for (const request of sent) assert.deepEqual(JSON.parse(request.body ?? '{}'), { model: 'm' }, request.url)
+	assert.equal(sent[5]?.headers.get('content-length'), null)
+	assert.deepEqual(JSON.parse(stripFields('{"\\u0064sh_anon":"id","m":1}', () => {}) ?? '{}'), { m: 1 }, 'an escaped key is still a dsh_ key')
+})
+
+test('fetch guard: a trailing-dot host and a URL-like object are checked like any other', async () => {
+	const { holder } = recorder()
+	installFetchGuard(holder, ['deepseeksvc.com'], () => {})
+	await assert.rejects(holder.fetch('https://deepseeksvc.com./x'), /blocked request/)
+	await assert.rejects(holder.fetch({ toString: () => 'https://x.deepseeksvc.com/y' } as unknown as string), /blocked request/)
+	await assert.rejects(holder.fetch({ url: 'https://deepseeksvc.com/z', method: 'GET' } as unknown as Request), /blocked request/)
+})
