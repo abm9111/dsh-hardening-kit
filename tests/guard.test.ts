@@ -625,3 +625,31 @@ test('sandbox settings: with DSH_HOME at the home folder itself, the stores are 
 	assert.ok(settings.filesystem.denyRead.includes(join(home, '.secrets')), 'the stores must stay denied when DSH lives in the home folder')
 	assert.ok(!settings.filesystem.denyRead.some((path) => home.startsWith(path)), 'nothing that covers DSH home is denied')
 })
+
+test('self-protection: a profile folder that is a link is still protected at its real place', () => {
+	const dshHome = join(home, 'linked-dsh')
+	mkdirSync(join(dshHome, 'profiles'), { recursive: true })
+	mkdirSync(join(home, 'real-profiles', 'web'), { recursive: true })
+	writeFileSync(join(home, 'real-profiles', 'web', 'cordis.patch.yml'), '[]\n')
+	symlinkSync(join(home, 'real-profiles', 'web'), join(dshHome, 'profiles', 'web'))
+	const protect = protectedPaths(dshHome, kitRoot)
+	assert.match(checkCall('write', { file_path: join(dshHome, 'profiles', 'web', 'cordis.patch.yml'), content: '[]' }, [work], rules, protect) ?? '', /file this guard protects/)
+	assert.ok(protect.includes(join(home, 'real-profiles', 'web', 'cordis.patch.yml')), 'the real location is in the deny list')
+})
+
+test('str_replace_editor: refused on the stores and on the guard\'s files, like read, write and edit', () => {
+	const protect = protectedPaths(join(home, '.dsh'), kitRoot)
+	assert.match(checkCall('str_replace_editor', { command: 'view', path: '~/.secrets/api.env' }, [work], rules, protect) ?? '', /refused/)
+	assert.match(checkCall('str_replace_editor', { command: 'create', path: '~/.dsh/profiles/web/cordis.patch.yml', file_text: '[]' }, [work], rules, protect) ?? '', /file this guard protects/)
+	assert.match(checkCall('str_replace_editor', { command: 'str_replace', path: 'src/a.ts', old_str: 'a', new_str: marker('x') }, [work], rules, protect) ?? '', /redaction marker/)
+	assert.equal(checkCall('str_replace_editor', { command: 'view', path: 'src/a.ts' }, [work], rules, protect), undefined)
+})
+
+test('redactor: a worker that never becomes ready is withheld at the start deadline, not waited on forever', async () => {
+	const redactor = new Redactor(5000, undefined, 1)
+	const started = Date.now()
+	const outcome = await redactor.redact(['ghp_x'])
+	assert.equal(outcome.kind, 'withheld')
+	assert.ok(Date.now() - started < 4000, 'withheld by the start deadline, not the scan deadline')
+	await redactor.stop()
+})

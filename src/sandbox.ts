@@ -11,7 +11,7 @@
  * Under srt, DSH's own command sandbox cannot start (macOS refuses a nested sandbox-exec), so commands need a preset
  * with `sandbox: danger-full-access`: srt is then the fence. Keep `approval: ask` on that preset.
  */
-import { readdirSync } from 'node:fs'
+import { readdirSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, isAbsolute, join, resolve } from 'node:path'
 import { canonical, isWithin, SECRET_FILES, SECRET_SUBPATHS, TRACE_FILES, TRACE_SUBPATHS } from './paths.ts'
@@ -54,7 +54,10 @@ export function protectedPaths(dshHome: string, kitRoot: string): string[] {
 	const profiles = join(home, 'profiles')
 	let existing: string[] = []
 	try {
-		existing = readdirSync(profiles, { withFileTypes: true }).filter((entry) => entry.isDirectory()).map((entry) => join(profiles, entry.name, PATCH_FILE))
+		// statSync follows links: a profile folder that is a link counts, and its patch is listed where it really is too.
+		existing = readdirSync(profiles)
+			.filter((name) => { try { return statSync(join(profiles, name)).isDirectory() } catch { return false } })
+			.flatMap((name) => [join(profiles, name, PATCH_FILE), canonical(join(profiles, name, PATCH_FILE))])
 	} catch {
 		existing = []
 	}

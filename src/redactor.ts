@@ -19,11 +19,16 @@ export class Redactor {
 	private readonly pending = new Map<number, Pending>()
 	private readonly timeoutMs: number
 	private readonly rules: readonly GitleaksRule[] | undefined
+	private readonly startTimeoutMs: number
 
-	/** @param rules - replaces gitleaks' rules (tests only). */
-	constructor(timeoutMs: number, rules?: readonly GitleaksRule[]) {
+	/**
+	 * @param rules - replaces gitleaks' rules (tests only).
+	 * @param startTimeoutMs - how long the worker may take to compile its rules; past it, scans are withheld and the next one starts afresh.
+	 */
+	constructor(timeoutMs: number, rules?: readonly GitleaksRule[], startTimeoutMs = 30_000) {
 		this.timeoutMs = timeoutMs
 		this.rules = rules
+		this.startTimeoutMs = startTimeoutMs
 	}
 
 	/** Start the worker (if needed) and report how many rules it compiled. */
@@ -32,7 +37,14 @@ export class Redactor {
 		const worker = new Worker(WORKER_FILE, { workerData: this.rules === undefined ? {} : { rules: this.rules } })
 		this.worker = worker
 		this.ready = new Promise((resolve, reject) => {
+			// A worker that never reports ready must not hold every tool result forever.
+			const deadline = setTimeout(() => {
+				reject(new Error(`the redaction worker was not ready within ${this.startTimeoutMs} ms`))
+				if (this.worker === worker) void this.stop()
+			}, this.startTimeoutMs)
+			deadline.unref()
 			worker.once('message', (first: { ready?: boolean; rules?: number; dropped?: readonly string[] }) => {
+				clearTimeout(deadline)
 				if (first.ready === true) resolve({ rules: first.rules ?? 0, dropped: first.dropped ?? [] })
 				else reject(new Error('the redaction worker sent no ready message'))
 				worker.on('message', (reply: { id: number; results: readonly Redaction[] }) => this.settle(reply.id, { kind: 'done', results: reply.results }))

@@ -205,7 +205,9 @@ function text(args: Record<string, unknown>, field: string): string | undefined 
 	return typeof value === 'string' && value !== '' ? value : undefined
 }
 
-const FILE_TOOLS = new Set(['read', 'read_image', 'write', 'edit'])
+const FILE_TOOLS = new Set(['read', 'read_image', 'write', 'edit', 'str_replace_editor'])
+/** File tools that can change a file (DSH's optional str_replace_editor views, creates and edits through one name). */
+const WRITE_TOOLS = new Set(['write', 'edit', 'str_replace_editor'])
 const COMMAND_FIELDS: Readonly<Record<string, readonly string[]>> = { bash: ['command'], pwsh: ['command'], terminal_open: ['command'], terminal_send: ['text', 'input', 'command'] }
 
 function refusal(tool: string, what: string, why: string): string {
@@ -219,7 +221,7 @@ function refusal(tool: string, what: string, why: string): string {
  */
 export function checkCall(tool: string, rawArgs: unknown, cwds: readonly string[], rules: GuardRules, protect: readonly string[] = []): string | undefined {
 	const args = isRecord(rawArgs) ? rawArgs : {}
-	if (protect.length > 0 && (tool === 'write' || tool === 'edit')) {
+	if (protect.length > 0 && WRITE_TOOLS.has(tool)) {
 		for (const field of ['file_path', 'path']) {
 			const path = text(args, field)
 			if (path === undefined) continue
@@ -236,7 +238,7 @@ export function checkCall(tool: string, rawArgs: unknown, cwds: readonly string[
 		}
 	}
 	// A redacted read must not become a write: it would replace the real value with the marker.
-	if ((tool === 'write' || tool === 'edit' || COMMAND_FIELDS[tool] !== undefined) && JSON.stringify(args).includes(MARKER_PREFIX.trim())) {
+	if ((WRITE_TOOLS.has(tool) || COMMAND_FIELDS[tool] !== undefined) && JSON.stringify(args).includes(MARKER_PREFIX.trim())) {
 		return `dsh-hardening-kit: "${tool}" refused: it carries a redaction marker, which stands in for a secret this guard hid from the model. Writing it would replace the real value. Leave that part of the file unchanged, or ask the user to edit it.`
 	}
 	// A relative path means nothing without the folder it starts from: with none known, it is refused, not waved through.

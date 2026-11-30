@@ -59,7 +59,7 @@ if (!sandbox && (allowWrite.length > 0 || allowDomains.length > 0 || srt !== 'sr
 // 1. Preflight
 const profile = profileOf(dshArgs)
 if (profile === undefined) refuse('the DSH command names no profile')
-const dump = spawnSync(dsh, ['--profile', profile, '--dump-config'], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })
+const dump = spawnSync(dsh, ['--profile', profile, '--dump-config'], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout: 120_000 })
 if (dump.status !== 0) refuse(`"${dsh} --profile ${profile} --dump-config" failed (${dump.status ?? dump.signal ?? dump.error?.message})`)
 const guards = findRows(parseRows(dump.stdout), 'dsh-hardening-kit')
 const enabled = guards.filter((row) => row.state === 'enabled')
@@ -82,7 +82,7 @@ let command = dsh
 let commandArgs = dshArgs
 let env: NodeJS.ProcessEnv = process.env
 if (sandbox) {
-	const version = spawnSync(srt, ['--version'], { encoding: 'utf8' })
+	const version = spawnSync(srt, ['--version'], { encoding: 'utf8', timeout: 30_000 })
 	if (version.status !== 0) refuse(`--sandbox needs sandbox-runtime: "${srt} --version" failed (${version.status ?? version.error?.message}); install it with "npm install -g @anthropic-ai/sandbox-runtime" or pass --srt`)
 	const settings = buildSrtSettings({
 		home: homedir(), dshHome: process.env['DSH_HOME'] ?? join(homedir(), '.dsh'), kitRoot: fileURLToPath(new URL('../..', import.meta.url)), cwd: process.cwd(),
