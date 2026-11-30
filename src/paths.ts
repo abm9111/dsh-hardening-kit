@@ -399,7 +399,7 @@ function readSegment(words: readonly string[], state: ReadState, depth: number):
 		}
 		if (WALKERS.has(name)) recursive = true
 		const sub = WALKING_SUBCOMMANDS[name]
-		if (sub !== undefined && sub.includes(words.slice(at + 1).find((word) => !word.startsWith('-')) ?? '')) recursive = true
+		if (sub?.includes(words.slice(at + 1).find((word) => !word.startsWith('-')) ?? '') === true) recursive = true
 		if (/^[ef]?grep$/.test(name) && words.some((word, i) => word === '--directories=recurse' || (word === 'recurse' && words[i - 1] === '-d'))) recursive = true
 		const flags = RECURSIVE_FLAGS[name]
 		if (flags !== undefined && words.slice(at + 1).some((word) => flags.test(word))) recursive = true

@@ -237,7 +237,7 @@ audit with a planted-key canary, and a daily CI run against DSH's pre-release ch
 
 ## Develop
 
-    npm run check                                   # typecheck, unit tests, build
+    npm run check                                   # typecheck, lint (Biome), unit tests, build
     DSH_BIN=$(command -v dsh) npm run test:integration   # real DSH in a throwaway home (build first)
     REAL_MODEL_URL=http://127.0.0.1:PORT DSH_BIN=$(command -v dsh) node --test tests-real-model/   # a real model
 

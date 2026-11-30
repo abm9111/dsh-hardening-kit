@@ -34,7 +34,7 @@ import { join } from 'node:path'
 import { isAbsolute, resolve } from 'node:path'
 import { DEFAULT_BLOCKED_HOSTS, installFetchGuard, type FetchHolder } from './fetch-guard.ts'
 import { fileURLToPath } from 'node:url'
-import { buildRules, canonical, expandHome, globPrefix, isWithin, refuseCommand, refuseCommandPaths, refuseFile, refuseSearchRoot, resolveCandidates, type GuardRules } from './paths.ts'
+import { buildRules, canonical, expandHome, globPrefix, refuseCommand, refuseCommandPaths, refuseFile, refuseSearchRoot, resolveCandidates, type GuardRules } from './paths.ts'
 import { MARKER_PREFIX, type GitleaksRule } from './redact.ts'
 import { Redactor } from './redactor.ts'
 import { isProtected, namedInCommand, protectedPaths } from './sandbox.ts'
@@ -531,7 +531,7 @@ export function apply(ctx: GuardContext, raw?: unknown, hooks: GuardHooks = {}):
 					const blocks = decision.kind === 'block' ? decision.feedback : (decision.content ?? result.content)
 					const texts = blocks.map((block) => (block.type === 'text' && typeof block.text === 'string' ? block.text : ''))
 					if (texts.every((text) => text === '')) return decision
-					let outcome
+					let outcome: Awaited<ReturnType<typeof redactor.redact>>
 					try { outcome = await redactor.redact(texts) } catch (error) { return withhold(`the secret scan failed (${message(error)})`) }
 					if (outcome.kind === 'withheld') return withhold(outcome.why)
 					const hits = outcome.results.flatMap((entry) => entry.hits)
