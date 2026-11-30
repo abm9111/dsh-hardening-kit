@@ -34,7 +34,7 @@ import { join } from 'node:path'
 import { isAbsolute } from 'node:path'
 import { DEFAULT_BLOCKED_HOSTS, installFetchGuard, type FetchHolder } from './fetch-guard.ts'
 import { fileURLToPath } from 'node:url'
-import { buildRules, canonical, expandHome, globPrefix, isWithin, refuseCommand, refuseFile, refuseSearchRoot, resolveCandidates, type GuardRules } from './paths.ts'
+import { buildRules, canonical, expandHome, globPrefix, isWithin, refuseCommand, refuseCommandPaths, refuseFile, refuseSearchRoot, resolveCandidates, type GuardRules } from './paths.ts'
 import { MARKER_PREFIX, type GitleaksRule } from './redact.ts'
 import { Redactor } from './redactor.ts'
 import { isProtected, namedInCommand, protectedPaths } from './sandbox.ts'
@@ -273,6 +273,8 @@ export function checkCall(tool: string, rawArgs: unknown, cwds: readonly string[
 			const command = text(args, field)
 			const hit = command === undefined ? undefined : refuseCommand(command, rules)
 			if (hit !== undefined) return refusal(tool, hit, 'a credential store or agent transcript')
+			const why = command === undefined ? undefined : refuseCommandPaths(command, cwds, rules)
+			if (command !== undefined && why !== undefined) return refusal(tool, command.length > 120 ? `${command.slice(0, 117)}...` : command, `a path in the command leads to ${why}`)
 		}
 		const workdir = text(args, 'workdir')
 		const why = workdir === undefined ? undefined : refuseFile(workdir, cwds, rules)

@@ -199,6 +199,58 @@ export function refuseSearchRoot(path: string, cwds: readonly string[], rules: G
 	return undefined
 }
 
+/**
+ * Why a shell command is refused because one of its words is a path that resolves into a store, or `undefined`.
+ * This catches a store reached through a link or a relative path (`cat config/shared/api.env` where `config/shared`
+ * links to `~/.secrets`), which the literal tripwire cannot see. Assignments made in the same command are expanded, an
+ * unknown leading variable is read as home, and a recursive command (`grep -r`, `rg`, `find`, `du`, `tar`, ...) is
+ * refused when a folder it names holds a store. A path built any other way at run time (`cd` then a relative path,
+ * quoting tricks, a script) is not seen. Only an OS sandbox (`dsh-guarded --sandbox`) confines commands.
+ * @param command - the command text.
+ * @param cwds - working folders a relative word may resolve against.
+ */
+export function refuseCommandPaths(command: string, cwds: readonly string[], rules: GuardRules): string | undefined {
+	const text = command.length > 65_536 ? command.slice(0, 65_536) : command
+	// Assignments made in the command itself (`D=/home/me; cat "$D/.secrets/x"`) are expanded before the words are read.
+	const vars = new Map<string, string>()
+	for (const m of text.matchAll(/(?:^|[\s;&|(])(?:export\s+|local\s+|declare\s+)?([A-Za-z_][A-Za-z0-9_]*)=(?:"([^"$`]*)"|'([^']*)'|([^\s;&|()<>"'`$]*))/g)) {
+		const name = m[1]
+		if (name !== undefined) vars.set(name, m[2] ?? m[3] ?? m[4] ?? '')
+	}
+	const expanded = text.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)/g, (all: string, a?: string, b?: string) => {
+		const value = vars.get(a ?? b ?? '')
+		return value === undefined ? all : value
+	})
+	// A recursive command reads everything under a folder: a folder that holds a store is refused, not only the store.
+	const recursive = RECURSIVE.test(expanded)
+	const check = (path: string): string | undefined => recursive ? refuseSearchRoot(path, cwds, rules) : refuseFile(path, cwds, rules)
+	const words = expanded.split(/[\s;|&<>()`'"=,]+/).slice(0, 400)
+	for (const raw of words) {
+		if (raw === '' || raw.length > 4096 || raw.startsWith('-')) continue
+		// A glob or variable stops the literal part of the word; what comes before it is still a location.
+		const prefix = /^(?:\$HOME|\$\{HOME\})(?=\/|$)/.exec(raw)?.[0] ?? ''
+		const rest = raw.slice(prefix.length).search(/[*?[{$]/)
+		const cut = rest < 0 ? -1 : prefix.length + rest
+		let path = cut < 0 ? raw : raw.slice(0, cut)
+		// Anything after a variable or glob is unknown (`"$HOME/$d"` in a loop): the word may name anything under the
+		// literal folder before it, so that folder is checked as a search root.
+		const open = cut > 0
+		if (cut === 0) {
+			// An unknown variable at the start (`$D/.secrets/x`): read the rest as if the variable named home.
+			const tail = /^\$(?:\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)(\/[^*?[{$]+)/.exec(raw)?.[1]
+			if (tail === undefined) continue
+			path = `~${tail}`
+		}
+		if (path === '' || (!recursive && (path === '.' || path === '/'))) continue
+		const why = open ? refuseSearchRoot(path.endsWith('/') ? path : dirname(path), cwds, rules) ?? check(path) : check(path)
+		if (why !== undefined) return why
+	}
+	return undefined
+}
+
+/** Commands that read a whole folder tree: a recursive flag on a file tool, or a tool that walks folders by default. */
+const RECURSIVE = /(?:^|[\s;&|(`])(?:(?:[ef]?grep|cp|scp|ls|chmod|chown|zip|diff)\b[^;&|\n]*\s-(?:[A-Za-z]*[rR][A-Za-z]*|-recursive|-dereference-recursive)\b|(?:rg|ag|ack|find|fd|tree|du|tar|rsync|locate|mdfind)(?:\s|$))/
+
 /** The literal part of a glob pattern before its first wildcard, when the pattern names a location itself. */
 export function globPrefix(pattern: string): string | undefined {
 	const trimmed = pattern.trim()

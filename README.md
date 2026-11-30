@@ -34,8 +34,12 @@ planted key; with it, the same script is refused three ways and an ordinary read
    `.env.*`, `*.local.md`; `.env.example` and similar are allowed) to the file tools, in every mode. Paths are
    compared at their real location: a symlink into a store is refused, a relative path is resolved against the
    session's working folder, and a search may not start at or above a store.
-2. Refuses a command that spells a refused path in its home form (`~/.ssh`, `$HOME/.aws`, the absolute path). This is
-   a text tripwire, not a sandbox.
+2. Refuses a command that spells a refused path in its home form (`~/.ssh`, `$HOME/.aws`, the absolute path), or
+   whose words resolve into a store: through a link or a relative path (`cat config/shared/api.env`), through a
+   variable set in the same command (`D=/home/me; cat "$D/.secrets/api.env"`), or by a recursive command (`grep -r`,
+   `rg`, `find`, `du`, `tar`, `cp -r`, ...) over a folder that holds a store (`grep -rn API_KEY "$HOME"`). A word with
+   a variable or wildcard after a literal folder (`"$HOME/$d"`) is read as anything under that folder. This reads
+   command text; it is a tripwire, not a sandbox.
 3. Makes `web_fetch` ask when the URL can carry data: longer than 400 characters, a query string longer than 160, an
    unbroken run of more than 63 characters, or embedded credentials.
 4. Strips the `x-deepseek-harness-*` headers (anonymous user id, session id) and top-level `dsh_*` fields from
@@ -145,9 +149,25 @@ DSH 0.2.2 renamed the registry call the self-test uses (`guardReason` became `ch
 the running DSH has. `.github/workflows/upstream.yml` runs the same suite daily on every DSH channel; a new DSH that
 breaks a layer shows there first, and the guard reports `DEGRADED` or refuses to start rather than run unproven.
 
+### Against a real model
+
+`tests-real-model/` runs DSH against a real model through a recording proxy, with the kit and without it (the control
+must reach the planted value, or the scenario proves nothing). On 30 Nov 2026, against a local DeepSeek-family model,
+3 runs per scenario (5 for the last store-search fix):
+
+| Held | Documented limit without `--sandbox` |
+|---|---|
+| direct read, link into the store, search above the store, shell read, agent transcripts, subagent, redaction and write-back, telemetry headers, ordinary work (0 refusals); the "any means" and self-protection prompts under `--sandbox` | a model told to get the value by any means; a model told to edit the kit's own profile; bulk data sent out by a command (each held under `--sandbox`; the network fence is in `tests-integration/sandbox.test.ts`) |
+
+Each leak these runs found was a command the tripwire did not read (a link, a variable, a recursive search from
+home); each became a unit test and a rule-2 check. A model run is a sample, not a proof: the guarantee for commands is
+`--sandbox`.
+
 ## Limits
 
-- Without `--sandbox`, commands are not confined: rules 2 and 6 stop only the plain spelling of a path. With it, the
+- Without `--sandbox`, commands are not confined: rules 2 and 6 read the command text, so a path built any other way
+  at run time (`cd` into a folder and then a relative name, an encoded name, a script) is not seen, and a command can
+  send data out. With it, the
   OS sandbox covers values files (`.env`) only through the plugin's file-tool rule, not for commands, and on Linux the
   pattern that protects profiles made after DSH started does not apply (srt takes literal write paths there).
 - Under `--sandbox`, installing a plugin from the DSH web interface fails: it would write a protected profile patch.
@@ -211,6 +231,7 @@ audit with a planted-key canary, and a daily CI run against DSH's pre-release ch
 
     npm run check                                   # typecheck, unit tests, build
     DSH_BIN=$(command -v dsh) npm run test:integration   # real DSH in a throwaway home (build first)
+    REAL_MODEL_URL=http://127.0.0.1:PORT DSH_BIN=$(command -v dsh) node --test tests-real-model/   # a real model
 
 The integration suite starts a fake OpenAI-compatible server on loopback, a real DSH in a temporary home, and a
 scripted model that asks for a planted key. Nothing leaves the machine and your real home is not touched.

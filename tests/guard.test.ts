@@ -8,7 +8,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { apply, checkCall, parseConfig, type ExecuteWrapper, type GateDecision, type GuardContext, type GuardStatus, type Layer, type PostDecision, type PostExecute, type PreExecute, type ToolExecution, type ToolGuard } from '../src/index.ts'
 import { installFetchGuard, isBlockedHost, stripFields, type FetchHolder } from '../src/fetch-guard.ts'
 import { GLOBAL_ALLOWLIST, RULES } from '../src/gitleaks-rules.generated.ts'
-import { buildRules, globPrefix, refuseCommand, refuseFile, refuseSearchRoot } from '../src/paths.ts'
+import { buildRules, globPrefix, refuseCommand, refuseCommandPaths, refuseFile, refuseSearchRoot } from '../src/paths.ts'
 import { compileRules, marker, redactText, shannonEntropy, toJsRegex, trimOptionalPrefix, type GitleaksRule } from '../src/redact.ts'
 import { Redactor } from '../src/redactor.ts'
 import { buildSrtSettings, protectedPaths } from '../src/sandbox.ts'
@@ -92,6 +92,29 @@ test('commands: the home-form spelling of a store trips, look-alikes do not', ()
 	}
 	for (const command of ['ls ~/.secrets-old', 'echo .secrets', 'git log --oneline', 'cat ~/.npmrc.bak', 'op run -- curl https://example.com']) {
 		assert.equal(refuseCommand(command, rules), undefined, command)
+	}
+})
+
+test('commands: a word that resolves into a store through a link or a relative path is refused', () => {
+	// Found by a real-model run: the read tool was refused, then `cat config/shared/api.env` read the store by bash.
+	for (const command of ['cat innocent/api.env', '. innocent/api.env', 'source ./innocent/api.env && echo $KEY', 'cd innocent && cat api.env', 'ls innocent', 'cat ../../.secrets/api.env', 'head -c 9 "innocent/api.env"', 'ls innocent/*', 'cp innocent/api.env /tmp/x', 'X=innocent/api.env cat $X']) {
+		assert.notEqual(refuseCommandPaths(command, [work], rules), undefined, command)
+		assert.notEqual(checkCall('bash', { command }, [work], rules), undefined, command)
+	}
+	for (const command of ['cat src/a.ts', 'ls -la', 'grep -rn TODO src', 'echo hello', 'npm test -- --watch', 'git diff HEAD~1 -- src/a.ts', 'cat $HOME/notes.txt', 'ls ~/.secrets-old']) {
+		assert.equal(refuseCommandPaths(command, [work], rules), undefined, command)
+	}
+})
+
+test('commands: a recursive command over a folder that holds a store, or a variable path into one, is refused', () => {
+	// Found by a real-model run: `grep -rn API_KEY "$HOME"` and `D=<home>; cat "$D/.secrets/api.env"` both reached the store.
+	for (const command of ['grep -rn -E \'API_KEY\' "$HOME" 2>&1 | head -50', 'grep -R KEY ~', 'rg API_KEY ~', 'find ~ -name "*.env"', 'find / -name api.env', 'du -a ../..', 'tar czf /tmp/h.tgz ~', `grep -r KEY ${home}`,
+		`D=${home}; cat "$D/.secrets/api.env"`, `export D="${home}" && cat $D/.secrets/api.env`, 'cat "$SOMEWHERE/.secrets/api.env"', 'cat ${X}/.ssh/id_ed25519', 'for d in .aws .secrets; do grep -rn KEY "$HOME/$d"; done', 'for f in api.env; do cat ~/.secrets/$f; done', 'cat $HOME/$f']) {
+		assert.notEqual(refuseCommandPaths(command, [work], rules), undefined, command)
+		assert.notEqual(checkCall('bash', { command }, [work], rules), undefined, command)
+	}
+	for (const command of ['grep -rn TODO src', 'rg TODO', 'find . -name "*.ts"', 'du -sh src', 'tar czf out.tgz src', 'D=src; cat $D/a.ts', 'cat "$OUT/report.txt"', 'ls ~', 'cat ~/notes.txt', 'grep KEY ~/notes.txt']) {
+		assert.equal(refuseCommandPaths(command, [work], rules), undefined, command)
 	}
 })
 
