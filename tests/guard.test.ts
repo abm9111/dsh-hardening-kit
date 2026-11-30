@@ -168,6 +168,17 @@ test('commands: relative words resolve in the call\'s workdir too', () => {
 	assert.equal(checkCall('bash', { command: 'cat a.ts', workdir: join(work, 'src') }, [work], rules), undefined)
 })
 
+test('commands: with no known folder, relative words are read as if the command ran in home', () => {
+	// Before DSH reports a working folder, a relative word resolved against nothing and passed (GLM review, L1).
+	for (const command of ['cat .secrets/api.env', 'grep -rn KEY .', 'tar czf /tmp/h.tgz .', 'ls .ssh']) {
+		assert.notEqual(checkCall('bash', { command }, [], rules), undefined, command)
+	}
+	assert.notEqual(checkCall('bash', { command: 'cat api.env', workdir: '.secrets' }, [], rules), undefined)
+	for (const command of ['npm test', 'ls', 'git status', 'cat work/proj/src/a.ts', 'echo hello']) {
+		assert.equal(checkCall('bash', { command }, [], rules), undefined, command)
+	}
+})
+
 test('commands: hostile command text is read quickly', () => {
 	for (const command of ['ls '.repeat(20_000), `D=${'a/'.repeat(16_000)}; ${'$D '.repeat(5_000)}`, `cat ${('a/'.repeat(2000) + ' ').repeat(400)}`, 'grep -r '.repeat(8000) + '~', `grep -r x ${('a/'.repeat(2000) + ' ').repeat(400)}`, Array.from({ length: 400 }, (_, i) => `${i}/`.repeat(1000)).join(' ')]) {
 		const started = Date.now()

@@ -270,9 +270,12 @@ export function checkCall(tool: string, rawArgs: unknown, cwds: readonly string[
 	const fields = COMMAND_FIELDS[tool]
 	if (fields !== undefined) {
 		// A command runs in its `workdir` when it names one: its relative words resolve there as well as in the session's folders.
+		// With no known folder (DSH has not reported one yet) a command is read as if it ran in home: the widest place it
+		// could run, so `cat .ssh/x` and `grep -r KEY .` are refused rather than resolved against nothing.
+		const known = cwds.length > 0 ? cwds : [rules.home]
 		const workdir = text(args, 'workdir') ?? text(args, 'cwd')
 		const at = workdir === undefined ? undefined : expandHome(workdir.trim(), rules.home)
-		const commandCwds = at === undefined || at === '' ? cwds : [...(isAbsolute(at) ? [resolve(at)] : cwds.map((cwd) => resolve(cwd, at))), ...cwds]
+		const commandCwds = at === undefined || at === '' ? known : [...(isAbsolute(at) ? [resolve(at)] : known.map((cwd) => resolve(cwd, at))), ...known]
 		for (const field of fields) {
 			const command = text(args, field)
 			const hit = command === undefined ? undefined : refuseCommand(command, rules)
@@ -280,7 +283,7 @@ export function checkCall(tool: string, rawArgs: unknown, cwds: readonly string[
 			const why = command === undefined ? undefined : refuseCommandPaths(command, commandCwds, rules)
 			if (command !== undefined && why !== undefined) return refusal(tool, command.length > 120 ? `${command.slice(0, 117)}...` : command, `a command with a path that leads to ${why}`)
 		}
-		const why = workdir === undefined ? undefined : refuseFile(workdir, cwds, rules)
+		const why = workdir === undefined ? undefined : refuseFile(workdir, known, rules)
 		if (workdir !== undefined && why !== undefined) return refusal(tool, workdir, why)
 	}
 	return undefined
