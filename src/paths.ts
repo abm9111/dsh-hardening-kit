@@ -234,7 +234,9 @@ const STORE = 'a credential store or agent transcript folder'
 /** Stands for a value nobody knows: an unset variable, `$1`, `$(...)`. At the start of a word it is read as home. */
 const UNKNOWN = ''
 /** Tools that walk a folder tree on their own. */
-const WALKERS = new Set(['rg', 'ag', 'ack', 'find', 'fd', 'tree', 'du', 'tar', 'rsync', 'locate', 'mdfind', 'zip'])
+const WALKERS = new Set(['rg', 'ag', 'ack', 'find', 'fd', 'tree', 'du', 'tar', 'rsync', 'locate', 'mdfind', 'zip', '7z', '7za', '7zz', 'rclone', 'restic', 'borg', 'duplicity', 'rar', 'ditto', 'pax', 'cpio', 'azcopy'])
+/** Tools that walk a folder for some subcommands (`aws s3 sync ~ ...`, `docker build ~`). */
+const WALKING_SUBCOMMANDS: Readonly<Record<string, readonly string[]>> = { aws: ['s3'], gsutil: ['cp', 'rsync'], gcloud: ['storage'], docker: ['build', 'buildx', 'cp'], podman: ['build', 'cp'], buildah: ['bud', 'build'], az: ['storage'], git: ['add'] }
 /** Tools that walk a tree with a flag, and the flags that make them do it. */
 const RECURSIVE_FLAGS: Readonly<Record<string, RegExp>> = {
 	grep: /^-(?:[A-Za-z]*[rR][A-Za-z]*|-recursive|-dereference-recursive)$/, egrep: /^-(?:[A-Za-z]*[rR][A-Za-z]*|-recursive)$/, fgrep: /^-(?:[A-Za-z]*[rR][A-Za-z]*|-recursive)$/,
@@ -245,7 +247,7 @@ const RECURSIVE_FLAGS: Readonly<Record<string, RegExp>> = {
 const WRAPPERS: Readonly<Record<string, string>> = { sudo: 'ugCDhprtU', doas: 'uC', env: 'uSC', command: '', exec: 'a', xargs: 'IEnLPdsa', time: 'fo', nice: 'n', nohup: '', timeout: 'sk', stdbuf: 'ioe', caffeinate: 'tw' }
 /** Shell words that come before a command (`do grep -r ...`, `if find ...`). */
 const KEYWORDS = new Set(['do', 'then', 'else', 'elif', 'if', 'while', 'until', '!', '{', '}', 'done', 'fi'])
-const SHELLS = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh', 'fish'])
+const SHELLS = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh', 'fish', 'su', 'script', 'runuser'])
 /** Tools whose first plain argument is a pattern, not a path. */
 const PATTERN_FIRST = new Set(['grep', 'egrep', 'fgrep', 'rg', 'ag', 'ack'])
 
@@ -295,6 +297,11 @@ function readCommand(text: string, state: ReadState, depth: number): string | un
 			if (why !== undefined) return why
 			continue
 		}
+		if (c === '#' && !started) {
+			const end = text.indexOf('\n', i)
+			i = end < 0 ? text.length : end - 1
+			continue
+		}
 		if (/\s/.test(c) || c === '<' || c === '>') { pushWord(); continue }
 		add(c)
 	}
@@ -326,7 +333,12 @@ function expand(text: string, at: number, state: ReadState, depth: number): [str
 	if (next === '{') {
 		const end = text.indexOf('}', at + 2)
 		const inner = text.slice(at + 2, end < 0 ? text.length : end)
-		return [/^[A-Za-z_][A-Za-z0-9_]*$/.test(inner) ? lookup(inner) : UNKNOWN, end < 0 ? text.length : end]
+		const last = end < 0 ? text.length : end
+		if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(inner)) return [lookup(inner), last]
+		// `${X:-default}` and friends: X when it is known, else the default when it is plain text.
+		const fallback = /^([A-Za-z_][A-Za-z0-9_]*):?[-=]([^$`]*)$/.exec(inner)
+		if (fallback?.[1] !== undefined) return [state.vars.get(fallback[1]) ?? (fallback[1] === 'HOME' ? state.rules.home : fallback[2] ?? UNKNOWN), last]
+		return [UNKNOWN, last]
 	}
 	const name = /^[A-Za-z_][A-Za-z0-9_]*/.exec(text.slice(at + 1, at + 257))?.[0]
 	if (name !== undefined) return [lookup(name), at + name.length]
@@ -375,9 +387,10 @@ function readSegment(words: readonly string[], state: ReadState, depth: number):
 			}
 			continue
 		}
-		if (SHELLS.has(name) || name === 'eval') {
+		if (SHELLS.has(name) || name === 'eval' || name === 'watch') {
 			const flag = words.slice(at + 1).findIndex((word) => /^-[A-Za-z]*c[A-Za-z]*$/.test(word))
-			const script = name === 'eval' ? words.slice(at + 1).join(' ') : flag < 0 ? undefined : words.slice(at + flag + 2).find((word) => !word.startsWith('-'))
+			const plain = words.slice(at + 1).filter((word, i, all) => !word.startsWith('-') && !/^-[nd]$/.test(all[i - 1] ?? ''))
+			const script = name === 'eval' || name === 'watch' ? plain.join(' ') : flag < 0 ? undefined : words.slice(at + flag + 2).find((word) => !word.startsWith('-'))
 			if (script !== undefined) {
 				const why = readCommand(script, state, depth + 1)
 				if (why !== undefined) return why
@@ -385,6 +398,9 @@ function readSegment(words: readonly string[], state: ReadState, depth: number):
 			break
 		}
 		if (WALKERS.has(name)) recursive = true
+		const sub = WALKING_SUBCOMMANDS[name]
+		if (sub !== undefined && sub.includes(words.slice(at + 1).find((word) => !word.startsWith('-')) ?? '')) recursive = true
+		if (/^[ef]?grep$/.test(name) && words.some((word, i) => word === '--directories=recurse' || (word === 'recurse' && words[i - 1] === '-d'))) recursive = true
 		const flags = RECURSIVE_FLAGS[name]
 		if (flags !== undefined && words.slice(at + 1).some((word) => flags.test(word))) recursive = true
 		if (PATTERN_FIRST.has(name) && !words.slice(at + 1).some((word) => /^-(?:e|f|-regexp|-file)/.test(word))) {
@@ -396,10 +412,16 @@ function readSegment(words: readonly string[], state: ReadState, depth: number):
 		// Unknown values collapse to one; a word longer than any real path cannot be opened and is not a path.
 		const word = raw.replace(/\uE000+/g, UNKNOWN)
 		if (i === pattern || word.length > 4096) continue
+		// `--volume=a:b`, `type=bind,source=x`, `-v a:b`, `-Cdir`: each piece after `=`, `:` or `,` may be a path.
 		const parts = [word]
-		const eq = word.indexOf('=')
-		if (eq > 0) parts.push(word.slice(eq + 1))
-		if (word.includes(':') && !word.includes('://')) parts.push(...word.split(':'))
+		if (/^-[A-Za-z]./.test(word)) parts.push(word.slice(2))
+		if (!word.includes('://')) {
+			for (const piece of word.split(/[:,]/).slice(0, 64)) {
+				parts.push(piece)
+				const eq = piece.indexOf('=')
+				if (eq > 0) parts.push(piece.slice(eq + 1))
+			}
+		}
 		for (const part of parts) {
 			if (part === '' || (part.startsWith('-') && part === word)) continue
 			const key = `${recursive ? 'r' : 'f'}${part}`
@@ -432,6 +454,7 @@ function checkWord(word: string, recursive: boolean, state: ReadState): string |
 	const rest = path.slice(slash + 1).toLowerCase().split('/').filter((part) => part !== '')
 	for (const base of resolveCandidates(folder, cwds, rules)) {
 		for (const root of [...rules.subpaths, ...rules.files]) {
+			if (Date.now() > state.until) return TOO_SLOW
 			if (root === base || !isWithin(root, base) || rules.allow.some((entry) => isWithin(root, entry))) continue
 			const below = root.slice(base.endsWith(sep) ? base.length : base.length + 1).split(sep)
 			let matched = true
@@ -449,29 +472,64 @@ function checkWord(word: string, recursive: boolean, state: ReadState): string |
 
 /** Whether one glob segment matches one name, as the shell matches it (a leading wildcard does not match a dot name). */
 function segmentMatches(pattern: string, name: string): boolean {
-	if (name.startsWith('.') && /^[*?[]/.test(pattern)) return false
-	let source = ''
-	for (let i = 0; i < pattern.length; i++) {
-		const c = pattern[i] ?? ''
-		if (c === '*') source += '.*'
-		else if (c === '?') source += '.'
-		else if (c === '[') {
-			const end = pattern.indexOf(']', i + 1)
-			if (end < 0) { source += '\\['; continue }
-			source += `[${pattern.slice(i + 1, end).replace(/^!/, '^').replace(/[\\\]]/g, '\\$&')}]`
-			i = end
-		} else if (c === '{') {
-			const end = pattern.indexOf('}', i + 1)
-			if (end < 0) { source += '\\{'; continue }
-			source += `(?:${pattern.slice(i + 1, end).split(',').map((alt) => alt.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')})`
-			i = end
-		} else source += c.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+	// The shell does not let `*`, `?` or a negated class match a leading dot; `[.]` does match it.
+	if (name.startsWith('.') && /^(?:[*?]|\[[!^])/.test(pattern)) return false
+	return braceAlternatives(pattern).some((alternative) => globMatch(alternative, name))
+}
+
+/** `a{b,c}d` as `abd` and `acd` (at most 64 alternatives; past that every name matches, which refuses). */
+function braceAlternatives(pattern: string): string[] {
+	const open = pattern.indexOf('{')
+	const close = open < 0 ? -1 : pattern.indexOf('}', open + 1)
+	if (close < 0) return [pattern]
+	const out: string[] = []
+	for (const middle of pattern.slice(open + 1, close).split(',')) {
+		for (const rest of braceAlternatives(pattern.slice(close + 1))) {
+			out.push(pattern.slice(0, open) + middle + rest)
+			if (out.length > 64) return ['*']
+		}
 	}
-	try {
-		return new RegExp(`^${source}$`).test(name)
-	} catch {
-		return true
+	return out
+}
+
+/** Glob match in O(pattern × name) time: `*` and `?` and `[...]`, with one backtrack point (no regex). */
+function globMatch(pattern: string, name: string): boolean {
+	let p = 0
+	let n = 0
+	let starP = -1
+	let starN = 0
+	while (n < name.length) {
+		const c = pattern[p]
+		if (c === '*') { starP = p++; starN = n; continue }
+		if (c !== undefined && (c === '?' || classMatches(pattern, p, name[n] ?? '') !== undefined || c === name[n])) {
+			const end = c === '[' ? classMatches(pattern, p, name[n] ?? '') : undefined
+			if (c === '[' && end === undefined) return false
+			p = end ?? p + 1
+			n++
+			continue
+		}
+		if (starP < 0) return false
+		p = starP + 1
+		n = ++starN
 	}
+	while (pattern[p] === '*') p++
+	return p === pattern.length
+}
+
+/** When `pattern[at]` opens a class that matches `char`, the index after its `]`; otherwise `undefined`. */
+function classMatches(pattern: string, at: number, char: string): number | undefined {
+	if (pattern[at] !== '[') return undefined
+	const end = pattern.indexOf(']', at + 2)
+	if (end < 0) return undefined
+	let body = pattern.slice(at + 1, end)
+	const negate = body.startsWith('!') || body.startsWith('^')
+	if (negate) body = body.slice(1)
+	let hit = false
+	for (let i = 0; i < body.length; i++) {
+		if (body[i + 1] === '-' && body[i + 2] !== undefined) { if (char >= (body[i] ?? '') && char <= (body[i + 2] ?? '')) hit = true; i += 2 }
+		else if (body[i] === char) hit = true
+	}
+	return hit !== negate ? end + 1 : undefined
 }
 
 /** The literal part of a glob pattern before its first wildcard, when the pattern names a location itself. */

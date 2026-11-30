@@ -41,7 +41,8 @@ planted key; with it, the same script is refused three ways and an ordinary read
    relative path into a store is refused (`cat config/shared/api.env`; relative words resolve in the call's `workdir`
    as well as the session's folder), and so is a recursive command (`grep -r`, `rg`, `find`, `du`, `tar`,
    `cp -r`/`-a`, `ls -R`, also behind `sudo -u x`, `nice -n 5`, `xargs`, `env` or `timeout`) over a folder that holds
-   a store (`grep -rn API_KEY "$HOME"`). Globs and unknown values are matched against the stores as the shell would
+   a store (`grep -rn API_KEY "$HOME"`); so are archivers and uploaders (`7z`, `rclone`, `restic`, `aws s3`, `docker
+   build`, ...), though no list of such tools is complete. Globs and unknown values are matched against the stores as the shell would
    match them (`cat ~/.s*/id_rsa` and `"$HOME/$d"` are refused, `ls ~/*.log` is not). This reads command text; it is
    a tripwire, not a sandbox.
 3. Makes `web_fetch` ask when the URL can carry data: longer than 400 characters, a query string longer than 160, an
@@ -173,7 +174,8 @@ home); each became a unit test and a rule-2 check. A model run is a sample, not 
   at run time (`cd` into a folder and then a relative name, an encoded name, a script) is not seen, only the first
   64 KiB of a command is read (a command that cannot be read within 750 ms is refused), and a command can send data
   out. Reading an unset variable as home can refuse an ordinary command such as `grep -r TODO $SRC` when `SRC` comes
-  from the environment. With it, the
+  from the environment, or `grep -r TODO $(git rev-parse --show-toplevel)` (the output of `$(...)` is unknown and read
+  as home the same way). The older literal check reads the whole text, comments included. With it, the
   OS sandbox covers values files (`.env`) only through the plugin's file-tool rule, not for commands, and on Linux the
   pattern that protects profiles made after DSH started does not apply (srt takes literal write paths there).
 - Under `--sandbox`, installing a plugin from the DSH web interface fails: it would write a protected profile patch.

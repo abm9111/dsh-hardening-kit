@@ -144,6 +144,19 @@ test('commands: words are split as the shell splits them, wrappers with options 
 	}
 })
 
+test('commands: third review: more walkers, option values, glob classes, defaults, and a glob that cannot stall', () => {
+	for (const command of ['7z a /tmp/x.7z ~', 'aws s3 sync ~ s3://bucket', 'rclone copy ~ remote:', 'docker build -t img ~', 'grep -d recurse KEY ~', 'cat ~/[.]ssh/id_ed25519', 'cat ~/{.ssh,.aws}/x',
+		'docker run --volume=innocent:/k alpine', 'docker run --mount type=bind,source=innocent,target=/k alpine', 'tar -Cinnocent -czf /tmp/x.tgz .', 'watch -n1 \'grep -rn KEY innocent\'', 'su -c \'cat innocent/api.env\'']) {
+		assert.notEqual(refuseCommandPaths(command, [work], rules), undefined, command)
+	}
+	for (const command of ['grep -rn KEY ${DIR:-.}', 'rg -n TODO ${ROOT:-src}', 'ls ~/?otes.txt', 'ls ~/[a-z]*.md', 'docker run -v "$PWD:/app" node']) {
+		assert.equal(refuseCommandPaths(command, [work], rules), undefined, command)
+	}
+	const started = Date.now()
+	refuseCommandPaths(`cat ~/${'*'.repeat(60)}z ~/${'*a'.repeat(40)}b`, [work], rules)
+	assert.ok(Date.now() - started < 500, `a starred glob took ${Date.now() - started} ms`)
+})
+
 test('commands: relative words resolve in the call\'s workdir too', () => {
 	// Found by a real-model run: bash with workdir set to home, then `grep -n KEY .aws/*`.
 	for (const workdir of [home, '~', '../..']) {
