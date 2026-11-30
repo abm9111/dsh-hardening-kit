@@ -86,8 +86,13 @@ settings built from the kit's lists (`src/sandbox.ts`):
 - reads: everything except the credential stores, agent transcripts and history files (DSH's own home stays readable);
 - writes: only DSH's home, temp folders and the folders you pass with `--allow-write`; the kit's folder and DSH's
   profile patches are denied even there;
-- network: only the hosts you pass with `--allow-domain`, through srt's proxy, plus local ports (DSH web's own port, a
-  local model server).
+- network: only the hosts you pass with `--allow-domain`, through srt's proxy, plus local ports on macOS (DSH web's own
+  port, a local model server).
+
+On Linux srt gives DSH its own network namespace, and DSH never sends loopback traffic through a proxy, so a model
+server on the host's `127.0.0.1` cannot be reached from inside. Serve it on another address of the machine and allow
+that address: `--allow-domain 192.0.2.10`. On Linux the launcher also creates `$DSH_HOME/cordis.patch.yml` (an empty
+list) if it is missing: srt can only make an existing file read-only, and DSH must be able to read it.
 
 ```
 npm install -g @anthropic-ai/sandbox-runtime     # or pass --srt /path/to/srt
@@ -124,6 +129,21 @@ plugin clears the seventh, and turns the identity-header check from WARN to PASS
 
 To run DSH web as a macOS LaunchAgent under the launcher, see `examples/macos-launchagent/guard-launchagent.sh`
 (`--dry-run` first; it backs the plist up, verifies the guarded start and restores on failure).
+
+## Tested with
+
+The real-DSH suite (`npm run test:integration`: planted key, each layer alone, launcher refusals, fetch guard,
+redaction, OS sandbox) on Node 26, sandbox-runtime 0.0.83:
+
+| DSH | macOS 27 (arm64) | Linux, Debian 12 (arm64, bubblewrap 0.8) |
+|---|---|---|
+| 0.2.1-rc.5 | 14/14 | not run |
+| 0.2.2-rc.5 (latest, next) | 14/14 | 14/14 |
+| 0.2.3-alpha.3 (alpha) | not run | not run |
+
+DSH 0.2.2 renamed the registry call the self-test uses (`guardReason` became `checkGuards`); the kit uses whichever
+the running DSH has. `.github/workflows/upstream.yml` runs the same suite daily on every DSH channel; a new DSH that
+breaks a layer shows there first, and the guard reports `DEGRADED` or refuses to start rather than run unproven.
 
 ## Limits
 

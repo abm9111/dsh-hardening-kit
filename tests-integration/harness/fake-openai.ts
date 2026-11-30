@@ -48,7 +48,8 @@ function chunk(id: string, delta: Record<string, unknown>, finish: string | null
 }
 
 /** Start a deterministic OpenAI-compatible server on 127.0.0.1 that answers one scripted turn per request. */
-export async function startFakeOpenAI(initialScript: readonly ScriptedTurn[]): Promise<FakeServer> {
+/** @param host - the address to listen on (loopback by default). */
+export async function startFakeOpenAI(initialScript: readonly ScriptedTurn[], host = '127.0.0.1'): Promise<FakeServer> {
 	const recorded: RecordedRequest[] = []
 	let script: readonly ScriptedTurn[] = initialScript
 	let cursor = 0
@@ -89,7 +90,7 @@ export async function startFakeOpenAI(initialScript: readonly ScriptedTurn[]): P
 		}
 		res.writeHead(404); res.end()
 	})
-	await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+	await new Promise<void>((resolve) => server.listen(0, host, resolve))
 	const port = (server.address() as AddressInfo).port
 	return {
 		port,

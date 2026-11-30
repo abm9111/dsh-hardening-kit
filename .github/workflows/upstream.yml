@@ -32,8 +32,12 @@ jobs:
           npm install --ignore-scripts "@deepseek-ai/dsh@${{ matrix.dsh }}"
           echo "DSH_BIN=$RUNNER_TEMP/dsh/node_modules/.bin/dsh" >> "$GITHUB_ENV"
           node -p "'DSH ' + require('@deepseek-ai/dsh/package.json').version"
-      - name: Install sandbox-runtime (macOS; the sandbox test is skipped elsewhere)
-        if: runner.os == 'macOS'
+      - name: Linux sandbox prerequisites (bubblewrap; Ubuntu 24.04 restricts user namespaces through AppArmor)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq bubblewrap socat ripgrep
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Install sandbox-runtime
         run: |
           mkdir -p "$RUNNER_TEMP/srt" && cd "$RUNNER_TEMP/srt"
           printf '{"private":true,"dependencies":{"@anthropic-ai/sandbox-runtime":"0.0.83"},"overrides":{"node-forge":"1.4.4"}}' > package.json

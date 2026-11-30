@@ -84,8 +84,20 @@ let env: NodeJS.ProcessEnv = process.env
 if (sandbox) {
 	const version = spawnSync(srt, ['--version'], { encoding: 'utf8', timeout: 30_000 })
 	if (version.status !== 0) refuse(`--sandbox needs sandbox-runtime: "${srt} --version" failed (${version.status ?? version.error?.message}); install it with "npm install -g @anthropic-ai/sandbox-runtime" or pass --srt`)
+	const dshHome = process.env['DSH_HOME'] ?? join(homedir(), '.dsh')
+	// On Linux srt cannot mark a file that does not exist read-only without also making it unreadable, and DSH reads
+	// $DSH_HOME/cordis.patch.yml at boot (EACCES there stops DSH). An empty list there means "no patches", as before.
+	const homePatch = join(dshHome, 'cordis.patch.yml')
+	if (process.platform === 'linux' && !existsSync(homePatch)) {
+		try {
+			writeFileSync(homePatch, '[]\n', { mode: 0o600, flag: 'wx' })
+			console.error(`dsh-guarded: sandbox: created ${homePatch} (an empty list) so the sandbox can make it read-only`)
+		} catch (error) {
+			refuse(`--sandbox on Linux needs ${homePatch} to exist and could not create it (${error instanceof Error ? error.message : String(error)})`)
+		}
+	}
 	const settings = buildSrtSettings({
-		home: homedir(), dshHome: process.env['DSH_HOME'] ?? join(homedir(), '.dsh'), kitRoot: fileURLToPath(new URL('../..', import.meta.url)), cwd: process.cwd(),
+		home: homedir(), dshHome, kitRoot: fileURLToPath(new URL('../..', import.meta.url)), cwd: process.cwd(),
 		guardTraces: !enabled.some((row) => row.text.includes('guardTraces: false')), extraRoots: [], allow: [], allowWrite, allowDomains,
 	})
 	const file = join(mkdtempSync(join(tmpdir(), 'dsh-guarded-')), 'srt-settings.json')
