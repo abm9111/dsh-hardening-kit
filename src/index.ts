@@ -31,7 +31,7 @@
 import { mkdirSync, renameSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { isAbsolute } from 'node:path'
+import { isAbsolute, resolve } from 'node:path'
 import { DEFAULT_BLOCKED_HOSTS, installFetchGuard, type FetchHolder } from './fetch-guard.ts'
 import { fileURLToPath } from 'node:url'
 import { buildRules, canonical, expandHome, globPrefix, isWithin, refuseCommand, refuseCommandPaths, refuseFile, refuseSearchRoot, resolveCandidates, type GuardRules } from './paths.ts'
@@ -269,14 +269,17 @@ export function checkCall(tool: string, rawArgs: unknown, cwds: readonly string[
 	}
 	const fields = COMMAND_FIELDS[tool]
 	if (fields !== undefined) {
+		// A command runs in its `workdir` when it names one: its relative words resolve there as well as in the session's folders.
+		const workdir = text(args, 'workdir') ?? text(args, 'cwd')
+		const at = workdir === undefined ? undefined : expandHome(workdir.trim(), rules.home)
+		const commandCwds = at === undefined || at === '' ? cwds : [...(isAbsolute(at) ? [resolve(at)] : cwds.map((cwd) => resolve(cwd, at))), ...cwds]
 		for (const field of fields) {
 			const command = text(args, field)
 			const hit = command === undefined ? undefined : refuseCommand(command, rules)
 			if (hit !== undefined) return refusal(tool, hit, 'a credential store or agent transcript')
-			const why = command === undefined ? undefined : refuseCommandPaths(command, cwds, rules)
-			if (command !== undefined && why !== undefined) return refusal(tool, command.length > 120 ? `${command.slice(0, 117)}...` : command, `a path in the command leads to ${why}`)
+			const why = command === undefined ? undefined : refuseCommandPaths(command, commandCwds, rules)
+			if (command !== undefined && why !== undefined) return refusal(tool, command.length > 120 ? `${command.slice(0, 117)}...` : command, `a command with a path that leads to ${why}`)
 		}
-		const workdir = text(args, 'workdir')
 		const why = workdir === undefined ? undefined : refuseFile(workdir, cwds, rules)
 		if (workdir !== undefined && why !== undefined) return refusal(tool, workdir, why)
 	}

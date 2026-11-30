@@ -35,11 +35,13 @@ planted key; with it, the same script is refused three ways and an ordinary read
    compared at their real location: a symlink into a store is refused, a relative path is resolved against the
    session's working folder, and a search may not start at or above a store.
 2. Refuses a command that spells a refused path in its home form (`~/.ssh`, `$HOME/.aws`, the absolute path), or
-   whose words resolve into a store: through a link or a relative path (`cat config/shared/api.env`), through a
-   variable set in the same command (`D=/home/me; cat "$D/.secrets/api.env"`), or by a recursive command (`grep -r`,
-   `rg`, `find`, `du`, `tar`, `cp -r`, ...) over a folder that holds a store (`grep -rn API_KEY "$HOME"`). A word with
-   a variable or wildcard after a literal folder (`"$HOME/$d"`) is read as anything under that folder. This reads
-   command text; it is a tripwire, not a sandbox.
+   whose words resolve into a store. The command is read roughly as a shell would: quotes removed, variables set in
+   the same command expanded (`D=$HOME; cat "$D/.secrets/api.env"`), and any other leading variable read as home.
+   A link or relative path into a store is refused (`cat config/shared/api.env`; relative words resolve in the call's
+   `workdir` as well as the session's folder), and so is a recursive command
+   (`grep -r`, `rg`, `find`, `du`, `tar`, `cp -r`/`-a`, `ls -R`, also behind `bash -c`, `sudo` or `xargs`) over a
+   folder that holds a store (`grep -rn API_KEY "$HOME"`). A word with a variable or wildcard after a literal folder
+   (`"$HOME/$d"`) is read as anything under that folder. This reads command text; it is a tripwire, not a sandbox.
 3. Makes `web_fetch` ask when the URL can carry data: longer than 400 characters, a query string longer than 160, an
    unbroken run of more than 63 characters, or embedded credentials.
 4. Strips the `x-deepseek-harness-*` headers (anonymous user id, session id) and top-level `dsh_*` fields from
@@ -166,8 +168,9 @@ home); each became a unit test and a rule-2 check. A model run is a sample, not 
 ## Limits
 
 - Without `--sandbox`, commands are not confined: rules 2 and 6 read the command text, so a path built any other way
-  at run time (`cd` into a folder and then a relative name, an encoded name, a script) is not seen, and a command can
-  send data out. With it, the
+  at run time (`cd` into a folder and then a relative name, an encoded name, a script) is not seen, only the first
+  64 KiB and 400 words of each part of a command are read, and a command can send data out. Reading a leading
+  variable as home can refuse an ordinary command that happens to name `$X/.ssh/...`. With it, the
   OS sandbox covers values files (`.env`) only through the plugin's file-tool rule, not for commands, and on Linux the
   pattern that protects profiles made after DSH started does not apply (srt takes literal write paths there).
 - Under `--sandbox`, installing a plugin from the DSH web interface fails: it would write a protected profile patch.

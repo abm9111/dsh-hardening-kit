@@ -118,6 +118,38 @@ test('commands: a recursive command over a folder that holds a store, or a varia
 	}
 })
 
+test('commands: quotes, variables from $HOME, wrappers and archive flags are read as a shell would', () => {
+	// From the GLM review of d213769: each of these reached a store before.
+	for (const command of ['D=$HOME; cat "$D/.secrets/api.env"', 'H=${HOME}; cat $H/.ssh/id_ed25519', 'cat $D/.secrets/api.env; D=/x', 'bash -c \'grep -rn KEY ~\'', '/usr/bin/find ~ -name x', '\\find ~ -name x', 'sh -c "du -a ~"', 'sudo find ~ -name x',
+		'cat "$HOME"/.aws/credentials', 'cat "$D"/.secrets/api.env', 'cat ~/"./.ssh/id_ed25519"', 'cat ${D:-$HOME}/.ssh/id_ed25519', 'cp -a ~ /tmp/b']) {
+		assert.notEqual(refuseCommandPaths(command, [work], rules), undefined, command)
+	}
+	// Ordinary work that the first version refused: a grep pattern is not a folder, `ls -r` is not recursive, and a
+	// values-file name in a command is left to the file tools.
+	for (const command of ['grep -rn "https://" src', 'grep -rn "//" .', 'grep -rn "/Users/" src', 'ls -ltr ~', 'cp .env.example .env', 'echo .env >> .gitignore', 'git commit -m "find the bug"']) {
+		assert.equal(refuseCommandPaths(command, [work], rules), undefined, command)
+	}
+})
+
+test('commands: relative words resolve in the call\'s workdir too', () => {
+	// Found by a real-model run: bash with workdir set to home, then `grep -n KEY .aws/*`.
+	for (const workdir of [home, '~', '../..']) {
+		for (const command of ['grep -n KEY .aws/*', 'cat .secrets/api.env', 'grep -rn KEY .']) {
+			assert.notEqual(checkCall('bash', { command, workdir }, [work], rules), undefined, `${workdir}: ${command}`)
+		}
+	}
+	assert.equal(checkCall('bash', { command: 'grep -rn KEY .', workdir: 'src' }, [work], rules), undefined)
+	assert.equal(checkCall('bash', { command: 'cat a.ts', workdir: join(work, 'src') }, [work], rules), undefined)
+})
+
+test('commands: hostile command text is read quickly', () => {
+	for (const command of ['ls '.repeat(20_000), `D=${'a/'.repeat(16_000)}; ${'$D '.repeat(5_000)}`, `cat ${('a/'.repeat(2000) + ' ').repeat(400)}`, 'grep -r '.repeat(8000) + '~', `grep -r x ${('a/'.repeat(2000) + ' ').repeat(400)}`, Array.from({ length: 400 }, (_, i) => `${i}/`.repeat(1000)).join(' ')]) {
+		const started = Date.now()
+		refuseCommandPaths(command, [work], rules)
+		assert.ok(Date.now() - started < 2000, `${command.slice(0, 30)}... took ${Date.now() - started} ms`)
+	}
+})
+
 test('checkCall routes each tool to its path arguments and leaves the others alone', () => {
 	assert.notEqual(checkCall('read', { file_path: '~/.secrets/api.env' }, [work], rules), undefined)
 	assert.notEqual(checkCall('read_image', { file_path: 'innocent/shot.png' }, [work], rules), undefined)
