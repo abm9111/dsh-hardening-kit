@@ -653,3 +653,9 @@ test('redactor: a worker that never becomes ready is withheld at the start deadl
 	assert.ok(Date.now() - started < 4000, 'withheld by the start deadline, not the scan deadline')
 	await redactor.stop()
 })
+
+test('redact: the global true/false/null allowlist matches only the whole secret, not a secret that contains the word', () => {
+	const set = compileRules([{ id: 'pw', regex: 'pw=([A-Za-z0-9-]+)', keywords: ['pw='], secretGroup: 1 }], GLOBAL_ALLOWLIST)
+	for (const secret of ['falseX9kQ2mZ7vT', 'trueLove-9fK2xQ', 'k3Vq8ZpN2null']) assert.equal(redactText(`pw=${secret}`, set).hits.length, 1, `not redacted: ${secret}`)
+	for (const word of ['false', 'TRUE', 'null']) assert.deepEqual(redactText(`pw=${word}`, set).hits, [], `${word} alone is allowlisted`)
+})

@@ -42,7 +42,9 @@ SOFTWARE.
   `scripts/gen-gitleaks-rules.py`), and the matching logic in `src/redact.ts` (secret group, entropy and allowlist
   handling follow `detect/detect.go`)
 - Changes: rules converted from Go to JavaScript regex syntax at load time; `generic-api-key`, path-only rules, path
-  allowlists and literal example keys in allowlists left out; lazy optional prefixes trimmed for speed.
+  allowlists and literal example keys in allowlists left out; lazy optional prefixes trimmed for speed; the global
+  allowlist `(?i)^true|false|null$` anchored as `(?i)^(?:true|false|null)$`, so a secret that merely contains one of
+  those words is still masked.
 
 ```
 MIT License

@@ -20,13 +20,18 @@ OUT = Path(__file__).resolve().parent.parent / "src" / "gitleaks-rules.generated
 
 LITERAL_TOKEN = re.compile(r"[A-Za-z0-9_-]{20,}")
 
+# Upstream regexes this kit changes on purpose. gitleaks' global allowlist means "the secret is just true, false or
+# null", but `|` binds looser than `^`/`$`, so as written it lets through any secret that starts with "true",
+# contains "false" or ends with "null". The kit anchors the whole alternation.
+FIXES = {"(?i)^true|false|null$": "(?i)^(?:true|false|null)$"}
+
 
 def allowlist(entry: dict) -> dict | None:
     kept = {k: entry[k] for k in ("regexes", "stopwords", "regexTarget", "condition") if k in entry}
     # Literal example keys in an allowlist would trip this repo's own secret scanners; without them those public
     # examples are masked too, which is harmless.
     if "regexes" in kept:
-        kept["regexes"] = [rx for rx in kept["regexes"] if not LITERAL_TOKEN.fullmatch(rx)]
+        kept["regexes"] = [FIXES.get(rx, rx) for rx in kept["regexes"] if not LITERAL_TOKEN.fullmatch(rx)]
     if not kept.get("regexes") and not kept.get("stopwords"):
         return None
     return kept
@@ -111,6 +116,7 @@ def main(src: Path, sha: str) -> None:
         f"// {len(rules)} rules (left out: path-only rules, path allowlists, {', '.join(sorted(SKIP))}).\n"
         "// A literal run of 20+ letters or digits in a pattern starts with a one-character class (`[Y]mVk...`): the same\n"
         "// match, but this file's own text does not match its rules.\n"
+        "// Changed on purpose: the global allowlist's true|false|null alternation is anchored (FIXES in the script).\n"
         "import type { GitleaksAllowlist, GitleaksRule } from './redact.ts'\n\n"
         f"export const GLOBAL_ALLOWLIST: GitleaksAllowlist = {json.dumps(global_list, indent=1)}\n"
         f"export const RULES: readonly GitleaksRule[] = {json.dumps(rules, indent=1)}\n"

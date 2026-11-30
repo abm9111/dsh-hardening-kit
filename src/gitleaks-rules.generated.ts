@@ -4,11 +4,12 @@
 // 220 rules (left out: path-only rules, path allowlists, generic-api-key).
 // A literal run of 20+ letters or digits in a pattern starts with a one-character class (`[Y]mVk...`): the same
 // match, but this file's own text does not match its rules.
+// Changed on purpose: the global allowlist's true|false|null alternation is anchored (FIXES in the script).
 import type { GitleaksAllowlist, GitleaksRule } from './redact.ts'
 
 export const GLOBAL_ALLOWLIST: GitleaksAllowlist = {
  "regexes": [
-  "(?i)^true|false|null$",
+  "(?i)^(?:true|false|null)$",
   "^(?i:a+|b+|c+|d+|e+|f+|g+|h+|i+|j+|k+|l+|m+|n+|o+|p+|q+|r+|s+|t+|u+|v+|w+|x+|y+|z+|\\*+|\\.+)$",
   "^\\$(?:\\d+|{\\d+})$",
   "^\\$(?:[A-Z_]+|[a-z_]+)$",
