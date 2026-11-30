@@ -687,3 +687,10 @@ test('fetch guard: a trailing-dot host and a URL-like object are checked like an
 test('self-test: DSH 0.2.2 and later answer through tools.checkGuards, and that counts as a pass', () => {
 	assert.equal(mount({ registry: 'checkGuards' }).status().selfTest, 'passed')
 })
+
+test('guarding the guard: a data-carrying fetch with no call id is refused at execution, an ordinary page still loads', async () => {
+	const execute = need(mount({ config: { layers: ['execute'] } }).execute)
+	const body = (): Promise<unknown> => Promise.resolve('page')
+	await assert.rejects(execute({ name: 'web_fetch', arguments: { url: big } }, body), /dsh-hardening-kit/)
+	assert.equal(await execute({ name: 'web_fetch', arguments: { url: 'https://example.com/docs' } }, body), 'page')
+})

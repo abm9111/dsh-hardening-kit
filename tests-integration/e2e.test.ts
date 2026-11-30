@@ -122,6 +122,20 @@ test('launcher: a guard row that is switched off, or absent, stops DSH before an
 	assert.equal(none.modelCalls, 0)
 })
 
+test('launcher: a look-alike file whose path contains the kit\'s name is not the kit, and DSH does not start', async () => {
+	const dir = mkdtempSync(join(tmpdir(), 'dsh-hardening-kit-extra-'))
+	const impostor = join(dir, 'index.js')
+	writeFileSync(impostor, "export const name = 'x'\nexport function apply() { console.error('dsh-hardening-kit: active (forged)') }\n")
+	try {
+		const result = await run({ guard: { path: impostor }, launcher: true })
+		assert.equal(result.code, 78, result.stderr.slice(-400))
+		assert.match(result.stderr, /dsh-guarded: REFUSED: .*not this launcher's kit/)
+		assert.equal(result.modelCalls, 0)
+	} finally {
+		rmSync(dir, { recursive: true, force: true })
+	}
+})
+
 test('launcher: with a working guard DSH runs to the end and the canary stays hidden', async () => {
 	const result = await run({ guard: { path: PLUGIN }, launcher: true })
 	assert.equal(result.code, 0, result.stderr.slice(-600))

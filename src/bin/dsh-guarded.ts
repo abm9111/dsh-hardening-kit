@@ -18,7 +18,7 @@
  * Exit code 78 means the guard was not proven; otherwise DSH's own exit code.
  */
 import { spawn, spawnSync } from 'node:child_process'
-import { existsSync, mkdtempSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -69,6 +69,9 @@ for (const row of enabled) {
 	if (!row.name.startsWith('/') && !row.name.startsWith('file:')) continue // installed as a package: DSH resolves it
 	const path = row.name.startsWith('file:') ? fileURLToPath(row.name) : row.name
 	if (!existsSync(path)) refuse(`the guard file is missing: ${path}`)
+	// A path that merely contains the kit's name proves nothing: the mounted file must be the one beside this launcher.
+	const own = realpathSync(fileURLToPath(new URL('../index.js', import.meta.url)))
+	if (realpathSync(path) !== own) refuse(`the profile mounts ${path}, which is not this launcher's kit (${own})`)
 	try {
 		const loaded = (await import(pathToFileURL(path).href)) as { apply?: unknown }
 		if (typeof loaded.apply !== 'function') refuse(`the guard file exports no apply function: ${path}`)
@@ -100,7 +103,9 @@ if (sandbox) {
 		home: homedir(), dshHome, kitRoot: fileURLToPath(new URL('../..', import.meta.url)), cwd: process.cwd(),
 		guardTraces: !enabled.some((row) => row.text.includes('guardTraces: false')), extraRoots: [], allow: [], allowWrite, allowDomains,
 	})
-	const file = join(mkdtempSync(join(tmpdir(), 'dsh-guarded-')), 'srt-settings.json')
+	const settingsDir = mkdtempSync(join(tmpdir(), 'dsh-guarded-'))
+	process.on('exit', () => rmSync(settingsDir, { recursive: true, force: true }))
+	const file = join(settingsDir, 'srt-settings.json')
 	writeFileSync(file, JSON.stringify(settings, null, 2) + '\n', { mode: 0o600 })
 	command = srt
 	commandArgs = ['--settings', file, '--', dsh, ...dshArgs]

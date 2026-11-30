@@ -137,8 +137,8 @@ redaction, OS sandbox) on Node 26, sandbox-runtime 0.0.83:
 
 | DSH | macOS 27 (arm64) | Linux, Debian 12 (arm64, bubblewrap 0.8) |
 |---|---|---|
-| 0.2.1-rc.5 | 14/14 | not run |
-| 0.2.2-rc.5 (latest, next) | 14/14 | 14/14 |
+| 0.2.1-rc.5 | 15/15 | not run |
+| 0.2.2-rc.5 (latest, next) | 15/15 | 15/15 |
 | 0.2.3-alpha.3 (alpha) | not run | not run |
 
 DSH 0.2.2 renamed the registry call the self-test uses (`guardReason` became `checkGuards`); the kit uses whichever

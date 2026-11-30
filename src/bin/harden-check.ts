@@ -27,7 +27,7 @@ const profile = option('--profile') ?? 'web'
 const checks: Check[] = []
 const add = (id: string, level: Level, detail: string): void => { checks.push({ id, level, detail }) }
 
-const dumped = spawnSync(dsh, ['--profile', profile, '--dump-config'], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })
+const dumped = spawnSync(dsh, ['--profile', profile, '--dump-config'], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout: 120_000 })
 if (dumped.status !== 0) { console.error(`harden-check: "${dsh} --profile ${profile} --dump-config" failed (${dumped.status ?? dumped.error?.message}); pass --dsh and --profile`); process.exit(2) }
 const rows = parseRows(dumped.stdout)
 const on = (name: string): Row[] => findRows(rows, name).filter((row) => row.state !== 'disabled')

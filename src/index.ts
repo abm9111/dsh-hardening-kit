@@ -444,6 +444,12 @@ export function apply(ctx: GuardContext, raw?: unknown, hooks: GuardHooks = {}):
 					try {
 						reason = checkCall(exec.name, exec.arguments, foldersOf(exec), rules, protect)
 						const id = callId(exec)
+						// Approval is matched by call id. A data-carrying fetch without one cannot be shown to have been approved.
+						if (id === undefined && reason === undefined && exec.name === 'web_fetch') {
+							const url = isRecord(exec.arguments) ? text(exec.arguments, 'url') : undefined
+							const why = fetchNeedsApproval(url ?? '', config)
+							if (why !== undefined) reason = `dsh-hardening-kit: web_fetch refused: the call has no id, so its approval cannot be checked, and ${why}.`
+						}
 						if (id !== undefined) {
 							const hadPre = passedPre.delete(id)
 							const hadGuard = passedGuard.delete(id)
