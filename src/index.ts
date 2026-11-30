@@ -70,7 +70,7 @@ export type PostDecision =
 export type PostExecute = (exec: ToolExecution, result: ToolResultLike, next: () => Promise<PostDecision>) => Promise<PostDecision>
 /** The part of the DSH plugin context this plugin uses. */
 export interface GuardContext {
-	readonly tools?: { guard(guard: ToolGuard): unknown; guardReason?(exec: ToolExecution): string | undefined }
+	readonly tools?: { guard(guard: ToolGuard): unknown; guardReason?(exec: ToolExecution): string | undefined; checkGuards?(exec: ToolExecution): { readonly reason: string } | undefined }
 	readonly workingDirectory?: { ensure(agent: object, signal?: AbortSignal): Promise<string>; get?(session: unknown): string | undefined }
 	inject(services: readonly string[], callback: (ctx: GuardContext) => void): unknown
 	/** Cordis: run `setup` now and its returned cleanup when the plugin is disposed (absent in some test fakes). */
@@ -474,12 +474,17 @@ export function apply(ctx: GuardContext, raw?: unknown, hooks: GuardHooks = {}):
 		// Self-test: DSH's own registry must return this guard's refusal for a credential path (the path is never created).
 		if (up.includes('guard')) {
 			const probe: ToolExecution = { name: 'read', arguments: { file_path: join(config.home, '.secrets', 'dsh-hardening-kit-self-test') }, callId: 'dsh-hardening-kit-self-test' }
-			if (typeof tools.guardReason !== 'function') {
+			// DSH 0.2.2 made the registry's guard check public as checkGuards (a denial object); before that it was the
+			// private guardReason (a string).
+			const ask = typeof tools.checkGuards === 'function'
+				? (exec: ToolExecution): string | undefined => tools.checkGuards?.(exec)?.reason
+				: typeof tools.guardReason === 'function' ? (exec: ToolExecution): string | undefined => tools.guardReason?.(exec) : undefined
+			if (ask === undefined) {
 				status.selfTest = 'skipped'
-				degrade('self-test skipped: this DSH has no tools.guardReason, so the guard layer is unproven')
+				degrade('self-test skipped: this DSH has neither tools.checkGuards nor tools.guardReason, so the guard layer is unproven')
 			} else {
 				let verdict: string | undefined
-				try { verdict = tools.guardReason(probe) } catch (error) { verdict = undefined; degrade(`self-test probe threw (${message(error)})`) }
+				try { verdict = ask(probe) } catch (error) { verdict = undefined; degrade(`self-test probe threw (${message(error)})`) }
 				passedGuard.delete('dsh-hardening-kit-self-test')
 				if (typeof verdict === 'string' && verdict.includes('dsh-hardening-kit')) status.selfTest = 'passed'
 				else if (typeof verdict === 'string') status.selfTest = 'shadowed' // another plugin's guard refused first: the registry does consult guards

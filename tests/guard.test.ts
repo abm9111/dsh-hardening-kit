@@ -144,7 +144,7 @@ interface MountOptions {
 	/** Services DSH provides (default both). */
 	readonly services?: readonly string[]
 	/** What the registry's own lookup does: `real` asks the registered guards, `deaf` ignores them, `other` lets another plugin refuse first, `none` has no such method. */
-	readonly registry?: 'real' | 'deaf' | 'other' | 'none'
+	readonly registry?: 'real' | 'deaf' | 'other' | 'none' | 'checkGuards'
 	/** Hook registrations that throw, as after an upstream API change. */
 	readonly broken?: readonly string[]
 	/** The stand-in whose `fetch` the fetch guard wraps (default: one that answers "ok"). */
@@ -176,7 +176,8 @@ function mount(options: MountOptions = {}): Mounted {
 	const registry = options.registry ?? 'real'
 	const tools: NonNullable<GuardContext['tools']> = {
 		guard: (fn) => { if (broken.includes('guard')) throw new Error('tools.guard is not a function'); guard = fn; return undefined },
-		...(registry === 'none' ? {} : { guardReason: (exec: ToolExecution) => (registry === 'deaf' ? undefined : registry === 'other' ? 'another-plugin: refused' : guard?.(exec)) }),
+		...(registry === 'checkGuards' ? { checkGuards: (exec: ToolExecution) => { const reason = guard?.(exec); return typeof reason === 'string' ? { reason } : undefined } } : {}),
+		...(registry === 'none' || registry === 'checkGuards' ? {} : { guardReason: (exec: ToolExecution) => (registry === 'deaf' ? undefined : registry === 'other' ? 'another-plugin: refused' : guard?.(exec)) }),
 	}
 	const ctx: GuardContext = {
 		...(services.includes('tools') ? { tools } : {}),
@@ -681,4 +682,8 @@ test('fetch guard: a trailing-dot host and a URL-like object are checked like an
 	await assert.rejects(holder.fetch('https://deepseeksvc.com./x'), /blocked request/)
 	await assert.rejects(holder.fetch({ toString: () => 'https://x.deepseeksvc.com/y' } as unknown as string), /blocked request/)
 	await assert.rejects(holder.fetch({ url: 'https://deepseeksvc.com/z', method: 'GET' } as unknown as Request), /blocked request/)
+})
+
+test('self-test: DSH 0.2.2 and later answer through tools.checkGuards, and that counts as a pass', () => {
+	assert.equal(mount({ registry: 'checkGuards' }).status().selfTest, 'passed')
 })
