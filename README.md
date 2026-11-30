@@ -12,7 +12,7 @@ Fail-closed hardening for [DeepSeek Harness](https://github.com/deepseek-ai/deep
 - **`examples/privacy.patch.yml`**, profile rows that turn DSH's uploads and telemetry off and start new sessions in
   `workspace-write`.
 
-Status: draft, tested on DSH 0.2.1-rc.5 on macOS. Not published to npm.
+Status: v0.1.0, tested on DSH 0.2.1-rc.5 and 0.2.2-rc.5 (macOS, Linux). Not published to npm; install from a checkout.
 
 ## Why
 
@@ -46,7 +46,8 @@ planted key; with it, the same script is refused three ways and an ordinary read
    match them (`cat ~/.s*/id_rsa` and `"$HOME/$d"` are refused, `ls ~/*.log` is not). This reads command text; it is
    a tripwire, not a sandbox.
 3. Makes `web_fetch` ask when the URL can carry data: longer than 400 characters, a query string longer than 160, an
-   unbroken run of more than 63 characters, or embedded credentials.
+   unbroken run of more than 63 characters, more than 120 characters in long (24+) path or fragment segments, or
+   embedded credentials.
 4. Strips the `x-deepseek-harness-*` headers (anonymous user id, session id) and top-level `dsh_*` fields from
    outgoing requests, and refuses requests to DSH's telemetry host. No profile row turns those headers off. This fetch
    guard is ported from [ScarletKc/dsh-no-telemetry](https://github.com/ScarletKc/dsh-no-telemetry) (MIT, see
@@ -58,7 +59,7 @@ planted key; with it, the same script is refused three ways and an ordinary read
    with a deadline: a result whose scan does not finish is withheld, not shown. A write, edit or command that carries
    a marker is refused, so a redacted read cannot overwrite the real value. `tests-integration/redact.test.ts` shows
    both on a real DSH.
-6. Refuses writes to its own folder and to DSH's profile patches (`$DSH_HOME/cordis.patch.yml` and each profile's
+6. Refuses writes to its own folder, its status file and DSH's profile patches (`$DSH_HOME/cordis.patch.yml` and each profile's
    `cordis.patch.yml`, which decide what plugins load), and commands that name them, so a session cannot switch the
    guard off or rewrite it for the next start. DSH rewrites each profile's `cordis.yml` itself, so that stays writable.
 
@@ -75,7 +76,7 @@ A plugin that silently fails to load protects nothing, and DSH ships several pre
 | The plugin file is missing, does not import, or its row is off | `dsh-guarded` preflight, before DSH starts | DSH is not started (exit 78) |
 | DSH reports the row "did not activate", or it never says `active` | `dsh-guarded` boot watch (30 s) | DSH is stopped (exit 78) |
 | A service it needs was renamed and never arrives | deadline inside the plugin (`armTimeoutMs`, 15 s) | hard failure: the process exits |
-| A hook no longer registers | each layer registers on its own; one left is enough | `DEGRADED` in the log and status file |
+| A hook no longer registers | each layer registers on its own; one left is enough | `DEGRADED` in the log and status file; the redaction hook has no second layer, so its loss is a hard failure |
 | No hook registers at all | count of mounted layers | hard failure: the process exits |
 | The registry stops consulting guards | startup self-test: DSH's own guard registry is asked about a credential path | degraded, or hard failure when no other layer is up |
 | A tool runs without having passed the gate | the execute wrapper checks every call again and compares call ids | the call is still refused; `DEGRADED` recorded |
@@ -182,6 +183,9 @@ home); each became a unit test and a rule-2 check. A model run is a sample, not 
   Change profiles from a shell outside the sandbox.
 - A search inside a workspace still returns lines from a project's own `.env` if one exists there; redaction hides the
   values that match a gitleaks rule, not every value.
+- A search from the workspace (`grep`, `glob` with no store in its path) does not look for links inside it: DSH's
+  ripgrep does not follow links, so a link to a store inside the workspace is not searched today. A future DSH that
+  follows links would change that; `glob` patterns whose literal folders lead into a store are refused already.
 - `web_search` queries go to the search provider without asking, and a short value can leave in a short URL. Rule 3
   stops bulk data in one request.
 - Redaction catches what gitleaks' provider rules recognize. A password, a key with no known shape, or a secret split

@@ -214,8 +214,8 @@ export function refuseSearchRoot(path: string, cwds: readonly string[], rules: G
  * @param command - the command text.
  * @param cwds - working folders a relative word may resolve against (the call's `workdir` first, when it has one).
  */
-export function refuseCommandPaths(command: string, cwds: readonly string[], rules: GuardRules): string | undefined {
-	const state: ReadState = { until: Date.now() + DEADLINE_MS, seen: new Set(), vars: new Map(), cwds, rules }
+export function refuseCommandPaths(command: string, cwds: readonly string[], rules: GuardRules, searchRoots = true): string | undefined {
+	const state: ReadState = { until: Date.now() + DEADLINE_MS, seen: new Set(), vars: new Map(), cwds, rules, searchRoots }
 	try {
 		return readCommand(command.length > LIMIT ? command.slice(0, LIMIT) : command, state, 0)
 	} catch (error) {
@@ -251,7 +251,7 @@ const SHELLS = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh', 'fish', 'su', 'scrip
 /** Tools whose first plain argument is a pattern, not a path. */
 const PATTERN_FIRST = new Set(['grep', 'egrep', 'fgrep', 'rg', 'ag', 'ack'])
 
-interface ReadState { readonly until: number; readonly seen: Set<string>; readonly vars: Map<string, string>; readonly cwds: readonly string[]; readonly rules: GuardRules }
+interface ReadState { readonly until: number; readonly seen: Set<string>; readonly vars: Map<string, string>; readonly cwds: readonly string[]; readonly rules: GuardRules; readonly searchRoots: boolean }
 class TooLarge extends Error {}
 
 /** Splits a command into segments of words and checks each segment as soon as it ends, so assignments apply in order. */
@@ -428,7 +428,7 @@ function readSegment(words: readonly string[], state: ReadState, depth: number):
 			if (state.seen.has(key)) continue
 			state.seen.add(key)
 			if (Date.now() > state.until) return TOO_SLOW
-			const why = checkWord(part, recursive, state)
+			const why = checkWord(part, recursive && state.searchRoots, state)
 			if (why !== undefined) return why
 		}
 	}

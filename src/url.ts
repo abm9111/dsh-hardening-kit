@@ -37,6 +37,10 @@ export function fetchNeedsApproval(raw: string, limits: UrlLimits): string | und
 	if (raw.length > limits.maxUrlChars) return `the URL is ${raw.length} characters long`
 	if (query.length > limits.maxQueryChars) return `the query string is ${query.length} characters long`
 	if (url.username !== '' || url.password !== '') return 'the URL carries credentials'
+	// Many short opaque segments carry as much as one long run (`/AAAA…/BBBB…/…`): count the long ones together.
+	const long = `${url.pathname}/${url.hash}`.split(/[/#]/).filter((segment) => segment.length >= 24)
+	const carried = long.reduce((sum, segment) => sum + segment.length, 0)
+	if (carried > 120) return `the URL carries ${carried} characters in long path segments`
 	let run = 0
 	for (const char of `${url.hostname}${url.pathname}?${query}#${url.hash}`) {
 		run = /[A-Za-z0-9+/=_%-]/.test(char) && char !== '/' ? run + 1 : 0

@@ -41,7 +41,7 @@ import { isProtected, namedInCommand, protectedPaths } from './sandbox.ts'
 import { DEFAULT_LIMITS, fetchNeedsApproval, type FetchAsk, type UrlLimits } from './url.ts'
 
 export const name = 'dsh-hardening-kit'
-export const VERSION = '0.2.0'
+export const VERSION = '0.1.0'
 /** Empty on purpose: see "Guarding the guard" above. */
 export const inject: readonly string[] = []
 
@@ -205,6 +205,18 @@ function text(args: Record<string, unknown>, field: string): string | undefined 
 	return typeof value === 'string' && value !== '' ? value : undefined
 }
 
+/**
+ * A command word that resolves into a protected folder (the kit, a profile patch, the status folder) by any spelling
+ * the command reader understands: relative (`../kit/lib/index.js`), through a variable or a link. Recursive reads of a
+ * folder above them do not count: protection is about changing these files (Grok review, v0.1.0).
+ */
+function protectedWord(command: string, cwds: readonly string[], rules: GuardRules, protect: readonly string[]): string | undefined {
+	const roots = protect.filter((entry) => !entry.includes('*')).map((entry) => entry.toLowerCase())
+	if (roots.length === 0) return undefined
+	const scoped: GuardRules = { ...rules, subpaths: roots, files: [], allow: [], allowNames: [], denyNames: [] }
+	return refuseCommandPaths(command, cwds.length > 0 ? cwds : [rules.home], scoped, false) === undefined ? undefined : 'a path the guard protects'
+}
+
 const FILE_TOOLS = new Set(['read', 'read_image', 'write', 'edit', 'str_replace_editor'])
 /** File tools that can change a file (DSH's optional str_replace_editor views, creates and edits through one name). */
 const WRITE_TOOLS = new Set(['write', 'edit', 'str_replace_editor'])
@@ -220,7 +232,14 @@ function refusal(tool: string, what: string, why: string): string {
  * @param protect - folders no write may touch: DSH's profiles and the kit's own folder.
  */
 export function checkCall(tool: string, rawArgs: unknown, cwds: readonly string[], rules: GuardRules, protect: readonly string[] = []): string | undefined {
-	const args = isRecord(rawArgs) ? rawArgs : {}
+	// A tool's arguments arrive as an object; a JSON string (the wire shape) is read as one. Anything else carries no
+	// readable path, so a tool that takes paths, commands or URLs is refused rather than passed (Grok review, v0.1.0).
+	let parsed: unknown = rawArgs
+	if (typeof rawArgs === 'string') { try { parsed = JSON.parse(rawArgs) } catch { parsed = undefined } }
+	if (!isRecord(parsed) && (FILE_TOOLS.has(tool) || COMMAND_FIELDS[tool] !== undefined || tool === 'web_fetch' || tool === 'grep' || tool === 'glob')) {
+		return refusal(tool, 'its arguments', 'not an object this guard can read')
+	}
+	const args = isRecord(parsed) ? parsed : {}
 	if (protect.length > 0 && WRITE_TOOLS.has(tool)) {
 		for (const field of ['file_path', 'path']) {
 			const path = text(args, field)
@@ -233,7 +252,7 @@ export function checkCall(tool: string, rawArgs: unknown, cwds: readonly string[
 	if (protect.length > 0 && COMMAND_FIELDS[tool] !== undefined) {
 		for (const field of COMMAND_FIELDS[tool] ?? []) {
 			const command = text(args, field)
-			const entry = command === undefined ? undefined : namedInCommand(command, protect, rules.home)
+			const entry = command === undefined ? undefined : namedInCommand(command, protect, rules.home) ?? protectedWord(command, cwds, rules, protect)
 			if (entry !== undefined) return `dsh-hardening-kit: "${tool}" refused: the command names ${entry}, which this guard protects (a DSH profile patch, or the guard itself). Ask the user to make that change.`
 		}
 	}
@@ -254,8 +273,12 @@ export function checkCall(tool: string, rawArgs: unknown, cwds: readonly string[
 	if (tool === 'grep' || tool === 'glob') {
 		// With no `path` the search starts in the working folder.
 		const roots = [text(args, 'path') ?? '.']
-		const prefix = tool === 'glob' ? globPrefix(text(args, 'pattern') ?? '') : undefined
+		const pattern = tool === 'glob' ? text(args, 'pattern') ?? '' : ''
+		const prefix = tool === 'glob' ? globPrefix(pattern) : undefined
 		if (prefix !== undefined) roots.push(prefix)
+		// A relative pattern's literal folders (`innocent/**`, `./innocent/*`) are searched too: resolve them under the root.
+		const literal = /^[^*?[{]*\//.exec(pattern)?.[0]
+		if (prefix === undefined && literal !== undefined && !isAbsolute(literal)) roots.push(join(roots[0] ?? '.', literal))
 		for (const root of roots) {
 			const why = adrift(root) ?? refuseSearchRoot(root, cwds, rules)
 			if (why !== undefined) return refusal(tool, root, why)
@@ -308,7 +331,8 @@ function remember(set: Set<string>, id: string | undefined): void {
 export function apply(ctx: GuardContext, raw?: unknown, hooks: GuardHooks = {}): void {
 	const config = parseConfig(raw)
 	const rules = buildRules({ home: config.home, guardTraces: config.guardTraces, extraRoots: config.extraRoots, allow: config.allow })
-	const protect = config.protectSelf ? protectedPaths(process.env['DSH_HOME'] ?? join(config.home, '.dsh'), fileURLToPath(new URL('..', import.meta.url))) : []
+	// The status folder too: harden-check trusts status.json, so a session must not be able to forge it (Grok review, v0.1.0).
+	const protect = config.protectSelf ? [...protectedPaths(process.env['DSH_HOME'] ?? join(config.home, '.dsh'), fileURLToPath(new URL('..', import.meta.url))), canonical(config.statusDir)] : []
 	const status: GuardStatus = {
 		name, version: VERSION, pid: process.pid, startedAt: new Date().toISOString(), updatedAt: new Date().toISOString(), state: 'starting',
 		layers: [], selfTest: 'pending', degraded: [], fetchGuard: 'off', redaction: 'off', redactRules: 0,
@@ -545,8 +569,11 @@ export function apply(ctx: GuardContext, raw?: unknown, hooks: GuardHooks = {}):
 				}, { prepend: true })
 				status.redaction = 'on'
 			} catch (error) {
+				// Redaction has one hook and no second layer: without it every secret in a tool result reaches the model,
+				// so this is a hard failure, not a degradation (Grok review, v0.1.0).
 				status.redaction = 'unavailable'
-				degrade(`redaction: the post-execute hook could not be registered (${message(error)}); secrets in tool results reach the model`)
+				fail(`redaction: the post-execute hook could not be registered (${message(error)}); secrets in tool results would reach the model`)
+				return
 			}
 		}
 

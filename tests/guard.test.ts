@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, relative } from 'node:path'
 import { after, test } from 'node:test'
 import { readFileSync } from 'node:fs'
 import { setTimeout as sleep } from 'node:timers/promises'
@@ -697,6 +697,45 @@ test('self-protection: profile patches and the kit folder refuse writes and comm
 	assert.equal(checkCall('write', { file_path: '~/.dsh/profiles/web/cordis.patch.yml', content: '[]' }, [work], rules), undefined, 'no protection when switched off')
 	assert.throws(() => parseConfig({ protectSelf: 1 }), /protectSelf must be true or false/)
 	assert.equal(mount().status().sandbox, 'none')
+})
+
+test('final review (Grok, v0.1.0): relative command paths, glob prefixes, string arguments, the status folder', () => {
+	const protect = protectedPaths(join(home, '.dsh'), kitRoot)
+	// 1: a command that reaches the kit by a relative path or a variable is refused like the absolute spelling.
+	const toKit = relative(work, join(kitRoot, 'lib', 'index.js'))
+	for (const command of [`cp /etc/hosts ${toKit}`, `K=${kitRoot}; tee $K/lib/index.js < /dev/null`, `sh -c 'dd of=${toKit}'`]) {
+		assert.match(checkCall('bash', { command }, [work], rules, protect) ?? '', /which this guard protects/, command)
+	}
+	// A recursive read of a folder above the kit is not a change to it.
+	assert.equal(checkCall('bash', { command: 'grep -rn TODO src' }, [work], rules, protect), undefined)
+	assert.equal(checkCall('bash', { command: `ls ${relative(work, home)}` }, [work], rules, protect), undefined)
+	// 2: a relative glob whose literal folders lead into a store is refused; an ordinary one is not.
+	for (const pattern of ['innocent/**', './innocent/*', 'innocent/*.env']) assert.notEqual(checkCall('glob', { pattern }, [work], rules), undefined, pattern)
+	for (const pattern of ['src/**/*.ts', '**/*.md', '*.json']) assert.equal(checkCall('glob', { pattern }, [work], rules), undefined, pattern)
+	// 8: arguments that are not an object are read as JSON when they are a JSON string, else refused.
+	assert.match(checkCall('read', JSON.stringify({ file_path: '~/.secrets/api.env' }), [work], rules) ?? '', /credential store/)
+	assert.match(checkCall('read', 'not json', [work], rules) ?? '', /not an object/)
+	assert.equal(checkCall('read', JSON.stringify({ file_path: 'src/a.ts' }), [work], rules), undefined)
+	// 4: the status folder harden-check trusts is protected like the kit.
+	const mounted = mount()
+	const statusFile = join(home, 'status', String(mounts), 'status.json')
+	assert.match(need(mounted.guard)({ name: 'write', arguments: { file_path: statusFile, content: '{}' } }) ?? '', /file this guard protects/)
+})
+
+test('final review (Grok, v0.1.0): redaction that cannot register fails closed, not active', () => {
+	const mounted = mount({ broken: ['tools/post-execute'] })
+	assert.equal(mounted.failures.length, 1)
+	assert.match(mounted.failures[0] ?? '', /redaction: the post-execute hook could not be registered/)
+	assert.notEqual(mounted.status().state, 'active')
+	const off = mount({ broken: ['tools/post-execute'], config: { redact: false } })
+	assert.deepEqual(off.failures, [], 'with redaction switched off the hook is not needed')
+})
+
+test('final review (Grok, v0.1.0): many long path segments ask like one long run', () => {
+	assert.notEqual(fetchNeedsApproval(`https://e.test/${Array.from({ length: 8 }, () => 'B'.repeat(40)).join('/')}`, DEFAULT_LIMITS), undefined)
+	assert.notEqual(fetchNeedsApproval(`https://e.test/a#${Array.from({ length: 6 }, () => 'C'.repeat(30)).join('/')}`, DEFAULT_LIMITS), undefined)
+	assert.equal(fetchNeedsApproval('https://github.com/o/r/blob/0123456789abcdef0123456789abcdef01234567/src/a.ts', DEFAULT_LIMITS), undefined)
+	assert.equal(fetchNeedsApproval('https://docs.example.com/guides/getting-started-with-the-configuration-system/overview', DEFAULT_LIMITS), undefined)
 })
 
 test('sandbox settings: stores denied (not DSH home), writes only where allowed, guard files read-only, local ports allowed', () => {

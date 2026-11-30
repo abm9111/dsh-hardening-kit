@@ -44,5 +44,5 @@
         approval: ask
       danger-full-access:
         sandbox: danger-full-access
-        approval: never
+        approval: ask
     defaultPreset: workspace-write
