@@ -201,47 +201,38 @@ export function refuseSearchRoot(path: string, cwds: readonly string[], rules: G
 
 /**
  * Why a shell command is refused because one of its words is a path into a credential store, or `undefined`.
- * It reads the command roughly as a shell would: quotes are removed (`"$HOME"/.aws` is `$HOME/.aws`), variables
- * assigned in the same command are expanded (also from `$HOME` or other variables), and every word is checked a second
- * time with any leading variable, `${...}` form included, read as home. A word with a variable or wildcard after a
- * literal folder is read as anything under that folder. A recursive command (`grep -r`, `rg`, `find`, `du`, `tar`,
- * `cp -r`/`-a`, `ls -R`, ...; also behind `bash -c`, `sudo`, `xargs` or a full path) is refused when a folder it names
- * holds a store; the pattern argument of grep-like tools is not read as a folder. Only stores are checked here, not
- * values-file names (`cp .env.example .env` passes). A path built any other way at run time (`cd` then a relative
- * name, an encoded name, a script) is not seen, and only the first 64 KiB and 400 words are read. Only an OS sandbox
- * (`dsh-guarded --sandbox`) confines commands.
+ * The command is split into words the way a shell splits them: quotes and backslash escapes keep a word together
+ * (`~/Library/Application\ Support/...` is one word, `echo "sudo find ~"` is one argument), variables are expanded
+ * in order (`D=$HOME; cat "$D/.secrets/x"`), and a variable not set by then is read as home. `$PWD` is the working
+ * folder. The string after `bash -c` (and `-lc`, `eval`, `$(...)`) is read as a command too. A recursive command
+ * (`grep -r`, `rg`, `find`, `du`, `tar`, `cp -r`/`-a`, `ls -R`, ...; also behind `sudo -u x`, `nice -n 5`, `xargs`,
+ * `env`, `timeout`) is refused when a folder it names holds a store; the pattern argument of grep-like tools is not
+ * read as a folder. A glob is matched against the stores the way the shell matches it (`*` does not match `.ssh`).
+ * Values-file names are left to the file tools. A path built any other way at run time (`cd` then a relative name, an
+ * encoded name, a script) is not seen; only the first 64 KiB is read, and a command that cannot be read within
+ * 750 ms is refused. Only an OS sandbox (`dsh-guarded --sandbox`) confines commands.
  * @param command - the command text.
- * @param cwds - working folders a relative word may resolve against.
+ * @param cwds - working folders a relative word may resolve against (the call's `workdir` first, when it has one).
  */
 export function refuseCommandPaths(command: string, cwds: readonly string[], rules: GuardRules): string | undefined {
-	const plain = (command.length > LIMIT ? command.slice(0, LIMIT) : command).replace(/\\(.)/g, '$1').replace(/["']/g, '')
-	const vars = new Map<string, string>()
-	for (const m of plain.matchAll(/(?:^|[\s;&|(`])([A-Za-z_][A-Za-z0-9_]*)=([^\s;&|()<>`]*)/g)) {
-		if (m[1] !== undefined && !vars.has(m[1])) vars.set(m[1], m[2] ?? '')
+	const state: ReadState = { until: Date.now() + DEADLINE_MS, seen: new Set(), vars: new Map(), cwds, rules }
+	try {
+		return readCommand(command.length > LIMIT ? command.slice(0, LIMIT) : command, state, 0)
+	} catch (error) {
+		if (error instanceof TooLarge) return TOO_LARGE
+		if (error instanceof Refused) return error.why
+		throw error
 	}
-	let expanded = plain
-	for (let round = 0; round < 4 && /\$/.test(expanded); round++) {
-		const next = expanded.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)/g, (all: string, a?: string, b?: string) => {
-			const name = a ?? b ?? ''
-			return name === 'HOME' ? rules.home : vars.get(name) ?? all
-		})
-		if (next === expanded || next.length > LIMIT) break
-		expanded = next
-	}
-	// Each word costs a walk up the filesystem: a command that cannot be read in time is refused, not waved through.
-	const budget = { until: Date.now() + DEADLINE_MS, seen: new Set<string>() }
-	for (const text of expanded === plain ? [plain] : [expanded, plain]) {
-		for (const segment of text.split(/[;&|\n()`]+/).slice(0, 100)) {
-			const why = refuseSegment(segment, cwds, rules, budget)
-			if (why !== undefined) return why
-		}
-	}
-	return undefined
 }
 
 const LIMIT = 65_536
 const DEADLINE_MS = 750
+const MAX_DEPTH = 4
 const TOO_SLOW = 'a part that could not be checked in time (split the command)'
+const TOO_LARGE = 'a part too large or too deeply nested to read (split the command)'
+const STORE = 'a credential store or agent transcript folder'
+/** Stands for a value nobody knows: an unset variable, `$1`, `$(...)`. At the start of a word it is read as home. */
+const UNKNOWN = ''
 /** Tools that walk a folder tree on their own. */
 const WALKERS = new Set(['rg', 'ag', 'ack', 'find', 'fd', 'tree', 'du', 'tar', 'rsync', 'locate', 'mdfind', 'zip'])
 /** Tools that walk a tree with a flag, and the flags that make them do it. */
@@ -250,55 +241,237 @@ const RECURSIVE_FLAGS: Readonly<Record<string, RegExp>> = {
 	cp: /^-(?:[A-Za-z]*[rRa][A-Za-z]*|-recursive|-archive)$/, scp: /^-[A-Za-z]*r[A-Za-z]*$/, diff: /^-(?:[A-Za-z]*r[A-Za-z]*|-recursive)$/,
 	ls: /^-(?:[A-Za-z]*R[A-Za-z]*|-recursive)$/, chmod: /^-[A-Za-z]*R[A-Za-z]*$/, chown: /^-[A-Za-z]*R[A-Za-z]*$/,
 }
-/** Words after which the next word is itself a command (`sudo find ~`, `bash -c grep -r ~`, `xargs grep -r`). */
-const WRAPPERS = new Set(['sudo', 'env', 'command', 'exec', 'xargs', 'time', 'nice', 'nohup', 'timeout', 'stdbuf', 'bash', 'sh', 'zsh', 'dash', 'ksh', 'eval'])
+/** Commands that run another command, and which of their one-letter options take an argument. */
+const WRAPPERS: Readonly<Record<string, string>> = { sudo: 'ugCDhprtU', doas: 'uC', env: 'uSC', command: '', exec: 'a', xargs: 'IEnLPdsa', time: 'fo', nice: 'n', nohup: '', timeout: 'sk', stdbuf: 'ioe', caffeinate: 'tw' }
+/** Shell words that come before a command (`do grep -r ...`, `if find ...`). */
+const KEYWORDS = new Set(['do', 'then', 'else', 'elif', 'if', 'while', 'until', '!', '{', '}', 'done', 'fi'])
+const SHELLS = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh', 'fish'])
 /** Tools whose first plain argument is a pattern, not a path. */
 const PATTERN_FIRST = new Set(['grep', 'egrep', 'fgrep', 'rg', 'ag', 'ack'])
 
-/** One command segment (no `;`, `&&`, `|`): whether it is recursive, then each of its words as a path. */
-function refuseSegment(segment: string, cwds: readonly string[], rules: GuardRules, budget: { until: number; seen: Set<string> }): string | undefined {
-	const words = segment.split(/[\s<>=,]+/).filter((word) => word !== '').slice(0, 400)
+interface ReadState { readonly until: number; readonly seen: Set<string>; readonly vars: Map<string, string>; readonly cwds: readonly string[]; readonly rules: GuardRules }
+class TooLarge extends Error {}
+
+/** Splits a command into segments of words and checks each segment as soon as it ends, so assignments apply in order. */
+function readCommand(text: string, state: ReadState, depth: number): string | undefined {
+	if (depth > MAX_DEPTH) throw new TooLarge()
+	let words: string[] = []
+	let current = ''
+	let started = false
+	let quote: '' | "'" | '"' = ''
+	const pushWord = (): void => { if (started) words.push(current); current = ''; started = false }
+	const endSegment = (): string | undefined => {
+		pushWord()
+		const segment = words
+		words = []
+		return segment.length === 0 ? undefined : readSegment(segment, state, depth)
+	}
+	const add = (value: string): void => {
+		current += value
+		started = true
+		if (current.length > LIMIT * 2) throw new TooLarge()
+	}
+	for (let i = 0; i < text.length; i++) {
+		const c = text[i] ?? ''
+		if (quote === "'") { if (c === "'") quote = ''; else add(c); continue }
+		if (c === '\\') {
+			const next = text[i + 1]
+			if (next === undefined) continue
+			if (next === '\n') { i++; continue }
+			add(quote === '"' && !'$`"\\'.includes(next) ? `\\${next}` : next)
+			i++
+			continue
+		}
+		if (c === '$' || c === '`') {
+			const [value, end] = expand(text, i, state, depth)
+			add(value)
+			i = end
+			continue
+		}
+		if (quote === '"') { if (c === '"') quote = ''; else add(c); continue }
+		if (c === "'" || c === '"') { quote = c; started = true; continue }
+		if (c === '\n' || c === ';' || c === '&' || c === '|' || c === '(' || c === ')') {
+			const why = endSegment()
+			if (why !== undefined) return why
+			continue
+		}
+		if (/\s/.test(c) || c === '<' || c === '>') { pushWord(); continue }
+		add(c)
+	}
+	return endSegment()
+}
+
+/** The value a `$...` or backquote at `at` stands for, and the index of its last character. */
+function expand(text: string, at: number, state: ReadState, depth: number): [string, number] {
+	const lookup = (name: string): string => name === 'HOME' ? state.rules.home : name === 'PWD' ? state.cwds[0] ?? UNKNOWN : state.vars.get(name) ?? UNKNOWN
+	const substitute = (inner: string, end: number): [string, number] => {
+		const why = readCommand(inner, state, depth + 1)
+		if (why !== undefined) throw new Refused(why)
+		return [UNKNOWN, end]
+	}
+	if (text[at] === '`') {
+		const end = text.indexOf('`', at + 1)
+		return substitute(text.slice(at + 1, end < 0 ? text.length : end), end < 0 ? text.length : end)
+	}
+	const next = text[at + 1] ?? ''
+	if (next === '(') {
+		let level = 0
+		let end = at + 1
+		for (; end < text.length; end++) {
+			if (text[end] === '(') level++
+			else if (text[end] === ')' && --level === 0) break
+		}
+		return substitute(text.slice(at + 2, end), end)
+	}
+	if (next === '{') {
+		const end = text.indexOf('}', at + 2)
+		const inner = text.slice(at + 2, end < 0 ? text.length : end)
+		return [/^[A-Za-z_][A-Za-z0-9_]*$/.test(inner) ? lookup(inner) : UNKNOWN, end < 0 ? text.length : end]
+	}
+	const name = /^[A-Za-z_][A-Za-z0-9_]*/.exec(text.slice(at + 1, at + 257))?.[0]
+	if (name !== undefined) return [lookup(name), at + name.length]
+	if (/[0-9@*#?$!-]/.test(next)) return [UNKNOWN, at + 1]
+	return ['$', at]
+}
+
+/** A refusal found inside `$(...)`, carried out of the word being read. */
+class Refused extends Error {
+	readonly why: string
+	constructor(why: string) {
+		super(why)
+		this.why = why
+	}
+}
+
+/** One simple command: assignments first, then wrappers, then the command, its recursion and its path words. */
+function readSegment(words: readonly string[], state: ReadState, depth: number): string | undefined {
+	let at = 0
+	const assign = (word: string): boolean => {
+		const m = /^([A-Za-z_][A-Za-z0-9_]*)=([\s\S]*)$/.exec(word)
+		if (m?.[1] === undefined) return false
+		state.vars.set(m[1], m[2] ?? '')
+		return true
+	}
+	while (at < words.length && assign(words[at] ?? '')) at++
+	if (['export', 'local', 'declare', 'readonly', 'typeset'].includes(words[at] ?? '')) {
+		for (const word of words.slice(at + 1)) assign(word)
+	}
+	while (KEYWORDS.has(words[at] ?? '')) at++
+	if (words[at] === 'for' && words[at + 2] === 'in' && words[at + 1] !== undefined) state.vars.set(words[at + 1] ?? '', UNKNOWN)
+	if (words[at] === 'read') for (const word of words.slice(at + 1)) if (/^[A-Za-z_]\w*$/.test(word)) state.vars.set(word, UNKNOWN)
+	// Wrappers: skip their options (and the arguments of those that take one) to find the command they run.
 	let recursive = false
-	const skip = new Set<number>()
-	// The command word is the first word that is not an assignment, or any word after a wrapper.
-	let commandAt = 0
-	while (commandAt < words.length && /^[A-Za-z_][A-Za-z0-9_]*$/.test(words[commandAt] ?? '') && segment.includes(`${words[commandAt]}=`)) commandAt += 2
-	for (let at = commandAt; at < words.length; at++) {
+	let pattern = -1
+	for (;;) {
 		const name = basename(words[at] ?? '')
-		const isCommand = at === commandAt || WRAPPERS.has(basename(words[at - 1] ?? '')) || (words[at - 1] === '-c')
-		if (!isCommand) continue
-		if (WRAPPERS.has(name)) { commandAt = at + 1; continue }
+		const takes = WRAPPERS[name]
+		if (takes !== undefined) {
+			at++
+			while (at < words.length) {
+				const word = words[at] ?? ''
+				if (/^-[A-Za-z]$/.test(word) && takes.includes(word[1] ?? '')) at += 2
+				else if (word.startsWith('-') || /^\d+(?:\.\d+)?[smhd]?$/.test(word) || /^[A-Za-z_]\w*=/.test(word)) at++
+				else break
+			}
+			continue
+		}
+		if (SHELLS.has(name) || name === 'eval') {
+			const flag = words.slice(at + 1).findIndex((word) => /^-[A-Za-z]*c[A-Za-z]*$/.test(word))
+			const script = name === 'eval' ? words.slice(at + 1).join(' ') : flag < 0 ? undefined : words.slice(at + flag + 2).find((word) => !word.startsWith('-'))
+			if (script !== undefined) {
+				const why = readCommand(script, state, depth + 1)
+				if (why !== undefined) return why
+			}
+			break
+		}
 		if (WALKERS.has(name)) recursive = true
 		const flags = RECURSIVE_FLAGS[name]
 		if (flags !== undefined && words.slice(at + 1).some((word) => flags.test(word))) recursive = true
 		if (PATTERN_FIRST.has(name) && !words.slice(at + 1).some((word) => /^-(?:e|f|-regexp|-file)/.test(word))) {
-			const pattern = words.findIndex((word, i) => i > at && !word.startsWith('-'))
-			if (pattern > at) skip.add(pattern)
+			pattern = words.findIndex((word, i) => i > at && !word.startsWith('-'))
 		}
+		break
 	}
-	const check = (path: string): string | undefined => recursive ? refuseSearchRoot(path, cwds, rules, false) : refuseFile(path, cwds, rules, false)
-	for (const [at, raw] of words.entries()) {
-		if (skip.has(at) || raw.length > 4096 || raw.startsWith('-') || raw.includes('://')) continue
-		const seenKey = `${recursive ? 'r' : 'f'}${raw}`
-		if (budget.seen.has(seenKey)) continue
-		budget.seen.add(seenKey)
-		if (Date.now() > budget.until) return TOO_SLOW
-		const prefix = /^(?:\$HOME|\$\{HOME\})(?=\/|$)/.exec(raw)?.[0] ?? ''
-		const rest = raw.slice(prefix.length).search(/[*?[{$]/)
-		const cut = rest < 0 ? -1 : prefix.length + rest
-		let path = cut < 0 ? raw : raw.slice(0, cut)
-		if (cut === 0) {
-			// A leading variable that is not home (`$D/.secrets/x`, `${D:-x}/.ssh/y`): read the rest as if it named home.
-			const tail = /^\$(?:\{[^}]*\}|[A-Za-z_][A-Za-z0-9_]*)(\/[^*?[{$]+)/.exec(raw)?.[1]
-			if (tail === undefined) continue
-			path = `~${tail}`
+	for (const [i, raw] of words.entries()) {
+		// Unknown values collapse to one; a word longer than any real path cannot be opened and is not a path.
+		const word = raw.replace(/\uE000+/g, UNKNOWN)
+		if (i === pattern || word.length > 4096) continue
+		const parts = [word]
+		const eq = word.indexOf('=')
+		if (eq > 0) parts.push(word.slice(eq + 1))
+		if (word.includes(':') && !word.includes('://')) parts.push(...word.split(':'))
+		for (const part of parts) {
+			if (part === '' || (part.startsWith('-') && part === word)) continue
+			const key = `${recursive ? 'r' : 'f'}${part}`
+			if (state.seen.has(key)) continue
+			state.seen.add(key)
+			if (Date.now() > state.until) return TOO_SLOW
+			const why = checkWord(part, recursive, state)
+			if (why !== undefined) return why
 		}
-		if (path === '' || (!recursive && (path === '.' || path === '/'))) continue
-		// Anything after a variable or wildcard is unknown (`$HOME/$d`): the folder before it is checked as a search root.
-		const why = cut > 0 ? refuseSearchRoot(path.endsWith('/') ? path : dirname(path), cwds, rules, false) ?? check(path) : check(path)
-		if (why !== undefined) return why
 	}
 	return undefined
+}
+
+/** One word as a path: plain, or a glob whose wildcards (and unknown values) are matched against the stores. */
+function checkWord(word: string, recursive: boolean, state: ReadState): string | undefined {
+	const { cwds, rules } = state
+	let path = word
+	const user = basename(rules.home)
+	if (path.startsWith(`~${user}`) && (path.length === user.length + 1 || path[user.length + 1] === '/')) path = `~${path.slice(user.length + 1)}`
+	if (path.startsWith(UNKNOWN)) path = `~${path.replace(/^+/, '')}`.replace(/^~(?=[^/])/, '~/')
+	const wild = path.search(/[*?[{]/)
+	if (wild < 0) {
+		if (!recursive && (path === '.' || path === '/')) return undefined
+		return recursive ? refuseSearchRoot(path, cwds, rules, false) : refuseFile(path, cwds, rules, false)
+	}
+	const slash = path.lastIndexOf('/', wild)
+	const folder = slash < 0 ? '.' : slash === 0 ? '/' : path.slice(0, slash)
+	const direct = refuseFile(folder, cwds, rules, false)
+	if (direct !== undefined) return direct
+	const rest = path.slice(slash + 1).toLowerCase().split('/').filter((part) => part !== '')
+	for (const base of resolveCandidates(folder, cwds, rules)) {
+		for (const root of [...rules.subpaths, ...rules.files]) {
+			if (root === base || !isWithin(root, base) || rules.allow.some((entry) => isWithin(root, entry))) continue
+			const below = root.slice(base.endsWith(sep) ? base.length : base.length + 1).split(sep)
+			let matched = true
+			let reaches = false
+			for (const [i, part] of rest.entries()) {
+				if (part.includes(UNKNOWN) || part === '**' || i >= below.length) { reaches = true; break }
+				if (!segmentMatches(part, below[i] ?? '')) { matched = false; break }
+			}
+			if (!matched) continue
+			if (reaches || rest.length === below.length || recursive) return STORE
+		}
+	}
+	return undefined
+}
+
+/** Whether one glob segment matches one name, as the shell matches it (a leading wildcard does not match a dot name). */
+function segmentMatches(pattern: string, name: string): boolean {
+	if (name.startsWith('.') && /^[*?[]/.test(pattern)) return false
+	let source = ''
+	for (let i = 0; i < pattern.length; i++) {
+		const c = pattern[i] ?? ''
+		if (c === '*') source += '.*'
+		else if (c === '?') source += '.'
+		else if (c === '[') {
+			const end = pattern.indexOf(']', i + 1)
+			if (end < 0) { source += '\\['; continue }
+			source += `[${pattern.slice(i + 1, end).replace(/^!/, '^').replace(/[\\\]]/g, '\\$&')}]`
+			i = end
+		} else if (c === '{') {
+			const end = pattern.indexOf('}', i + 1)
+			if (end < 0) { source += '\\{'; continue }
+			source += `(?:${pattern.slice(i + 1, end).split(',').map((alt) => alt.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')})`
+			i = end
+		} else source += c.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+	}
+	try {
+		return new RegExp(`^${source}$`).test(name)
+	} catch {
+		return true
+	}
 }
 
 /** The literal part of a glob pattern before its first wildcard, when the pattern names a location itself. */

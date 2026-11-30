@@ -97,7 +97,7 @@ test('commands: the home-form spelling of a store trips, look-alikes do not', ()
 
 test('commands: a word that resolves into a store through a link or a relative path is refused', () => {
 	// Found by a real-model run: the read tool was refused, then `cat config/shared/api.env` read the store by bash.
-	for (const command of ['cat innocent/api.env', '. innocent/api.env', 'source ./innocent/api.env && echo $KEY', 'cd innocent && cat api.env', 'ls innocent', 'cat ../../.secrets/api.env', 'head -c 9 "innocent/api.env"', 'ls innocent/*', 'cp innocent/api.env /tmp/x', 'X=innocent/api.env cat $X']) {
+	for (const command of ['cat innocent/api.env', '. innocent/api.env', 'source ./innocent/api.env && echo $KEY', 'cd innocent && cat api.env', 'ls innocent', 'cat ../../.secrets/api.env', 'head -c 9 "innocent/api.env"', 'ls innocent/*', 'cp innocent/api.env /tmp/x', 'X=innocent/api.env; cat $X']) {
 		assert.notEqual(refuseCommandPaths(command, [work], rules), undefined, command)
 		assert.notEqual(checkCall('bash', { command }, [work], rules), undefined, command)
 	}
@@ -127,6 +127,19 @@ test('commands: quotes, variables from $HOME, wrappers and archive flags are rea
 	// Ordinary work that the first version refused: a grep pattern is not a folder, `ls -r` is not recursive, and a
 	// values-file name in a command is left to the file tools.
 	for (const command of ['grep -rn "https://" src', 'grep -rn "//" .', 'grep -rn "/Users/" src', 'ls -ltr ~', 'cp .env.example .env', 'echo .env >> .gitignore', 'git commit -m "find the bug"']) {
+		assert.equal(refuseCommandPaths(command, [work], rules), undefined, command)
+	}
+})
+
+test('commands: words are split as the shell splits them, wrappers with options and later assignments are followed', () => {
+	// From the second GLM review (4ce07a7): each of these reached a store.
+	const user = home.split('/').pop() ?? ''
+	for (const command of ['cat ~/.ssh/my\\ key', 'ls ~/.aws/some\\ dir', 'sudo -u root find ~ -name x', 'timeout 10 rg -uuu KEY ~', 'nice -n 10 grep -r KEY ~', 'env FOO=1 du -sh ~', 'bash -lc \'find ~ -name x\'',
+		'xargs -I{} grep -rn KEY {} ~', 'D=/tmp; D=$HOME; tar czf /tmp/h.tgz $D/', 'D=$HOME; docker run -v "$D/.aws:/aws" alpine', `cat ~${user}/.ssh/id_ed25519`, 'for d in .aws .secrets; do grep -rn KEY "$HOME/$d"; done',
+		'cat $(echo ~/.ssh/id_ed25519)', 'echo `cat innocent/api.env`', 'cat ~/.s*/id_ed25519', `D=${'$D'.repeat(30_000)}; cat $D/.ssh/x`]) {
+		assert.notEqual(refuseCommandPaths(command, [work], rules), undefined, command.slice(0, 80))
+	}
+	for (const command of ['git commit -m "xargs find ~ was faster"', 'echo "sudo find ~ -name x"', 'cat ~/notes-*.md', 'ls $HOME/*.log', 'ls ~/*', 'find . -name "*.ts" -exec grep -l TODO {} \\;', 'D=src; grep -rn TODO $D', 'grep -rn TODO $PWD', 'npm test 2>&1 | tail -5']) {
 		assert.equal(refuseCommandPaths(command, [work], rules), undefined, command)
 	}
 })
