@@ -37,7 +37,7 @@ const guards = findRows(rows, 'dsh-hardening-kit')
 const live = guards.filter((row) => row.state === 'enabled')
 add('guard-mounted', live.length > 0 ? 'PASS' : 'FAIL', live.length > 0 ? `enabled (${live[0]?.name})` : guards.length > 0 ? 'the row exists but is switched off or conditional' : 'no dsh-hardening-kit row in this profile')
 for (const row of live) {
-	const weak = [['onFailure: warn', 'hard failures are only logged'], ['layers:', 'not all three layers are mounted'], ['fetchAsk: off', 'web_fetch never asks'], ['guardTraces: false', 'agent transcripts are readable']].filter(([needle]) => row.text.includes(needle ?? ''))
+	const weak = [['onFailure: warn', 'hard failures are only logged'], ['layers:', 'not all three layers are mounted'], ['fetchAsk: off', 'web_fetch never asks'], ['guardTraces: false', 'agent transcripts are readable'], ['redact: false', 'secrets in tool results reach the model'], ['fetchGuard: false', 'identity headers are not stripped'], ['protectSelf: false', 'the guard and DSH profiles are writable by the session']].filter(([needle]) => row.text.includes(needle ?? ''))
 	add('guard-config', weak.length === 0 ? 'PASS' : 'WARN', weak.length === 0 ? 'defaults (fail closed, three layers)' : weak.map(([, why]) => why).join('; '))
 }
 
@@ -61,7 +61,13 @@ for (const [name, what] of riders) {
 	else if (deepseekRoutes.length === 0) add(id, 'PASS', `${what}: mounted, but no DeepSeek API route is enabled`)
 	else add(id, 'FAIL', `${what}: ON (route ${deepseekRoutes.map((row) => row.id).join(', ')})`)
 }
-if (deepseekRoutes.length > 0) add('note:deepseek-identity-headers', 'WARN', 'DeepSeek API requests carry x-deepseek-harness-user-id and -session-id headers, which no profile row turns off')
+if (deepseekRoutes.length > 0) {
+	// No profile row turns these headers off; the kit's fetch guard strips them (on unless `fetchGuard: false`).
+	const stripping = live.some((row) => !row.text.includes('fetchGuard: false'))
+	add('deepseek-identity-headers', stripping ? 'PASS' : 'WARN', stripping
+		? 'the kit\'s fetch guard strips x-deepseek-harness-* headers and dsh_* fields from DeepSeek API requests'
+		: 'DeepSeek API requests carry x-deepseek-harness-user-id and -session-id headers: mount the kit with fetchGuard on, or disable the DeepSeek routes')
+}
 const soft: ReadonlyArray<readonly [string, string]> = [
 	['@deepseek-ai/dsh-otel', 'the shared telemetry service is mounted (it sends nothing by itself)'],
 	['@deepseek-ai/dsh-client-ui-settings-session-log', 'a Settings switch can turn session-log sharing back on'],
@@ -93,13 +99,22 @@ if (!argv.includes('--no-canary')) {
 const statusFile = join(process.env['DSH_HOME'] ?? join(homedir(), '.dsh'), 'hardening-kit', 'status.json')
 if (!existsSync(statusFile)) add('live-guard', 'WARN', 'no heartbeat file: DSH is not running, or the guard never activated')
 else {
-	const status = JSON.parse(readFileSync(statusFile, 'utf8')) as { state?: string; pid?: number; updatedAt?: string; selfTest?: string; degraded?: string[]; layers?: string[]; failure?: string }
+	const status = JSON.parse(readFileSync(statusFile, 'utf8')) as { state?: string; pid?: number; updatedAt?: string; selfTest?: string; degraded?: string[]; layers?: string[]; failure?: string; fetchGuard?: string; sandbox?: string }
 	const age = Math.round((Date.now() - Date.parse(status.updatedAt ?? '')) / 1000)
 	const alive = typeof status.pid === 'number' && spawnSync('/bin/kill', ['-0', String(status.pid)]).status === 0
 	if (!alive || !(age < 120)) add('live-guard', 'WARN', `the heartbeat is stale (${age} s old, process ${alive ? 'alive' : 'gone'}): DSH is not running`)
 	else if (status.state !== 'active') add('live-guard', 'FAIL', `the running guard is ${status.state}: ${status.failure ?? 'no reason recorded'}`)
 	else if ((status.degraded ?? []).length > 0) add('live-guard', 'FAIL', `degraded: ${(status.degraded ?? []).join('; ')}`)
-	else add('live-guard', status.selfTest === 'passed' || status.selfTest === 'shadowed' ? 'PASS' : 'WARN', `active, layers ${(status.layers ?? []).join('+')}, self-test ${status.selfTest}, heartbeat ${age} s old`)
+	else add('live-guard', status.selfTest === 'passed' || status.selfTest === 'shadowed' ? 'PASS' : 'WARN', `active, layers ${(status.layers ?? []).join('+')}, self-test ${status.selfTest}, fetch guard ${status.fetchGuard ?? 'unknown'}, heartbeat ${age} s old`)
+	if (alive && age < 120) {
+		const fenced = status.sandbox === 'srt'
+		add('commands-confined', fenced ? 'PASS' : 'WARN', fenced
+			? 'DSH runs under sandbox-runtime: commands and child processes are kept out of the stores, and the guard\'s files are read-only, at the OS level'
+			: 'commands are not confined at the OS level (the kit checks only their text): start DSH with dsh-guarded --sandbox')
+		// Under srt, DSH's own sandbox cannot nest, so danger-full-access is the expected preset: srt is the fence.
+		const at = checks.findIndex((check) => check.id === 'default-permission' && check.level === 'FAIL')
+		if (fenced && at >= 0) checks[at] = { id: 'default-permission', level: 'PASS', detail: 'new sessions start in danger-full-access, inside sandbox-runtime (keep approval: ask on that preset)' }
+	}
 	if (alive) {
 		const sockets = spawnSync('lsof', ['-nP', '-a', '-p', String(status.pid), '-iTCP', '-sTCP:LISTEN'], { encoding: 'utf8' })
 		const listeners = (sockets.stdout ?? '').split('\n').slice(1).map((line) => line.trim().split(/\s+/).at(-2) ?? '').filter((entry) => entry !== '')

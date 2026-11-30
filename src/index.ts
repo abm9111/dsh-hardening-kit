@@ -6,6 +6,14 @@
  *      not confined for reads; DSH's process sandbox covers commands only.
  *   2. A command that spells a refused path in its home form is refused (a text tripwire, not a sandbox).
  *   3. `web_fetch` asks the user before a URL that can carry data leaves (DSH ships it without approval).
+ *   4. A fetch guard strips DSH's anonymous identity headers and `dsh_*` fields from outgoing requests and blocks its
+ *      telemetry host (`fetch-guard.ts`, ported from ScarletKc/dsh-no-telemetry; config `fetchGuard`).
+ *   5. Secrets in tool results are replaced by a marker before the model sees them, using gitleaks' rules in a worker
+ *      with a deadline (`redact.ts`, `redactor.ts`; config `redact`). A result whose scan does not finish is withheld.
+ *      A write, edit or command that carries a marker is refused, so a redacted read cannot overwrite the real value.
+ *   6. DSH's profile patch files and the kit's own folder are refused to writes and to commands that name them, so a
+ *      session cannot switch the guard off or rewrite it for the next start (config `protectSelf`). Under
+ *      `dsh-guarded --sandbox` the OS sandbox enforces the same, for every process.
  *
  * Three enforcement layers, each fail closed, on three different DSH hooks, so one hook changing upstream does not
  * open the policy: `tools/pre-execute` (knows the working folder, can ask), the monotonic `tools.guard()`, and a
@@ -24,7 +32,12 @@ import { mkdirSync, renameSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { isAbsolute } from 'node:path'
-import { buildRules, canonical, expandHome, globPrefix, refuseCommand, refuseFile, refuseSearchRoot, type GuardRules } from './paths.ts'
+import { DEFAULT_BLOCKED_HOSTS, installFetchGuard, type FetchHolder } from './fetch-guard.ts'
+import { fileURLToPath } from 'node:url'
+import { buildRules, canonical, expandHome, globPrefix, isWithin, refuseCommand, refuseFile, refuseSearchRoot, resolveCandidates, type GuardRules } from './paths.ts'
+import { MARKER_PREFIX, type GitleaksRule } from './redact.ts'
+import { Redactor } from './redactor.ts'
+import { isProtected, namedInCommand, protectedPaths } from './sandbox.ts'
 import { DEFAULT_LIMITS, fetchNeedsApproval, type FetchAsk, type UrlLimits } from './url.ts'
 
 export const name = 'dsh-hardening-kit'
@@ -48,13 +61,23 @@ export type GateDecision =
 export type PreExecute = (exec: ToolExecution, next: () => Promise<GateDecision>) => Promise<GateDecision>
 export type ExecuteWrapper = (exec: ToolExecution, next: () => Promise<unknown>) => Promise<unknown>
 export type ToolGuard = (exec: ToolExecution) => string | undefined
+/** The parts of DSH's tool result and post-execute decision this plugin reads (`@deepseek-ai/dsh-tools`). */
+export interface ContentBlockLike { readonly type: string; readonly text?: string }
+export interface ToolResultLike { readonly content: readonly ContentBlockLike[]; readonly isError?: boolean }
+export type PostDecision =
+	| { readonly kind: 'accept'; readonly content?: readonly ContentBlockLike[]; readonly value?: unknown; readonly additionalContexts?: readonly unknown[] }
+	| { readonly kind: 'block'; readonly feedback: readonly ContentBlockLike[]; readonly additionalContexts?: readonly unknown[] }
+export type PostExecute = (exec: ToolExecution, result: ToolResultLike, next: () => Promise<PostDecision>) => Promise<PostDecision>
 /** The part of the DSH plugin context this plugin uses. */
 export interface GuardContext {
 	readonly tools?: { guard(guard: ToolGuard): unknown; guardReason?(exec: ToolExecution): string | undefined }
 	readonly workingDirectory?: { ensure(agent: object, signal?: AbortSignal): Promise<string>; get?(session: unknown): string | undefined }
 	inject(services: readonly string[], callback: (ctx: GuardContext) => void): unknown
+	/** Cordis: run `setup` now and its returned cleanup when the plugin is disposed (absent in some test fakes). */
+	effect?(setup: () => () => void, label?: string): unknown
 	on(event: 'tools/pre-execute', listener: PreExecute, options: { readonly prepend: boolean }): unknown
 	on(event: 'tools/execute', listener: ExecuteWrapper, options: { readonly prepend: boolean }): unknown
+	on(event: 'tools/post-execute', listener: PostExecute, options: { readonly prepend: boolean }): unknown
 }
 
 export type Layer = 'pre' | 'guard' | 'execute'
@@ -73,6 +96,15 @@ export interface GuardConfig extends UrlLimits {
 	readonly heartbeatMs: number
 	/** Folder of `status.json`. */
 	readonly statusDir: string
+	/** Strip DSH's identity headers and `dsh_*` fields from outgoing requests, and block `blockedHosts` (default on). */
+	readonly fetchGuard: boolean
+	readonly blockedHosts: readonly string[]
+	/** Replace secrets in tool results with a marker (default on). */
+	readonly redact: boolean
+	/** How long one result's secret scan may take before the result is withheld. */
+	readonly redactTimeoutMs: number
+	/** Refuse writes to DSH's profile patches and the kit's own folder (default on; switch off only to develop the kit in DSH). */
+	readonly protectSelf: boolean
 }
 /** What `status.json` holds. */
 export interface GuardStatus {
@@ -85,18 +117,27 @@ export interface GuardStatus {
 	layers: Layer[]
 	selfTest: 'pending' | 'passed' | 'shadowed' | 'skipped' | 'failed'
 	degraded: string[]
+	fetchGuard: 'on' | 'off' | 'unavailable'
+	redaction: 'on' | 'off' | 'unavailable'
+	redactRules: number
+	/** `srt` when `dsh-guarded --sandbox` started DSH under sandbox-runtime. */
+	sandbox: 'srt' | 'none'
 	failure?: string
-	readonly counts: { pre: number; guard: number; execute: number; refused: number; asked: number }
+	readonly counts: { pre: number; guard: number; execute: number; refused: number; asked: number; redacted: number; withheld: number }
 }
 /** Test seams. DSH calls `apply(ctx, config)` only. */
 export interface GuardHooks {
 	/** Replaces the default hard-failure action (log, then exit when `onFailure` is `exit`). */
 	readonly fail?: (reason: string) => void
+	/** The object whose `fetch` the fetch guard wraps (default `globalThis`). */
+	readonly fetchHolder?: FetchHolder
+	/** Replaces gitleaks' rules in the redaction worker. */
+	readonly redactRules?: readonly GitleaksRule[]
 }
 
 const FETCH_MODES: readonly FetchAsk[] = ['off', 'data', 'query', 'always']
 const LAYERS: readonly Layer[] = ['pre', 'guard', 'execute']
-const KEYS = new Set(['guardTraces', 'extraRoots', 'allow', 'home', 'fetchAsk', 'maxUrlChars', 'maxQueryChars', 'maxOpaqueRun', 'onFailure', 'layers', 'armTimeoutMs', 'heartbeatMs', 'statusDir'])
+const KEYS = new Set(['guardTraces', 'extraRoots', 'allow', 'home', 'fetchAsk', 'maxUrlChars', 'maxQueryChars', 'maxOpaqueRun', 'onFailure', 'layers', 'armTimeoutMs', 'heartbeatMs', 'statusDir', 'fetchGuard', 'blockedHosts', 'redact', 'redactTimeoutMs', 'protectSelf'])
 
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -131,6 +172,12 @@ export function parseConfig(raw: unknown): GuardConfig {
 	if (layers.length === 0 || layers.some((layer) => !(LAYERS as readonly string[]).includes(layer))) throw new Error(`dsh-hardening-kit: layers must name at least one of ${LAYERS.join(', ')}`)
 	const statusDir = record['statusDir'] ?? join(process.env['DSH_HOME'] ?? join(home, '.dsh'), 'hardening-kit')
 	if (typeof statusDir !== 'string' || !statusDir.startsWith('/')) throw new Error('dsh-hardening-kit: statusDir must be an absolute path')
+	const fetchGuard = record['fetchGuard'] ?? true
+	if (typeof fetchGuard !== 'boolean') throw new Error('dsh-hardening-kit: fetchGuard must be true or false')
+	const redact = record['redact'] ?? true
+	if (typeof redact !== 'boolean') throw new Error('dsh-hardening-kit: redact must be true or false')
+	const protectSelf = record['protectSelf'] ?? true
+	if (typeof protectSelf !== 'boolean') throw new Error('dsh-hardening-kit: protectSelf must be true or false')
 	return {
 		fetchAsk: fetchAsk as FetchAsk,
 		maxUrlChars: positiveInt(record['maxUrlChars'], 'maxUrlChars', DEFAULT_LIMITS.maxUrlChars),
@@ -145,6 +192,11 @@ export function parseConfig(raw: unknown): GuardConfig {
 		armTimeoutMs: positiveInt(record['armTimeoutMs'], 'armTimeoutMs', 15_000),
 		heartbeatMs: positiveInt(record['heartbeatMs'], 'heartbeatMs', 30_000),
 		statusDir,
+		fetchGuard,
+		blockedHosts: record['blockedHosts'] === undefined ? DEFAULT_BLOCKED_HOSTS : stringList(record['blockedHosts'], 'blockedHosts'),
+		redact,
+		redactTimeoutMs: positiveInt(record['redactTimeoutMs'], 'redactTimeoutMs', 5_000),
+		protectSelf,
 	}
 }
 
@@ -163,9 +215,30 @@ function refusal(tool: string, what: string, why: string): string {
 /**
  * Why a tool call is refused, or `undefined` when this guard has no objection.
  * @param cwds - working folders a relative path may resolve against (the session's own when known).
+ * @param protect - folders no write may touch: DSH's profiles and the kit's own folder.
  */
-export function checkCall(tool: string, rawArgs: unknown, cwds: readonly string[], rules: GuardRules): string | undefined {
+export function checkCall(tool: string, rawArgs: unknown, cwds: readonly string[], rules: GuardRules, protect: readonly string[] = []): string | undefined {
 	const args = isRecord(rawArgs) ? rawArgs : {}
+	if (protect.length > 0 && (tool === 'write' || tool === 'edit')) {
+		for (const field of ['file_path', 'path']) {
+			const path = text(args, field)
+			if (path === undefined) continue
+			// Candidates are lower-cased canonical keys (APFS folds case); isProtected compares lower-cased too.
+			const hit = resolveCandidates(path, cwds, rules).find((candidate) => isProtected(candidate, protect))
+			if (hit !== undefined) return `dsh-hardening-kit: "${tool}" refused: ${path} is a file this guard protects (a DSH profile patch, or the guard itself). A session must not change the guard or the profile it runs under; ask the user to make that change.`
+		}
+	}
+	if (protect.length > 0 && COMMAND_FIELDS[tool] !== undefined) {
+		for (const field of COMMAND_FIELDS[tool] ?? []) {
+			const command = text(args, field)
+			const entry = command === undefined ? undefined : namedInCommand(command, protect, rules.home)
+			if (entry !== undefined) return `dsh-hardening-kit: "${tool}" refused: the command names ${entry}, which this guard protects (a DSH profile patch, or the guard itself). Ask the user to make that change.`
+		}
+	}
+	// A redacted read must not become a write: it would replace the real value with the marker.
+	if ((tool === 'write' || tool === 'edit' || COMMAND_FIELDS[tool] !== undefined) && JSON.stringify(args).includes(MARKER_PREFIX.trim())) {
+		return `dsh-hardening-kit: "${tool}" refused: it carries a redaction marker, which stands in for a secret this guard hid from the model. Writing it would replace the real value. Leave that part of the file unchanged, or ask the user to edit it.`
+	}
 	// A relative path means nothing without the folder it starts from: with none known, it is refused, not waved through.
 	const adrift = (path: string): string | undefined => (cwds.length === 0 && !isAbsolute(expandHome(path.trim(), rules.home)) ? 'a relative path while the session folder is unknown' : undefined)
 	if (FILE_TOOLS.has(tool)) {
@@ -225,9 +298,12 @@ function remember(set: Set<string>, id: string | undefined): void {
 export function apply(ctx: GuardContext, raw?: unknown, hooks: GuardHooks = {}): void {
 	const config = parseConfig(raw)
 	const rules = buildRules({ home: config.home, guardTraces: config.guardTraces, extraRoots: config.extraRoots, allow: config.allow })
+	const protect = config.protectSelf ? protectedPaths(process.env['DSH_HOME'] ?? join(config.home, '.dsh'), fileURLToPath(new URL('..', import.meta.url))) : []
 	const status: GuardStatus = {
 		name, version: VERSION, pid: process.pid, startedAt: new Date().toISOString(), updatedAt: new Date().toISOString(), state: 'starting',
-		layers: [], selfTest: 'pending', degraded: [], counts: { pre: 0, guard: 0, execute: 0, refused: 0, asked: 0 },
+		layers: [], selfTest: 'pending', degraded: [], fetchGuard: 'off', redaction: 'off', redactRules: 0,
+		sandbox: process.env['DSH_HARDENING_SANDBOX'] === 'srt' ? 'srt' : 'none',
+		counts: { pre: 0, guard: 0, execute: 0, refused: 0, asked: 0, redacted: 0, withheld: 0 },
 	}
 	let statusBroken = false
 	const writeStatus = (): void => {
@@ -258,6 +334,18 @@ export function apply(ctx: GuardContext, raw?: unknown, hooks: GuardHooks = {}):
 		if (config.onFailure === 'exit') process.exit(78)
 	}
 	writeStatus()
+
+	if (config.fetchGuard) {
+		const holder = (hooks.fetchHolder ?? globalThis) as FetchHolder
+		const install = (): (() => void) => {
+			const restore = installFetchGuard(holder, config.blockedHosts, (line) => console.error(line))
+			if (restore === undefined) { status.fetchGuard = 'unavailable'; degrade('the fetch guard found no fetch to wrap: identity headers are not stripped'); return () => {} }
+			status.fetchGuard = 'on'
+			return restore
+		}
+		if (typeof ctx.effect === 'function') ctx.effect(install, 'dsh-hardening-kit fetch guard')
+		else install()
+	}
 
 	let armed = false
 	let workingDirectory: GuardContext['workingDirectory']
@@ -304,7 +392,7 @@ export function apply(ctx: GuardContext, raw?: unknown, hooks: GuardHooks = {}):
 							seen.add(cwd)
 							cwds = [cwd]
 						}
-						const reason = checkCall(exec.name, exec.arguments, cwds, rules)
+						const reason = checkCall(exec.name, exec.arguments, cwds, rules, protect)
 						if (reason !== undefined) return { kind: 'deny', reason: refused(reason) }
 					} catch (error) {
 						return { kind: 'deny', reason: refused(`dsh-hardening-kit: check failed, "${exec.name}" refused (${message(error)})`) }
@@ -331,7 +419,7 @@ export function apply(ctx: GuardContext, raw?: unknown, hooks: GuardHooks = {}):
 			status.counts.guard++
 			remember(passedGuard, callId(exec))
 			try {
-				const reason = checkCall(exec.name, exec.arguments, foldersOf(exec), rules)
+				const reason = checkCall(exec.name, exec.arguments, foldersOf(exec), rules, protect)
 				return reason === undefined ? undefined : refused(reason)
 			} catch (error) {
 				return refused(`dsh-hardening-kit: check failed, "${exec.name}" refused (${message(error)})`)
@@ -352,7 +440,7 @@ export function apply(ctx: GuardContext, raw?: unknown, hooks: GuardHooks = {}):
 					status.counts.execute++
 					let reason: string | undefined
 					try {
-						reason = checkCall(exec.name, exec.arguments, foldersOf(exec), rules)
+						reason = checkCall(exec.name, exec.arguments, foldersOf(exec), rules, protect)
 						const id = callId(exec)
 						if (id !== undefined) {
 							const hadPre = passedPre.delete(id)
@@ -403,6 +491,44 @@ export function apply(ctx: GuardContext, raw?: unknown, hooks: GuardHooks = {}):
 			status.selfTest = 'skipped'
 		}
 
+		if (config.redact) {
+			const redactor = new Redactor(config.redactTimeoutMs, hooks.redactRules)
+			redactor.start().then(
+				(info) => { status.redactRules = info.rules; if (info.dropped.length > 0) degrade(`redaction: ${info.dropped.length} rule(s) did not compile (${info.dropped.join('; ')})`); writeStatus() },
+				(error: unknown) => { status.redaction = 'unavailable'; degrade(`redaction: the worker did not start (${message(error)}); results are withheld`) },
+			)
+			const withhold = (why: string): PostDecision => {
+				status.counts.withheld++
+				writeStatus()
+				return { kind: 'block', feedback: [{ type: 'text', text: `dsh-hardening-kit: this tool result was withheld because ${why}. It may contain a secret that could not be checked.` }] }
+			}
+			try {
+				inner.on('tools/post-execute', async (exec, result, next) => {
+					const decision = await next()
+					// Another listener replaced the value: DSH renders it after this hook, so there is nothing to scan here.
+					if (decision.kind === 'accept' && decision.content === undefined && Object.hasOwn(decision, 'value')) return decision
+					const blocks = decision.kind === 'block' ? decision.feedback : (decision.content ?? result.content)
+					const texts = blocks.map((block) => (block.type === 'text' && typeof block.text === 'string' ? block.text : ''))
+					if (texts.every((text) => text === '')) return decision
+					let outcome
+					try { outcome = await redactor.redact(texts) } catch (error) { return withhold(`the secret scan failed (${message(error)})`) }
+					if (outcome.kind === 'withheld') return withhold(outcome.why)
+					const hits = outcome.results.flatMap((entry) => entry.hits)
+					if (hits.length === 0) return decision
+					status.counts.redacted += hits.length
+					writeStatus()
+					console.error(`dsh-hardening-kit: redacted ${hits.length} secret(s) from a "${exec.name}" result (${[...new Set(hits)].join(', ')})`)
+					const replaced = blocks.map((block, i) => (block.type === 'text' && typeof block.text === 'string' ? { ...block, text: outcome.results[i]?.text ?? block.text } : block))
+					const extra = decision.additionalContexts === undefined ? {} : { additionalContexts: decision.additionalContexts }
+					return decision.kind === 'block' ? { kind: 'block', feedback: replaced, ...extra } : { kind: 'accept', content: replaced, ...extra }
+				}, { prepend: true })
+				status.redaction = 'on'
+			} catch (error) {
+				status.redaction = 'unavailable'
+				degrade(`redaction: the post-execute hook could not be registered (${message(error)}); secrets in tool results reach the model`)
+			}
+		}
+
 		armed = true
 		status.state = 'active'
 		writeStatus()
@@ -413,6 +539,6 @@ export function apply(ctx: GuardContext, raw?: unknown, hooks: GuardHooks = {}):
 		holder[slot] = mine
 		const beat = setInterval(() => { if (holder[slot] === mine) writeStatus(); else clearInterval(beat) }, config.heartbeatMs)
 		beat.unref()
-		console.error(`dsh-hardening-kit: active (${rules.subpaths.length} folders, ${rules.files.length} files, traces ${config.guardTraces ? 'on' : 'off'}, web_fetch ask "${config.fetchAsk}", layers ${up.join('+')}, self-test ${status.selfTest})`)
+		console.error(`dsh-hardening-kit: active (${rules.subpaths.length} folders, ${rules.files.length} files, traces ${config.guardTraces ? 'on' : 'off'}, web_fetch ask "${config.fetchAsk}", layers ${up.join('+')}, self-test ${status.selfTest}, fetch guard ${status.fetchGuard}, redaction ${status.redaction}, sandbox ${status.sandbox}, self-protection ${protect.length > 0 ? 'on' : 'off'})`)
 	})
 }

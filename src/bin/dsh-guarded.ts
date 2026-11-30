@@ -2,19 +2,28 @@
 /**
  * dsh-guarded: start DSH only when the guard is proven loadable, and stop it unless the guard reports active.
  *
- *   dsh-guarded [--timeout MS] -- <dsh> <dsh arguments...>
+ *   dsh-guarded [--timeout MS] [--sandbox [--srt PATH] [--allow-write DIR]... [--allow-domain HOST]...] -- <dsh> <args...>
  *   dsh-guarded -- dsh --profile web --no-open
+ *   dsh-guarded --sandbox --allow-write ~/code --allow-domain api.deepseek.com -- dsh --profile web --no-open
  *
  * 1. Preflight, before anything runs: the profile's composed config must hold an enabled dsh-hardening-kit row, and a
  *    guard mounted by path must exist and import. A missing, disabled or broken guard never reaches a model call.
  * 2. Boot watch: DSH's output must show "dsh-hardening-kit: active" within the timeout (default 30 s). A "did not
  *    activate" notice for the guard, a "FAILED CLOSED" line or the deadline stops DSH.
+ * 3. With --sandbox, DSH runs under Anthropic's sandbox-runtime (`srt`, installed separately), with settings built from
+ *    the kit's deny lists (src/sandbox.ts): commands and every child process are then kept out of the stores at the OS
+ *    level, writes are limited to DSH's home, temp folders and --allow-write folders, the guard's own files and DSH's
+ *    profiles are read-only, and the network reaches only --allow-domain hosts (and local ports). Use a preset with
+ *    `sandbox: danger-full-access` and `approval: ask`: macOS refuses DSH's own nested sandbox.
  * Exit code 78 means the guard was not proven; otherwise DSH's own exit code.
  */
 import { spawn, spawnSync } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { existsSync, mkdtempSync, writeFileSync } from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { findRows, parseRows, profileOf } from '../dump.ts'
+import { buildSrtSettings } from '../sandbox.ts'
 
 const REFUSED = 78
 
@@ -23,14 +32,29 @@ function refuse(reason: string): never {
 	process.exit(REFUSED)
 }
 
+const USAGE = 'usage: dsh-guarded [--timeout MS] [--sandbox [--srt PATH] [--allow-write DIR]... [--allow-domain HOST]...] -- <dsh> <args...>'
 const argv = process.argv.slice(2)
 const split = argv.indexOf('--')
-if (split < 0 || split === argv.length - 1) refuse('usage: dsh-guarded [--timeout MS] -- <dsh> <dsh arguments...>')
+if (split < 0 || split === argv.length - 1) refuse(USAGE)
 const own = argv.slice(0, split)
 const [dsh, ...dshArgs] = argv.slice(split + 1) as [string, ...string[]]
-const timeoutFlag = own.indexOf('--timeout')
-const timeoutMs = timeoutFlag >= 0 ? Number(own[timeoutFlag + 1]) : 30_000
+let timeoutMs = 30_000
+let sandbox = false
+let srt = 'srt'
+const allowWrite: string[] = []
+const allowDomains: string[] = []
+for (let i = 0; i < own.length; i++) {
+	const flag = own[i]
+	const value = (): string => { const next = own[++i]; if (next === undefined || next.startsWith('--')) refuse(`${flag} needs a value`); return next }
+	if (flag === '--timeout') timeoutMs = Number(value())
+	else if (flag === '--sandbox') sandbox = true
+	else if (flag === '--srt') srt = value()
+	else if (flag === '--allow-write') allowWrite.push(value().replace(/^~(?=\/|$)/, homedir()))
+	else if (flag === '--allow-domain') allowDomains.push(value())
+	else refuse(`unknown option ${flag}; ${USAGE}`)
+}
 if (!Number.isInteger(timeoutMs) || timeoutMs < 1) refuse('--timeout needs a positive number of milliseconds')
+if (!sandbox && (allowWrite.length > 0 || allowDomains.length > 0 || srt !== 'srt')) refuse('--srt, --allow-write and --allow-domain need --sandbox')
 
 // 1. Preflight
 const profile = profileOf(dshArgs)
@@ -53,8 +77,28 @@ for (const row of enabled) {
 	}
 }
 
+// 3. The OS sandbox (optional): settings from the kit's deny lists, then DSH runs as srt's child.
+let command = dsh
+let commandArgs = dshArgs
+let env: NodeJS.ProcessEnv = process.env
+if (sandbox) {
+	const version = spawnSync(srt, ['--version'], { encoding: 'utf8' })
+	if (version.status !== 0) refuse(`--sandbox needs sandbox-runtime: "${srt} --version" failed (${version.status ?? version.error?.message}); install it with "npm install -g @anthropic-ai/sandbox-runtime" or pass --srt`)
+	const settings = buildSrtSettings({
+		home: homedir(), dshHome: process.env['DSH_HOME'] ?? join(homedir(), '.dsh'), kitRoot: fileURLToPath(new URL('../..', import.meta.url)), cwd: process.cwd(),
+		guardTraces: !enabled.some((row) => row.text.includes('guardTraces: false')), extraRoots: [], allow: [], allowWrite, allowDomains,
+	})
+	const file = join(mkdtempSync(join(tmpdir(), 'dsh-guarded-')), 'srt-settings.json')
+	writeFileSync(file, JSON.stringify(settings, null, 2) + '\n', { mode: 0o600 })
+	command = srt
+	commandArgs = ['--settings', file, '--', dsh, ...dshArgs]
+	// Node's fetch uses srt's proxy only when asked; DSH_HARDENING_SANDBOX tells the guard (and harden-check) it is fenced.
+	env = { ...process.env, NODE_USE_ENV_PROXY: '1', DSH_HARDENING_SANDBOX: 'srt' }
+	console.error(`dsh-guarded: sandbox: srt ${version.stdout.trim()}, ${settings.filesystem.denyRead.length} read-denied paths, writes to ${settings.filesystem.allowWrite.length} folders, ${allowDomains.length} allowed domains (settings ${file})`)
+}
+
 // 2. Boot watch
-const child = spawn(dsh, dshArgs, { stdio: ['inherit', 'pipe', 'pipe'] })
+const child = spawn(command, commandArgs, { stdio: ['inherit', 'pipe', 'pipe'], env })
 let seen = ''
 let active = false
 let stopped: string | undefined

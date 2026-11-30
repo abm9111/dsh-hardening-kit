@@ -32,6 +32,13 @@ jobs:
           npm install --ignore-scripts "@deepseek-ai/dsh@${{ matrix.dsh }}"
           echo "DSH_BIN=$RUNNER_TEMP/dsh/node_modules/.bin/dsh" >> "$GITHUB_ENV"
           node -p "'DSH ' + require('@deepseek-ai/dsh/package.json').version"
+      - name: Install sandbox-runtime (macOS; the sandbox test is skipped elsewhere)
+        if: runner.os == 'macOS'
+        run: |
+          mkdir -p "$RUNNER_TEMP/srt" && cd "$RUNNER_TEMP/srt"
+          printf '{"private":true,"dependencies":{"@anthropic-ai/sandbox-runtime":"0.0.83"},"overrides":{"node-forge":"1.4.4"}}' > package.json
+          npm install --ignore-scripts
+          echo "SRT_BIN=$RUNNER_TEMP/srt/node_modules/.bin/srt" >> "$GITHUB_ENV"
       - run: npm run check
-      - name: Real DSH, planted key, each layer alone, launcher refusals
+      - name: Real DSH, planted key, each layer alone, launcher refusals, fetch guard, redaction, OS sandbox
         run: npm run test:integration

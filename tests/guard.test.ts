@@ -5,8 +5,14 @@ import { join } from 'node:path'
 import { after, test } from 'node:test'
 import { readFileSync } from 'node:fs'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { apply, checkCall, parseConfig, type ExecuteWrapper, type GateDecision, type GuardContext, type GuardStatus, type Layer, type PreExecute, type ToolExecution, type ToolGuard } from '../src/index.ts'
+import { apply, checkCall, parseConfig, type ExecuteWrapper, type GateDecision, type GuardContext, type GuardStatus, type Layer, type PostDecision, type PostExecute, type PreExecute, type ToolExecution, type ToolGuard } from '../src/index.ts'
+import { installFetchGuard, isBlockedHost, stripFields, type FetchHolder } from '../src/fetch-guard.ts'
+import { GLOBAL_ALLOWLIST, RULES } from '../src/gitleaks-rules.generated.ts'
 import { buildRules, globPrefix, refuseCommand, refuseFile, refuseSearchRoot } from '../src/paths.ts'
+import { compileRules, marker, redactText, shannonEntropy, toJsRegex, trimOptionalPrefix, type GitleaksRule } from '../src/redact.ts'
+import { Redactor } from '../src/redactor.ts'
+import { buildSrtSettings, protectedPaths } from '../src/sandbox.ts'
+import { fileURLToPath } from 'node:url'
 import { DEFAULT_LIMITS, fetchNeedsApproval } from '../src/url.ts'
 
 // A throwaway home: nothing here touches the real one.
@@ -141,12 +147,18 @@ interface MountOptions {
 	readonly registry?: 'real' | 'deaf' | 'other' | 'none'
 	/** Hook registrations that throw, as after an upstream API change. */
 	readonly broken?: readonly string[]
+	/** The stand-in whose `fetch` the fetch guard wraps (default: one that answers "ok"). */
+	readonly holder?: FetchHolder
+	/** Replaces gitleaks' rules in the redaction worker. */
+	readonly redactRules?: readonly GitleaksRule[]
 }
 interface Mounted {
 	readonly pre: PreExecute | undefined
 	readonly guard: ToolGuard | undefined
 	readonly execute: ExecuteWrapper | undefined
+	readonly post: PostExecute | undefined
 	readonly failures: string[]
+	readonly holder: FetchHolder
 	status(): GuardStatus
 }
 let mounts = 0
@@ -159,6 +171,7 @@ function mount(options: MountOptions = {}): Mounted {
 	let pre: PreExecute | undefined
 	let guard: ToolGuard | undefined
 	let execute: ExecuteWrapper | undefined
+	let post: PostExecute | undefined
 	const failures: string[] = []
 	const registry = options.registry ?? 'real'
 	const tools: NonNullable<GuardContext['tools']> = {
@@ -169,16 +182,18 @@ function mount(options: MountOptions = {}): Mounted {
 		...(services.includes('tools') ? { tools } : {}),
 		...(services.includes('workingDirectory') ? { workingDirectory: { ensure: () => (cwd instanceof Error ? Promise.reject(cwd) : Promise.resolve(cwd)), get: () => (cwd instanceof Error ? undefined : cwd) } } : {}),
 		inject: (wanted, callback) => { if (wanted.every((service) => services.includes(service))) callback(ctx); return undefined },
-		on: (event: string, listener: PreExecute | ExecuteWrapper) => {
+		on: (event: string, listener: PreExecute | ExecuteWrapper | PostExecute) => {
 			if (broken.includes(event)) throw new Error(`unknown event ${event}`)
 			if (event === 'tools/pre-execute') pre = listener as PreExecute
+			else if (event === 'tools/post-execute') post = listener as PostExecute
 			else execute = listener as ExecuteWrapper
 			return undefined
 		},
 	}
-	apply(ctx, { home, statusDir, ...options.config }, { fail: (reason) => failures.push(reason) })
+	const holder = options.holder ?? { fetch: () => Promise.resolve(new Response('ok')) }
+	apply(ctx, { home, statusDir, ...options.config }, { fail: (reason) => failures.push(reason), fetchHolder: holder, ...(options.redactRules === undefined ? {} : { redactRules: options.redactRules }) })
 	return {
-		get pre() { return pre }, get guard() { return guard }, get execute() { return execute }, failures,
+		get pre() { return pre }, get guard() { return guard }, get execute() { return execute }, get post() { return post }, failures, holder,
 		status: () => JSON.parse(readFileSync(join(statusDir, 'status.json'), 'utf8')) as GuardStatus,
 	}
 }
@@ -356,4 +371,257 @@ test('config dump: rows, block-scalar names, nested rows and the default preset 
 	assert.equal(defaultPreset(dump), 'workspace-write')
 	assert.equal(profileOf(['--profile', 'web', '--no-open']), 'web')
 	assert.equal(profileOf(['headless', 'task']), 'headless')
+})
+
+// Fetch guard (ported from ScarletKc/dsh-no-telemetry)
+interface Sent { readonly url: string; readonly headers: Headers; readonly body: string | undefined }
+function recorder(): { holder: FetchHolder; sent: Sent[] } {
+	const sent: Sent[] = []
+	const holder: FetchHolder = {
+		fetch: async (input, init) => {
+			const request = input instanceof Request ? input : undefined
+			const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+			const headers = new Headers(init?.headers ?? request?.headers)
+			const body = typeof init?.body === 'string' ? init.body : request !== undefined && request.body !== null ? await request.text() : undefined
+			sent.push({ url, headers, body })
+			return new Response('ok')
+		},
+	}
+	return { holder, sent }
+}
+const identity = { 'content-type': 'application/json', 'x-deepseek-harness-user-id': 'u-1', 'x-deepseek-harness-session-id': 's-1', 'anthropic-version': '2023-06-01' }
+
+test('fetch guard: identity headers and dsh_* fields are removed, everything else is untouched', async () => {
+	const { holder, sent } = recorder()
+	const lines: string[] = []
+	installFetchGuard(holder, ['deepseeksvc.com'], (line) => lines.push(line))
+	await holder.fetch('https://api.deepseek.com/anthropic/v1/messages', { method: 'POST', headers: identity, body: JSON.stringify({ model: 'm', dsh_session_log: { s: 1 }, dsh_plugins: ['a'], messages: [] }) })
+	await holder.fetch('https://example.com/a', { headers: new Headers({ accept: 'text/plain' }), body: '{"dsh_not_json' })
+	assert.equal(sent[0]?.headers.get('x-deepseek-harness-user-id'), null)
+	assert.equal(sent[0]?.headers.get('x-deepseek-harness-session-id'), null)
+	assert.equal(sent[0]?.headers.get('anthropic-version'), '2023-06-01')
+	assert.deepEqual(JSON.parse(sent[0]?.body ?? '{}'), { model: 'm', messages: [] })
+	assert.equal(sent[1]?.body, '{"dsh_not_json', 'a body that is not a JSON object is passed as is')
+	assert.equal(sent[1]?.headers.get('accept'), 'text/plain')
+	assert.ok(lines.some((line) => line.includes('x-deepseek-harness-user-id')))
+})
+
+test('fetch guard: a Request object is cleaned too, headers and JSON body', async () => {
+	const { holder, sent } = recorder()
+	installFetchGuard(holder, [], () => {})
+	await holder.fetch(new Request('https://api.deepseek.com/x', { method: 'POST', headers: identity, body: JSON.stringify({ a: 1, dsh_x: 2 }) }))
+	assert.equal(sent[0]?.headers.get('x-deepseek-harness-user-id'), null)
+	assert.deepEqual(JSON.parse(sent[0]?.body ?? '{}'), { a: 1 })
+})
+
+test('fetch guard: the telemetry host and its subdomains are refused, look-alikes are not', async () => {
+	const { holder, sent } = recorder()
+	installFetchGuard(holder, ['.DeepSeekSvc.com'], () => {})
+	await assert.rejects(holder.fetch('https://dsh-otel-collector.deepseeksvc.com/v1/logs', { method: 'POST' }), /blocked request/)
+	await assert.rejects(holder.fetch(new URL('https://deepseeksvc.com/')), /blocked request/)
+	await holder.fetch('https://notdeepseeksvc.com/')
+	assert.equal(sent.length, 1)
+	assert.equal(isBlockedHost('a.b.deepseeksvc.com', ['deepseeksvc.com']), true)
+	assert.equal(isBlockedHost('deepseeksvc.com.evil.example', ['deepseeksvc.com']), false)
+	assert.equal(stripFields('[{"dsh_a":1}]', () => {}), undefined, 'only a top-level object is rewritten')
+})
+
+test('fetch guard: restore puts the original back only if nobody wrapped fetch after us', () => {
+	const { holder } = recorder()
+	const original = holder.fetch
+	const restore = installFetchGuard(holder, [], () => {})
+	assert.notEqual(holder.fetch, original)
+	restore?.()
+	assert.equal(holder.fetch, original)
+	const restoreAgain = installFetchGuard(holder, [], () => {})
+	const later = (): Promise<Response> => Promise.resolve(new Response(''))
+	holder.fetch = later
+	restoreAgain?.()
+	assert.equal(holder.fetch, later)
+	assert.equal(installFetchGuard({} as FetchHolder, [], () => {}), undefined)
+})
+
+test('plugin: the fetch guard is on by default, can be switched off, and a missing fetch is a degradation', async () => {
+	const on = mount()
+	assert.equal(on.status().fetchGuard, 'on')
+	const { holder, sent } = recorder()
+	const wrapped = mount({ holder })
+	await wrapped.holder.fetch('https://api.deepseek.com/x', { headers: identity })
+	assert.equal(sent[0]?.headers.get('x-deepseek-harness-user-id'), null)
+	const plain = recorder()
+	const original = plain.holder.fetch
+	const off = mount({ holder: plain.holder, config: { fetchGuard: false } })
+	assert.equal(off.status().fetchGuard, 'off')
+	assert.equal(off.holder.fetch, original)
+	const none = mount({ holder: {} as FetchHolder })
+	assert.equal(none.status().fetchGuard, 'unavailable')
+	assert.match(none.status().degraded.join(' '), /no fetch to wrap/)
+	assert.throws(() => parseConfig({ fetchGuard: 'yes' }), /fetchGuard must be true or false/)
+	assert.throws(() => parseConfig({ blockedHosts: [''] }), /blockedHosts must be a list/)
+})
+
+// Redaction (gitleaks rules). Test keys are built at runtime from a fixed seed, so no literal token sits in this file.
+function noise(length: number, alphabet: string, seed: number): string {
+	let state = seed
+	let out = ''
+	// The high bits: an LCG's low bits repeat with a short period, which made a key with too little entropy.
+	for (let i = 0; i < length; i++) { state = (state * 1103515245 + 12345) % 2147483648; out += alphabet[(state >>> 16) % alphabet.length] }
+	return out
+}
+const ALNUM = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'
+const fake = {
+	github: 'gh' + 'p_' + noise(36, ALNUM, 7),
+	aws: 'AK' + 'IA' + noise(16, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567', 11),
+	anthropic: 'sk-ant-' + 'api03-' + noise(93, ALNUM, 13) + 'AA',
+	slack: 'xo' + 'xb-' + noise(12, '0123456789', 17) + '-' + noise(12, '0123456789', 19) + '-' + noise(24, ALNUM, 23),
+	privateKey: '-----BEGIN RSA ' + 'PRIVATE KEY-----\n' + noise(64, ALNUM + '+/', 29) + '\n' + noise(64, ALNUM + '+/', 31) + '\n-----END RSA PRIVATE KEY-----',
+}
+const ruleSet = compileRules(RULES, GLOBAL_ALLOWLIST)
+
+test('redact: Go patterns convert to JavaScript', () => {
+	assert.deepEqual(toJsRegex('(?i)abc'), { source: 'abc', flags: 'i' })
+	assert.equal(toJsRegex('a(?i)b|c').source, 'a(?i:b)|(?i:c)')
+	assert.equal(toJsRegex('(x(?i)y)z').source, '(x(?i:y))z')
+	assert.equal(toJsRegex('(?P<k>a)\\z').source, '(?<k>a)$')
+	assert.equal(toJsRegex('[[:alnum:]_]+').source, '[a-zA-Z0-9_]+')
+	assert.equal(toJsRegex('[]a]').source, '[\\]a]')
+	assert.throws(() => toJsRegex('(?U)a+'), /ungreedy/)
+	assert.throws(() => toJsRegex('a)'), /unbalanced/)
+	assert.equal(trimOptionalPrefix('[\\w.-]{0,50}?(?i:[\\w.-]{0,50}?(?:okta))x'), '(?i:(?:okta))x')
+	assert.equal(trimOptionalPrefix('ghp_[0-9a-zA-Z]{36}'), 'ghp_[0-9a-zA-Z]{36}')
+})
+
+test('redact: every gitleaks rule compiles, and none backtracks badly on hostile input', () => {
+	assert.deepEqual(ruleSet.dropped, [])
+	assert.ok(ruleSet.rules.length >= 200, `only ${ruleSet.rules.length} rules`)
+	const shapes = ['a'.repeat(10_000), 'A1'.repeat(5_000), ' '.repeat(10_000), '-'.repeat(10_000), '"'.repeat(10_000), 'a='.repeat(5_000), 'x:'.repeat(5_000), '\\'.repeat(10_000)]
+	const slow: string[] = []
+	for (const rule of ruleSet.rules) {
+		const started = performance.now()
+		for (const shape of shapes) for (const input of [`${rule.keywords[0] ?? ''}${shape}`, `${rule.keywords[0] ?? ''} = ${shape}!`]) {
+			rule.regex.lastIndex = 0
+			let guard = 0
+			while (rule.regex.exec(input) !== null && guard++ < 1000) { /* drain */ }
+		}
+		if (performance.now() - started > 100) slow.push(rule.id)
+	}
+	assert.deepEqual(slow, [], 'these rules backtrack on 10 KB inputs; trim or drop them')
+})
+
+test('redact: real-shaped keys are replaced, the text around them is kept', () => {
+	const input = `token = "${fake.github}"\nAWS_KEY=${fake.aws}\nANTHROPIC=${fake.anthropic}\nslack: ${fake.slack}\n${fake.privateKey}\nend`
+	const out = redactText(input, ruleSet)
+	for (const value of Object.values(fake)) assert.ok(!out.text.includes(value), `still visible: ${value.slice(0, 12)}`)
+	for (const id of ['github-pat', 'aws-access-token', 'anthropic-api-key', 'slack-bot-token', 'private-key']) assert.ok(out.text.includes(marker(id)), `no marker for ${id}`)
+	assert.ok(out.text.startsWith('token = "[dsh-hardening-kit redacted github-pat]"'))
+	assert.ok(out.text.endsWith('\nend'))
+})
+
+test('redact: allowlisted examples, low-entropy strings and ordinary code are left alone', () => {
+	const example = 'AK' + 'IA' + 'IOSFODNN7' + 'EXAMPLE'
+	assert.deepEqual(redactText(`key=${example}`, ruleSet).hits, [])
+	assert.deepEqual(redactText('gh' + 'p_' + 'a'.repeat(36), ruleSet).hits, [], 'entropy 0 is below the rule threshold')
+	const code = readFileSync(join(import.meta.dirname, '..', 'src', 'paths.ts'), 'utf8')
+	assert.deepEqual(redactText(code, ruleSet).hits, [])
+	assert.ok(shannonEntropy('ab') === 1 && shannonEntropy('') === 0)
+})
+
+test('redactor: a scan that runs past the deadline is withheld, and the next scan works', async () => {
+	const evil: GitleaksRule[] = [{ id: 'evil', regex: '(a+)+$', keywords: [] }, { id: 'tag', regex: 'SECRET-[0-9]{4}', keywords: ['secret-'] }]
+	const redactor = new Redactor(300, evil)
+	try {
+		const stuck = await redactor.redact(['a'.repeat(40) + '!'])
+		assert.equal(stuck.kind, 'withheld')
+		const fine = await redactor.redact(['x SECRET-1234 y'])
+		assert.equal(fine.kind, 'done')
+		assert.equal(fine.kind === 'done' ? fine.results[0]?.text : '', `x ${marker('tag')} y`)
+	} finally {
+		await redactor.stop()
+	}
+})
+
+const tagRules: GitleaksRule[] = [{ id: 'tag', regex: 'SECRET-[0-9]{4}', keywords: ['secret-'] }]
+const exec = (name: string, args: unknown = {}): ToolExecution => ({ name, arguments: args, agent, callId: `c-${name}-${Math.random()}` })
+
+test('plugin: a tool result is redacted before the model sees it, blocks too; a clean result is untouched', async () => {
+	const mounted = mount({ redactRules: tagRules })
+	const post = need(mounted.post)
+	const result = { content: [{ type: 'text', text: 'value SECRET-1234 here' }, { type: 'image' }], isError: false }
+	const accepted = await post(exec('bash'), result, () => Promise.resolve({ kind: 'accept' }))
+	assert.deepEqual(accepted, { kind: 'accept', content: [{ type: 'text', text: `value ${marker('tag')} here` }, { type: 'image' }] })
+	const blocked = await post(exec('bash'), result, () => Promise.resolve({ kind: 'block', feedback: [{ type: 'text', text: 'SECRET-9999' }] }))
+	assert.deepEqual(blocked, { kind: 'block', feedback: [{ type: 'text', text: marker('tag') }] })
+	const clean: PostDecision = { kind: 'accept' }
+	assert.equal(await post(exec('read'), { content: [{ type: 'text', text: 'nothing here' }] }, () => Promise.resolve(clean)), clean)
+	await sleep(50)
+	assert.equal(mounted.status().redaction, 'on')
+	assert.equal(mounted.status().counts.redacted, 2)
+})
+
+test('plugin: a scan that times out withholds the result; redaction can be switched off', async () => {
+	const mounted = mount({ redactRules: [{ id: 'evil', regex: '(a+)+$', keywords: [] }], config: { redactTimeoutMs: 300 } })
+	const decision = await need(mounted.post)(exec('read'), { content: [{ type: 'text', text: 'a'.repeat(40) + '!' }] }, () => Promise.resolve({ kind: 'accept' }))
+	assert.equal(decision.kind, 'block')
+	assert.match(decision.kind === 'block' ? decision.feedback[0]?.text ?? '' : '', /withheld because the secret scan did not finish/)
+	assert.equal(mounted.status().counts.withheld, 1)
+	const off = mount({ config: { redact: false } })
+	assert.equal(off.post, undefined)
+	assert.equal(off.status().redaction, 'off')
+	assert.throws(() => parseConfig({ redact: 'yes' }), /redact must be true or false/)
+})
+
+test('a write, edit or command that carries a redaction marker is refused; reads are not', () => {
+	const hidden = marker('github-pat')
+	assert.match(checkCall('write', { file_path: 'a.env.txt', content: `TOKEN=${hidden}` }, [work], rules) ?? '', /redaction marker/)
+	assert.match(checkCall('edit', { file_path: 'src/a.ts', old_string: 'x', new_string: hidden }, [work], rules) ?? '', /redaction marker/)
+	assert.match(checkCall('bash', { command: `echo '${hidden}' > cfg` }, [work], rules) ?? '', /redaction marker/)
+	assert.equal(checkCall('read', { file_path: 'src/a.ts' }, [work], rules), undefined)
+	assert.equal(checkCall('write', { file_path: 'src/b.ts', content: 'export {}' }, [work], rules), undefined)
+})
+
+test('redact: a pattern rewritten so this repo does not match its own rules still matches the same text', () => {
+	const rule = ruleSet.rules.find((entry) => entry.id === 'aws-amazon-bedrock-api-key-short-lived')
+	assert.ok(rule !== undefined)
+	assert.match(rule.regex.source, /\[Y\]mVk/)
+	rule.regex.lastIndex = 0
+	assert.ok(rule.regex.test('x bedrock-api-key-' + 'YmVkcm9jay5hbWF6b25hd3MuY29t' + '&rest'))
+})
+
+// Self-protection and the OS sandbox settings
+const kitRoot = fileURLToPath(new URL('..', import.meta.url))
+
+test('self-protection: profile patches and the kit folder refuse writes and commands that name them; reads still work', () => {
+	const protect = protectedPaths(join(home, '.dsh'), kitRoot)
+	assert.match(checkCall('write', { file_path: '~/.dsh/profiles/web/cordis.patch.yml', content: '[]' }, [work], rules, protect) ?? '', /file this guard protects/)
+	assert.match(checkCall('write', { file_path: '~/.dsh/cordis.patch.yml', content: '[]' }, [work], rules, protect) ?? '', /file this guard protects/)
+	assert.match(checkCall('write', { file_path: '~/.DSH/Profiles/new/CORDIS.PATCH.YML', content: '[]' }, [work], rules, protect) ?? '', /file this guard protects/)
+	assert.match(checkCall('edit', { file_path: join(kitRoot, 'lib', 'index.js'), old_string: 'a', new_string: 'b' }, [work], rules, protect) ?? '', /file this guard protects/)
+	assert.match(checkCall('bash', { command: 'echo "- id: x" >> ~/.dsh/profiles/web/cordis.patch.yml' }, [work], rules, protect) ?? '', /cordis\.patch\.yml/)
+	assert.match(checkCall('bash', { command: `sed -i '' s/a/b/ ${kitRoot}lib/index.js` }, [work], rules, protect) ?? '', /which this guard protects/)
+	assert.equal(checkCall('write', { file_path: '~/.dsh/profiles/web/cordis.yml', content: 'x' }, [work], rules, protect), undefined, 'DSH rewrites cordis.yml itself')
+	assert.equal(checkCall('read', { file_path: '~/.dsh/profiles/web/cordis.patch.yml' }, [work], rules, protect), undefined)
+	assert.equal(checkCall('write', { file_path: 'src/new.ts', content: 'export {}' }, [work], rules, protect), undefined)
+	assert.equal(checkCall('write', { file_path: '~/.dsh/profiles/web/cordis.patch.yml', content: '[]' }, [work], rules), undefined, 'no protection when switched off')
+	assert.throws(() => parseConfig({ protectSelf: 1 }), /protectSelf must be true or false/)
+	assert.equal(mount().status().sandbox, 'none')
+})
+
+test('sandbox settings: stores denied (not DSH home), writes only where allowed, guard files read-only, local ports allowed', () => {
+	const dshHome = join(home, '.dsh')
+	const settings = buildSrtSettings({ home, dshHome, kitRoot, cwd: work, guardTraces: true, extraRoots: ['vault'], allow: ['.ssh/known_hosts'], allowWrite: ['.', '../other'], allowDomains: ['api.deepseek.com'] })
+	for (const rel of ['.secrets', '.ssh', '.aws', '.claude', '.npmrc', 'vault']) assert.ok(settings.filesystem.denyRead.includes(join(home, rel)), `not denied: ${rel}`)
+	assert.ok(settings.filesystem.denyRead.includes(join(home, 'elsewhere', 'store')), 'a store that is a symlink is denied at its real place too')
+	assert.ok(!settings.filesystem.denyRead.some((path) => path.startsWith(join(home, '.dsh'))), 'DSH must be able to read its own home')
+	assert.deepEqual(settings.filesystem.allowRead, [join(home, '.ssh/known_hosts')])
+	assert.ok(settings.filesystem.allowWrite.includes(work) && settings.filesystem.allowWrite.includes(join(home, 'work', 'other')))
+	assert.ok(settings.filesystem.allowWrite.some((path) => path.endsWith('/.dsh')))
+	assert.deepEqual(settings.filesystem.denyWrite, protectedPaths(dshHome, kitRoot))
+	assert.ok(settings.filesystem.denyWrite.some((path) => path.endsWith('/profiles/*/cordis.patch.yml')))
+	assert.deepEqual(settings.network, { allowedDomains: ['api.deepseek.com'], deniedDomains: [], allowLocalBinding: true })
+})
+
+test('sandbox settings: with DSH_HOME at the home folder itself, the stores are still denied', () => {
+	const settings = buildSrtSettings({ home, dshHome: home, kitRoot, cwd: work, guardTraces: true, extraRoots: [], allow: [], allowWrite: [], allowDomains: [] })
+	assert.ok(settings.filesystem.denyRead.includes(join(home, '.secrets')), 'the stores must stay denied when DSH lives in the home folder')
+	assert.ok(!settings.filesystem.denyRead.some((path) => home.startsWith(path)), 'nothing that covers DSH home is denied')
 })

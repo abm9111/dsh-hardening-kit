@@ -2,9 +2,11 @@
 
 Fail-closed hardening for [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (DSH):
 
-- a **plugin** that keeps the model's file tools out of credential stores and other agents' transcripts, and makes
-  `web_fetch` ask before a URL that can carry data leaves;
-- **`dsh-guarded`**, a launcher that refuses to start DSH unless the plugin loads and reports active;
+- a **plugin** that keeps the model's file tools out of credential stores and other agents' transcripts, makes
+  `web_fetch` ask before a URL that can carry data leaves, and strips DSH's anonymous identity from DeepSeek API
+  requests;
+- **`dsh-guarded`**, a launcher that refuses to start DSH unless the plugin loads and reports active, and with
+  `--sandbox` runs DSH under an OS sandbox built from the same deny lists;
 - **`harden-check`**, an audit of a DSH profile: guard, telemetry senders, risky rows, default permissions, a
   planted-key canary in a throwaway DSH, the live guard's heartbeat, and loopback-only listeners;
 - **`examples/privacy.patch.yml`**, profile rows that turn DSH's uploads and telemetry off and start new sessions in
@@ -36,8 +38,22 @@ planted key; with it, the same script is refused three ways and an ordinary read
    a text tripwire, not a sandbox.
 3. Makes `web_fetch` ask when the URL can carry data: longer than 400 characters, a query string longer than 160, an
    unbroken run of more than 63 characters, or embedded credentials.
+4. Strips the `x-deepseek-harness-*` headers (anonymous user id, session id) and top-level `dsh_*` fields from
+   outgoing requests, and refuses requests to DSH's telemetry host. No profile row turns those headers off. This fetch
+   guard is ported from [ScarletKc/dsh-no-telemetry](https://github.com/ScarletKc/dsh-no-telemetry) (MIT, see
+   `THIRD_PARTY_NOTICES.md`); `tests-integration/fetch-guard.test.ts` shows it on a real DSH against a local stand-in
+   for DeepSeek's API.
+5. Replaces secrets in tool results with `[dsh-hardening-kit redacted <rule>]` before the model sees them, using
+   [gitleaks](https://github.com/gitleaks/gitleaks)' rules (MIT; 220 of its 222, without the noisy `generic-api-key`).
+   gitleaks' patterns are written for Go's regex engine, which never backtracks, so the scan runs in a worker thread
+   with a deadline: a result whose scan does not finish is withheld, not shown. A write, edit or command that carries
+   a marker is refused, so a redacted read cannot overwrite the real value. `tests-integration/redact.test.ts` shows
+   both on a real DSH.
+6. Refuses writes to its own folder and to DSH's profile patches (`$DSH_HOME/cordis.patch.yml` and each profile's
+   `cordis.patch.yml`, which decide what plugins load), and commands that name them, so a session cannot switch the
+   guard off or rewrite it for the next start. DSH rewrites each profile's `cordis.yml` itself, so that stays writable.
 
-It enforces on three DSH hooks, each fail closed and each proven alone against a real DSH: a prepended
+Rules 1 to 3 are enforced on three DSH hooks, each fail closed and each proven alone against a real DSH: a prepended
 `tools/pre-execute` listener (it can ask), the monotonic `tools.guard()`, and a `tools/execute` wrapper that checks
 again at the last step before the tool body. One hook changing upstream does not open the policy.
 
@@ -54,10 +70,35 @@ A plugin that silently fails to load protects nothing, and DSH ships several pre
 | No hook registers at all | count of mounted layers | hard failure: the process exits |
 | The registry stops consulting guards | startup self-test: DSH's own guard registry is asked about a credential path | degraded, or hard failure when no other layer is up |
 | A tool runs without having passed the gate | the execute wrapper checks every call again and compares call ids | the call is still refused; `DEGRADED` recorded |
+| A session rewrites the guard, or switches its row off for the next start | rule 6 on file tools and command text; with `--sandbox`, the OS for every process | the write is refused |
 | A new DSH release breaks any of this | `.github/workflows/upstream.yml`: daily unit and real-DSH suites against the `latest`, `next` and `alpha` channels | red build before you upgrade |
 
 Hard failures exit with code 78 (`onFailure: exit`, the default). The running plugin writes a heartbeat to
 `<DSH home>/hardening-kit/status.json` (state, layers, self-test, degraded, counts).
+
+## OS sandbox (optional, recommended)
+
+Rule 2 reads command text; a command can always be written so the text does not show the path. `dsh-guarded
+--sandbox` closes that: it runs DSH under Anthropic's [sandbox-runtime](https://github.com/anthropics/sandbox-runtime)
+(`srt`, Apache-2.0, installed separately), macOS Seatbelt or Linux bubblewrap around the whole process tree, with
+settings built from the kit's lists (`src/sandbox.ts`):
+
+- reads: everything except the credential stores, agent transcripts and history files (DSH's own home stays readable);
+- writes: only DSH's home, temp folders and the folders you pass with `--allow-write`; the kit's folder and DSH's
+  profile patches are denied even there;
+- network: only the hosts you pass with `--allow-domain`, through srt's proxy, plus local ports (DSH web's own port, a
+  local model server).
+
+```
+npm install -g @anthropic-ai/sandbox-runtime     # or pass --srt /path/to/srt
+node lib/bin/dsh-guarded.js --sandbox --allow-write ~/code --allow-domain api.deepseek.com -- dsh --profile web --no-open
+```
+
+macOS refuses a sandbox inside a sandbox, so under `srt` DSH's own command sandbox cannot start and DSH refuses to run
+commands in `workspace-write`. Give the profile a preset with `sandbox: danger-full-access` and `approval: ask`: srt is
+the fence, and you still approve each command. `harden-check` then reports `commands-confined: PASS` and accepts that
+preset. `tests-integration/sandbox.test.ts` shows, on a real DSH, a command written to dodge rule 2 reading the planted
+key and rewriting the profile without `--sandbox`, and both refused by the OS with it.
 
 ## Install (from a checkout)
 
@@ -79,24 +120,28 @@ Then start DSH through the launcher and audit the result:
 
 `harden-check` exits 1 on any FAIL. A stock DSH `web` profile reports 7 failures (no guard, four senders, two
 DeepSeek request fields). `examples/privacy.patch.yml` clears the six sender and request-field failures; mounting the
-plugin clears the seventh.
+plugin clears the seventh, and turns the identity-header check from WARN to PASS.
 
 To run DSH web as a macOS LaunchAgent under the launcher, see `examples/macos-launchagent/guard-launchagent.sh`
 (`--dry-run` first; it backs the plist up, verifies the guarded start and restores on failure).
 
 ## Limits
 
-- Commands are not confined by this kit. Rule 2 stops only the plain spelling of a path. Confine commands with an OS
-  sandbox profile (seatbelt, bubblewrap, Landlock) that denies the same paths, or run DSH in a container or VM that
-  does not mount them.
-- A search inside a workspace still returns lines from a project's own `.env` if one exists there.
+- Without `--sandbox`, commands are not confined: rules 2 and 6 stop only the plain spelling of a path. With it, the
+  OS sandbox covers values files (`.env`) only through the plugin's file-tool rule, not for commands, and on Linux the
+  pattern that protects profiles made after DSH started does not apply (srt takes literal write paths there).
+- Under `--sandbox`, installing a plugin from the DSH web interface fails: it would write a protected profile patch.
+  Change profiles from a shell outside the sandbox.
+- A search inside a workspace still returns lines from a project's own `.env` if one exists there; redaction hides the
+  values that match a gitleaks rule, not every value.
 - `web_search` queries go to the search provider without asking, and a short value can leave in a short URL. Rule 3
   stops bulk data in one request.
-- Tool results are not redacted. A secret already inside the workspace reaches the model if a tool reads it.
-- Requests to DeepSeek's own API carry `x-deepseek-harness-user-id` and `-session-id` headers. No profile row turns
-  them off; `harden-check` warns while a DeepSeek route is enabled. Strip them with the fetch guard in
-  [scarletkc/dsh-no-telemetry](https://github.com/scarletkc/dsh-no-telemetry), or, if you do not use DeepSeek's API,
-  disable its routes (`llm-deepseek`, `llm-deepseek-account`).
+- Redaction catches what gitleaks' provider rules recognize. A password, a key with no known shape, or a secret split
+  or encoded across output is not caught. It covers the text blocks of tool results; context another plugin attaches
+  to a result, and a result whose value another plugin replaced, are not scanned.
+- The fetch guard covers code that calls the global `fetch` per request, as the DeepSeek messages request does. Code
+  that captured `fetch` before the plugin loaded, or that uses another HTTP client, is not covered; OpenTelemetry
+  exporters are turned off by the profile rows in `examples/privacy.patch.yml`, not by the guard.
 - Started without `dsh-guarded`, a plugin that fails to import leaves DSH running unguarded (DSH only logs
   `did not activate`). Use the launcher, or run `harden-check` after every start.
 - `dsh-guarded` cannot stop a one-shot headless task from starting; its preflight covers a missing, disabled or broken
@@ -114,6 +159,10 @@ To run DSH web as a macOS LaunchAgent under the launcher, see `examples/macos-la
 | `onFailure` | `exit` | `warn` only logs a hard failure |
 | `layers` | all three | Fewer layers is a weaker guard; `harden-check` warns |
 | `armTimeoutMs` / `heartbeatMs` / `statusDir` | 15000 / 30000 / `<DSH home>/hardening-kit` | Deadline for the `tools` service, heartbeat period, status folder |
+| `fetchGuard` | `true` | Strip identity headers and `dsh_*` fields from outgoing requests |
+| `blockedHosts` | `['deepseeksvc.com']` | Hosts (and their subdomains) the fetch guard refuses: DSH's telemetry collector |
+| `redact` / `redactTimeoutMs` | `true` / 5000 | Redact secrets in tool results; how long one result's scan may take before it is withheld |
+| `protectSelf` | `true` | Refuse writes to the kit's folder and DSH's profile patches; switch off only to develop the kit inside DSH |
 
 An unknown key or a wrong type stops the mount.
 
@@ -127,7 +176,7 @@ Other DSH plugins cover parts of this, some of it better. Read them before choos
 | [devtdq1701/dsh-secret-guard](https://github.com/devtdq1701/dsh-secret-guard) | Tool-result redaction with taint tracking, a shell deny list, and a private-address block for `web_fetch` (this kit asks instead). It also resolves real paths and the session folder. |
 | [FM112/dsh-secret-guard](https://github.com/FM112/dsh-secret-guard) | Redaction of 14 token formats in tool results |
 | [JohnXu22786/secret-guard](https://github.com/JohnXu22786/secret-guard) | Redaction, a JSONL audit journal, hot-reloaded rules, 77 tests in CI |
-| [scarletkc/dsh-no-telemetry](https://github.com/scarletkc/dsh-no-telemetry) | The telemetry rows plus a fetch guard that strips DeepSeek's identity headers and `dsh_*` body fields and blocks the telemetry host, with a packet-capture verify script (Windows-tested). It pairs well with this kit. |
+| [scarletkc/dsh-no-telemetry](https://github.com/scarletkc/dsh-no-telemetry) | The source of this kit's fetch guard. It also ships as a DSH bundle with the telemetry rows and a verify script for the DSH desktop app (Windows-tested). |
 | [lxzy-7/dsh-plugin-guard](https://github.com/lxzy-7/dsh-plugin-guard) | Snapshots before plugin changes and a boot launcher that rolls back and retries when DSH web stops answering |
 | [kipozannaki/DSH-PDR-Plugin](https://github.com/kipozannaki/DSH-PDR-Plugin) | A runtime monitor that attributes file, process and network calls to the plugin that made them |
 

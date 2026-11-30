@@ -15,6 +15,11 @@ and arguments), and what it returned. A planted test value is enough; never send
 - The guard reporting `active` while a layer does not enforce.
 - `dsh-guarded` starting DSH while the guard is missing, switched off or broken.
 - `harden-check` reporting PASS for a check that should fail.
+- A secret that a gitleaks rule recognizes reaching the model in a tool result's text while redaction is on, or a
+  result shown unredacted after its scan failed or timed out.
+- A write, edit or command carrying a redaction marker that is not refused.
+- An `x-deepseek-harness-*` header or top-level `dsh_*` field leaving in a request made through the global `fetch`
+  while the fetch guard is on.
 
 ## Known limits (not vulnerabilities)
 
