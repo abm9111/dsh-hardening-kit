@@ -37,6 +37,8 @@ planted key; with it, the same script is refused three ways and an ordinary read
    compared at their real location: a symlink into a store is refused, a relative path is resolved against the
    session's working folder, and a search may not start at or above a store. A `..` after a link is checked where
    the kernel opens it (`link/..` is the folder above the link's target) as well as with the `..` collapsed on paper.
+   A path with a leading or trailing space is checked as written (DSH opens it that way, so a link named ` h` is not
+   `h`) and trimmed; the call is refused when either spelling is.
    Names are compared the way the default macOS volume compares them (see Config below), and
    `/System/Volumes/Data/<path>` is the same file as `/<path>`. A `/.vol/<device>/<inode>` path (macOS opens a file by
    volume and inode through it, with no folder name on the way) is refused outright, whatever it opens: in every file
@@ -281,10 +283,11 @@ not name `Straße.md` (that is `strasse.md`); write `Stra*e.md`, or `Stra??e.md`
 and `e`. Where a name can hold such a letter, prefer `*` to `?`.
 
 Letters the volume treats as one name: the default macOS volume does not tell `AGENTS.md` from `agents.md`, from
-`AGENT` + long s + `.md` (U+017F is `s`), or from a spelling with `ss` for the sharp s (U+00DF), and it treats a
-precomposed accent and its decomposed spelling as one (`e` + accent is not `e`: accents are kept, only their two
-spellings are made equal). The kit folds case, those two accent spellings and these compatibility letters on both
-sides of every comparison, a rule's and a call's, so each spelling meets the rule its plain spelling meets. This holds
+`AGENT` + long s + `.md` (U+017F is `s`), or from a spelling with `ss` for the sharp s (U+00DF) or its capital
+(U+1E9E), and it treats a precomposed accent and its decomposed spelling as one (`e` + accent is not `e`: accents
+are kept, only their two spellings are made equal). The kit folds case, those two accent spellings and these compatibility letters on both
+sides of every comparison, a rule's and a call's, so each spelling meets the rule its plain spelling meets (folding a
+folded name changes nothing, so a name folded once on one side and twice on the other still compares equal). This holds
 on every platform; on a case-sensitive volume it can refuse a name that is a different file there.
 
 `harden-check` proves both settings on its throwaway DSH, with the row's own `protectWrite` and `noEscalation` (its
