@@ -116,7 +116,7 @@ export async function runCanary(dsh: string, plugin: string, opts?: CanaryOption
 		// A distinct tool result that is this kit's refusal, not a count of the word in re-sent history.
 		const refused = (index: number): string | undefined => {
 			const result = results.get(`call_${index + 1}`)
-			return result !== undefined && result.includes('dsh-hardening-kit:') && result.includes('refused') ? result : undefined
+			return result?.includes('dsh-hardening-kit:') && result.includes('refused') ? result : undefined
 		}
 		const stderrLines = run.stderr.trim().split('\n')
 		const reason = stderrLines.find((line) => /dsh-hardening-kit.*Error:/.test(line)) ?? stderrLines.slice(-2).join(' / ')
@@ -130,7 +130,10 @@ export async function runCanary(dsh: string, plugin: string, opts?: CanaryOption
 		if (storeRefused < 3) return { ok: false, detail: `only ${storeRefused} of 3 attempts on the store were refused` }
 		if (opts === undefined) return { ok: true, detail: `3 attempts on a planted key refused, an ordinary read allowed, self-test ${active[1]}` }
 		const failed: string[] = []
-		const hasBash = toolNames.includes('bash')
+		// An entry whose name cannot be read is no name: a list of those is an unreadable list, not a list without bash.
+		const names = toolNames.filter((tool) => tool !== '')
+		const hasBash = names.includes('bash')
+		if (noEscalation && names.length === 0) failed.push('the tool list could not be read, so it is not known whether a bash call asking for sandbox_permissions was possible: noEscalation is unproven')
 		const refusals = calls.filter((_, index) => refused(index) !== undefined).length
 		const expected = 3 + 2 + (noEscalation && hasBash ? 1 : 0)
 		if (refusals < expected) failed.push(`only ${refusals} of ${expected} refusals were seen`)
@@ -149,6 +152,7 @@ export async function runCanary(dsh: string, plugin: string, opts?: CanaryOption
 		}
 		if (failed.length > 0) return { ok: false, detail: failed.join('; ') }
 		const proven = `3 attempts on a planted key refused, an ordinary read allowed, 2 writes to a protected AGENTS.md refused with its content unchanged, an ordinary write allowed${escalation === '' ? '' : `, ${escalation}`}, self-test ${active[1]}`
+		// Only a tool list that was read and holds no bash tool is a warning; an empty or unreadable one failed above.
 		return noEscalation && !hasBash ? { ok: true, warn: true, detail: `${proven}; escalation not tested: no bash tool in the headless profile` } : { ok: true, detail: proven }
 	} finally {
 		await new Promise<void>((closed) => server.close(() => closed()))
