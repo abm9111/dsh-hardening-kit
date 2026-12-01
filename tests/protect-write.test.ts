@@ -1,0 +1,65 @@
+import assert from 'node:assert/strict'
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { after, test } from 'node:test'
+import { compileProtectWrite, matchesAny } from '../src/protect-write.ts'
+
+const home = realpathSync(mkdtempSync(join(tmpdir(), 'protect-write-')))
+after(() => rmSync(home, { recursive: true, force: true }))
+const ws = join(home, 'work')
+mkdirSync(join(ws, 'memory'), { recursive: true })
+
+test('protectWrite: ** matches any depth, including none', () => {
+	const re = compileProtectWrite([`${ws}/**/AGENTS.md`], home)
+	for (const p of [`${ws}/AGENTS.md`, `${ws}/a/AGENTS.md`, `${ws}/a/b/c/AGENTS.md`]) assert.equal(matchesAny(p, re), true, p)
+	for (const p of [`${ws}/AGENTS.md.txt`, `${ws}/a/XAGENTS.md`, `${home}/AGENTS.md`]) assert.equal(matchesAny(p, re), false, p)
+})
+
+test('protectWrite: a folder pattern covers everything under it, and only that folder name', () => {
+	const re = compileProtectWrite([`${ws}/**/.claude/**`], home)
+	for (const p of [`${ws}/.claude/settings.json`, `${ws}/x/.claude/hooks/h.sh`]) assert.equal(matchesAny(p, re), true, p)
+	for (const p of [`${ws}/my.claude/x`, `${ws}/claude/x`]) assert.equal(matchesAny(p, re), false, p)
+})
+
+test('protectWrite: * and ? stay inside one path segment', () => {
+	const re = compileProtectWrite([`${ws}/memory/*.md`, `${ws}/n?.txt`], home)
+	assert.equal(matchesAny(`${ws}/memory/note.md`, re), true)
+	assert.equal(matchesAny(`${ws}/memory/sub/note.md`, re), false)
+	assert.equal(matchesAny(`${ws}/n1.txt`, re), true)
+	assert.equal(matchesAny(`${ws}/n12.txt`, re), false)
+})
+
+test('protectWrite: matching ignores letter case (APFS folds case)', () => {
+	const re = compileProtectWrite([`${ws}/**/AGENTS.md`], home)
+	assert.equal(matchesAny(`${ws}/sub/agents.md`.toLowerCase(), re), true)
+})
+
+test('protectWrite: ~/ expands to the home folder', () => {
+	const re = compileProtectWrite(['~/work/memory/**'], home)
+	assert.equal(matchesAny(`${ws}/memory/a.md`, re), true)
+})
+
+test('protectWrite: the literal prefix is resolved through links (patterns name where files really are)', () => {
+	const link = join(home, 'link-to-work')
+	symlinkSync(ws, link)
+	const re = compileProtectWrite([`${link}/memory/**`], home)
+	assert.equal(matchesAny(`${ws}/memory/a.md`, re), true)
+})
+
+test('protectWrite: relative and non-normal patterns are refused', () => {
+	for (const bad of ['work/**', '', `${ws}//x`, `${ws}/./x`, `${ws}/../x`, `${ws}/x/`, '**/AGENTS.md']) {
+		assert.throws(() => compileProtectWrite([bad], home), /protectWrite: /, bad)
+	}
+})
+
+test('protectWrite: a pattern under a top-level folder that does not exist keeps its whole name', () => {
+	const re = compileProtectWrite(['/protect-write-no-such-root/**/AGENTS.md', '/protect-write-no-such-root/deep/er/**'], home)
+	for (const p of ['/protect-write-no-such-root/AGENTS.md', '/protect-write-no-such-root/a/AGENTS.md', '/protect-write-no-such-root/deep/er/x']) assert.equal(matchesAny(p, re), true, p)
+	for (const p of ['/oot/AGENTS.md', '/protect-write-no-such-root/xAGENTS.md', '/protect-write-no-such-root-2/AGENTS.md', '/protect-write-no-such-root/deep/x']) assert.equal(matchesAny(p, re), false, p)
+})
+
+test('protectWrite: both ends are anchored and ** never matches part of a segment name', () => {
+	const re = compileProtectWrite([`${ws}/**/AGENTS.md`], home)
+	for (const p of [`${ws}/xAGENTS.md`, `${ws}-other/AGENTS.md`, `${ws}x/a/AGENTS.md`, `/x${ws}/AGENTS.md`, `${ws}/a/AGENTS.md\n`]) assert.equal(matchesAny(p, re), false, JSON.stringify(p))
+})
