@@ -226,7 +226,7 @@ function text(args: Record<string, unknown>, field: string): string | undefined 
 function protectedWord(command: string, cwds: readonly string[], rules: GuardRules, protect: readonly string[]): string | undefined {
 	const roots = protect.filter((entry) => !entry.includes('*')).map((entry) => fold(entry))
 	if (roots.length === 0) return undefined
-	const scoped: GuardRules = { ...rules, subpaths: roots, files: [], allow: [], allowNames: [], denyNames: [] }
+	const scoped: GuardRules = { ...rules, subpaths: roots, files: [], allow: [], allowNames: [], denyNames: [], volumeIds: false }
 	return refuseCommandPaths(command, cwds.length > 0 ? cwds : [rules.home], scoped, false) === undefined ? undefined : 'a path the guard protects'
 }
 

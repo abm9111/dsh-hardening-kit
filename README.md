@@ -38,7 +38,10 @@ planted key; with it, the same script is refused three ways and an ordinary read
    session's working folder, and a search may not start at or above a store. A `..` after a link is checked where
    the kernel opens it (`link/..` is the folder above the link's target) as well as with the `..` collapsed on paper.
    Names are compared the way the default macOS volume compares them (see Config below), and
-   `/System/Volumes/Data/<path>` is the same file as `/<path>`.
+   `/System/Volumes/Data/<path>` is the same file as `/<path>`. A `/.vol/<device>/<inode>` path (macOS opens a file by
+   volume and inode through it, with no folder name on the way) is refused outright, whatever it opens: in every file
+   tool, as a search root or glob pattern, as a working folder and as a word of a command. The kit does not follow
+   volume-id paths.
 2. Refuses a command that spells a refused path in its home form (`~/.ssh`, `$HOME/.aws`, the absolute path), or
    whose words resolve into a store. The command is split into words as a shell splits them (quotes and `\ ` keep a
    word together), variables are expanded in order (`D=$HOME; cat "$D/.secrets/api.env"`), a variable not set by then

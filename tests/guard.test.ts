@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, relative } from 'node:path'
 import { after, test } from 'node:test'
@@ -1155,6 +1155,56 @@ test('spaces: a path with a leading or trailing space is checked as written and 
 	}
 	assert.equal(verdict('grep', { pattern: 'K', path: ' notes.md' }), undefined)
 	assert.equal(verdict('bash', { command: "cat ' notes.md'" }), undefined)
+})
+
+// macOS opens a file by its volume and inode through `/.vol/<device>/<inode>`; the kernel finds the file without any
+// folder name on the way, so no rule about where a file lies can see what it is. The guard refuses such a path
+// everywhere it reads one: file tools, search roots, glob patterns, working folders and the words of a command.
+test('volume ids: a /.vol/<device>/<inode> path is refused for every tool that takes a path, a root or a command word', () => {
+	const ws = join(home, 'vol', 'ws')
+	mkdirSync(ws, { recursive: true })
+	const stat = statSync(join(home, '.secrets', 'api.env'), { bigint: true })
+	const dirStat = statSync(join(home, '.secrets'), { bigint: true })
+	const up = '/..'.repeat(40) // more than the folders above ws: a `..` at the root stays at the root
+	const file = `/.vol/${stat.dev}/${stat.ino}`
+	const folder = `/.vol/${dirStat.dev}/${dirStat.ino}`
+	const policy = { protectWrite: compileProtectWrite([`${ws}/**/AGENTS.md`], home) }
+	const protect = protectedPaths(join(home, '.dsh'), kitRoot)
+	const verdict = (tool: string, args: Record<string, unknown>, cwds: readonly string[] = [ws]): string | undefined => checkCall(tool, args, cwds, rules, protect, policy)
+	const refusedWith = /volume-id path.*does not follow volume-id paths/
+	const spellings = [file, `${folder}/api.env`, `/.VOL/${stat.dev}/${stat.ino}`, `//.vol/${stat.dev}/${stat.ino}`, `/./.vol/${stat.dev}/${stat.ino}`, `${ws}${up}/.vol/${stat.dev}/${stat.ino}`, `/.vol/../etc/hosts`, '/.vol', `/System/Volumes/Data${file}`, ` ${file}`, `${file} `]
+	for (const path of spellings) {
+		const named = JSON.stringify(path)
+		for (const tool of ['read', 'read_image']) assert.match(verdict(tool, { file_path: path }) ?? '', refusedWith, `${tool} ${named}`)
+		assert.match(verdict('write', { file_path: path, content: 'x' }) ?? '', refusedWith, `write ${named}`)
+		assert.match(verdict('edit', { file_path: path, old_string: 'a', new_string: 'b' }) ?? '', refusedWith, `edit ${named}`)
+		assert.match(verdict('str_replace_editor', { command: 'create', path, file_text: 'x' }) ?? '', refusedWith, `str_replace_editor ${named}`)
+		assert.match(verdict('grep', { pattern: 'K', path }) ?? '', refusedWith, `grep root ${named}`)
+		assert.match(verdict('working_directory', { path }) ?? '', refusedWith, `working_directory ${named}`)
+		assert.match(verdict('bash', { command: `cat ${path.trim()}` }) ?? '', refusedWith, `bash word ${named}`)
+		assert.match(verdict('bash', { command: `cat '${path}'` }) ?? '', refusedWith, `bash quoted word ${named}`)
+	}
+	assert.match(verdict('glob', { pattern: `${folder}/*.env` }) ?? '', refusedWith, 'glob pattern')
+	assert.match(verdict('glob', { pattern: `${folder}/**` }) ?? '', refusedWith, 'glob pattern, any depth')
+	assert.match(verdict('glob', { pattern: '/.VOL/*/*' }) ?? '', refusedWith, 'glob pattern, upper case')
+	// A relative path from the root folder, a working folder given to a command, and a glob that spells the folder.
+	assert.match(verdict('read', { file_path: `.vol/${stat.dev}/${stat.ino}` }, ['/']) ?? '', refusedWith, 'relative from /')
+	assert.match(verdict('bash', { command: `cat ${stat.ino}`, workdir: `/.vol/${dirStat.dev}` }) ?? '', refusedWith, 'workdir')
+	assert.match(verdict('bash', { command: `cd /.vol/${dirStat.dev} && cat ${dirStat.ino}/api.env` }) ?? '', refusedWith, 'cd then cat')
+	for (const command of ['cat /.v?l/1/2', 'cat /.vo[l]/1/2', `ls /.v*`, 'ls /.vol']) assert.match(verdict('bash', { command }) ?? '', refusedWith, command)
+	// Whichever refusal fires first, a write to a protected name through the path is refused too.
+	assert.notEqual(verdict('write', { file_path: `${ws}${up}/.vol/${stat.dev}/${stat.ino}/AGENTS.md`, content: 'x' }), undefined)
+	// Controls: the same words anywhere but at the root, look-alike names, and ordinary files are unchanged.
+	for (const path of ['/.volume/x', '/.vol-old/x', '/.volx', `${home}/.vol/x`, `${ws}/.vol/x`, `${ws}/vol/.vol`, `${home}/vol/notes.md`, 'plain.md']) {
+		assert.equal(verdict('read', { file_path: path }), undefined, `read ${path}`)
+		assert.equal(verdict('write', { file_path: path, content: 'x' }), undefined, `write ${path}`)
+		assert.equal(verdict('grep', { pattern: 'K', path }), undefined, `grep ${path}`)
+		assert.equal(verdict('bash', { command: `cat ${path}` }), undefined, `bash ${path}`)
+	}
+	assert.equal(verdict('glob', { pattern: '/.volume/*.md' }), undefined)
+	assert.equal(verdict('glob', { pattern: `${ws}/**/*.md` }), undefined)
+	assert.equal(verdict('bash', { command: 'echo /.volume /.vol-old; ls -la' }), undefined)
+	assert.equal(verdict('bash', { command: 'cat notes.md', workdir: ws }), undefined)
 })
 
 // macOS maps `/System/Volumes/Data/<path>` onto `/<path>`: one file under two spellings, and no link to follow.

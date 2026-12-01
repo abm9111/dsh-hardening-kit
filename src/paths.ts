@@ -63,6 +63,8 @@ export interface GuardRules {
 	readonly allow: readonly string[]
 	readonly denyNames: readonly string[]
 	readonly allowNames: readonly string[]
+	/** Refuse `/.vol/<device>/<inode>` paths (on in every rule set `buildRules` makes). */
+	readonly volumeIds: boolean
 }
 
 export interface RuleOptions {
@@ -159,6 +161,7 @@ export function buildRules(options: RuleOptions): GuardRules {
 		allow: (options.allow ?? []).map((entry) => key(absoluteFrom(home, entry))),
 		denyNames: (options.denyNames ?? DENY_NAMES).map((name) => fold(name)),
 		allowNames: (options.allowNames ?? ALLOW_NAMES).map((name) => fold(name)),
+		volumeIds: true,
 	}
 }
 
@@ -243,13 +246,31 @@ export function resolveCandidates(path: string, cwds: readonly string[], rules: 
 	return [...out]
 }
 
+/** What `/.vol` is, folded. macOS opens a file by volume and inode through `/.vol/<device>/<inode>`, with no folder name on the way. */
+const VOLUME_ID_ROOT = '/.vol'
+const VOLUME_ID = 'a volume-id path (/.vol/<device>/<inode>); this guard does not follow volume-id paths'
+
+/** Whether a folded canonical path is `/.vol` or lies below it. */
+function inVolumeIds(resolved: string): boolean {
+	return resolved === VOLUME_ID_ROOT || resolved.startsWith(`${VOLUME_ID_ROOT}/`)
+}
+
+/** Whether a path is spelled with `/.vol` first (any letter case, any run of slashes), as written or trimmed, whatever follows it. */
+function startsWithVolumeId(path: string): boolean {
+	return [path, path.trim()].some((spelling) => /^\/+\.vol(?:\/|$)/i.test(spelling))
+}
+
 /**
  * Why a file path is refused, or `undefined` when it is not.
  * @param path - the path argument as the model wrote it.
  * @param cwds - working folders a relative path may resolve against.
  */
 export function refuseFile(path: string, cwds: readonly string[], rules: GuardRules, names = true): string | undefined {
+	// Before the carve-outs: no rule about where a file lies can see what a volume-id path opens. The spelling counts as
+	// written (`/.vol/../x` too) and so does every place it resolves to (a relative path from `/`, a link into it).
+	if (rules.volumeIds && startsWithVolumeId(path)) return VOLUME_ID
 	for (const resolved of resolveCandidates(path, cwds, rules)) {
+		if (rules.volumeIds && inVolumeIds(resolved)) return VOLUME_ID
 		if (rules.allow.some((entry) => isWithin(resolved, entry))) continue
 		if (rules.subpaths.some((root) => isWithin(resolved, root))) return 'a credential store or agent transcript folder'
 		if (rules.files.includes(resolved)) return 'a credential or history file'
@@ -529,9 +550,10 @@ function checkWord(word: string, recursive: boolean, state: ReadState): string |
 	if (direct !== undefined) return direct
 	const rest = fold(path.slice(slash + 1)).split('/').filter((part) => part !== '')
 	for (const base of resolveCandidates(folder, cwds, rules)) {
-		for (const root of [...rules.subpaths, ...rules.files]) {
+		// `/.vol` is matched like a store: `/.v?l/1/2` and `/.v*` name it for the shell.
+		for (const root of [...rules.subpaths, ...rules.files, ...(rules.volumeIds ? [VOLUME_ID_ROOT] : [])]) {
 			if (Date.now() > state.until) return TOO_SLOW
-			if (root === base || !isWithin(root, base) || rules.allow.some((entry) => isWithin(root, entry))) continue
+			if (root === base || !isWithin(root, base) || (root !== VOLUME_ID_ROOT && rules.allow.some((entry) => isWithin(root, entry)))) continue
 			const below = root.slice(base.endsWith(sep) ? base.length : base.length + 1).split(sep)
 			let matched = true
 			let reaches = false
@@ -540,7 +562,7 @@ function checkWord(word: string, recursive: boolean, state: ReadState): string |
 				if (!segmentMatches(part, below[i] ?? '')) { matched = false; break }
 			}
 			if (!matched) continue
-			if (reaches || rest.length === below.length || recursive) return STORE
+			if (reaches || rest.length === below.length || recursive) return root === VOLUME_ID_ROOT ? VOLUME_ID : STORE
 		}
 	}
 	return undefined
