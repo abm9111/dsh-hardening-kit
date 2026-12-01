@@ -108,7 +108,7 @@ export interface GuardConfig extends UrlLimits {
 	readonly protectSelf: boolean
 	/** Path patterns DSH's file tools may never write (see protect-write.ts). */
 	readonly protectWrite: readonly string[]
-	/** Refuse every tool call that asks for wider sandbox permissions (sandbox_permissions). */
+	/** Refuse every tool call that asks for wider sandbox permissions (`sandbox_permissions`), and `plugin_manager`, which asks for the widest on its own. */
 	readonly noEscalation: boolean
 }
 /** What `status.json` holds. */
@@ -257,6 +257,11 @@ export function checkCall(tool: string, rawArgs: unknown, cwds: readonly string[
 		return refusal(tool, 'its arguments', 'not an object this guard can read')
 	}
 	const args = isRecord(parsed) ? parsed : {}
+	// DSH's plugin_manager asks for the widest sandbox by itself, with no sandbox_permissions field to read, and it can
+	// switch plugins (this guard among them) on or off for later sessions.
+	if (policy.noEscalation === true && tool === 'plugin_manager') {
+		return `dsh-hardening-kit: "${tool}" refused: it asks for the widest sandbox on its own, and can switch plugins, this guard among them, off. This profile never widens the sandbox for one call; ask the user to change plugins.`
+	}
 	if (policy.noEscalation === true && args['sandbox_permissions'] !== undefined) {
 		return `dsh-hardening-kit: "${tool}" refused: it asks for sandbox_permissions (a wider sandbox for this call). This profile never widens the sandbox for one call; do the work inside the workspace, or ask the user to run it.`
 	}

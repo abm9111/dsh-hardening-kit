@@ -1091,3 +1091,25 @@ test('firmlink: a path spelled through the Data volume prefix meets the rules of
 	// Only a leading prefix is a prefix: the same words further down are just folders.
 	assert.equal(checkCall('write', { file_path: join(ws, 'System', 'Volumes', 'Data', 'AGENTS.md.txt'), content: 'x' }, [ws], rules, [], policy), undefined)
 })
+
+test('noEscalation: plugin_manager asks for the widest sandbox on its own, so it is refused too (control: off, other tools)', async () => {
+	const rules = buildRules({ home, guardTraces: true, extraRoots: [], allow: [] })
+	const on = { noEscalation: true }
+	const args = { action: 'set_plugin', target: 'dsh-hardening-kit', enabled: false }
+	for (const given of [args, {}, JSON.stringify(args), 'not json']) {
+		assert.match(checkCall('plugin_manager', given, [home], rules, [], on) ?? '', /^dsh-hardening-kit: "plugin_manager" refused: .*(?:widest|wider) sandbox/, JSON.stringify(given))
+		assert.equal(checkCall('plugin_manager', given, [home], rules, [], {}), undefined, `control: off ${JSON.stringify(given)}`)
+		assert.equal(checkCall('plugin_manager', given, [home], rules), undefined, `control: no policy ${JSON.stringify(given)}`)
+	}
+	for (const tool of ['plugin_manager_view', 'plugins', 'bash', 'read']) assert.equal(checkCall(tool, { command: 'true', file_path: join(work, 'src', 'a.ts') }, [work], rules, [], on), undefined, tool)
+	// Every layer refuses it when the setting is on, and none when it is off.
+	const call = { name: 'plugin_manager', arguments: args, agent }
+	const body = (): Promise<unknown> => Promise.resolve('ran')
+	const guarded = mount({ config: { noEscalation: true } })
+	assert.equal((await need(guarded.pre)(call, allow)).kind, 'deny')
+	assert.match(need(guarded.guard)(call) ?? '', /plugin_manager/)
+	await assert.rejects(need(guarded.execute)(call, body), /plugin_manager/)
+	const open = mount()
+	assert.equal((await need(open.pre)(call, allow)).kind, 'allow')
+	assert.equal(need(open.guard)(call), undefined)
+})
