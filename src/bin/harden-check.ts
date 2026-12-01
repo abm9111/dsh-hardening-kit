@@ -15,7 +15,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { runCanary } from '../canary.ts'
-import { defaultPreset, findRows, parseRows, type Row } from '../dump.ts'
+import { defaultPreset, findRows, parseRows, unlistedUploaders, type Row } from '../dump.ts'
 
 type Level = 'PASS' | 'WARN' | 'FAIL'
 interface Check { readonly id: string; readonly level: Level; readonly detail: string }
@@ -72,6 +72,11 @@ if (deepseekRoutes.length > 0) {
 		? 'the kit\'s fetch guard strips x-deepseek-harness-* headers and dsh_* fields from DeepSeek API requests'
 		: 'DeepSeek API requests carry x-deepseek-harness-user-id and -session-id headers: mount the kit with fetchGuard on, or disable the DeepSeek routes')
 }
+// A later DSH can add a sender this list has never seen: name-match what is mounted against the names known at release.
+const unlisted = unlistedUploaders(rows)
+add('new-senders', unlisted.length === 0 ? 'PASS' : 'WARN', unlisted.length === 0
+	? 'every mounted DSH package that looks like an uploader is one the kit has seen'
+	: `mounted, looks like it may send data, and is new to the kit (read it, then disable it or add it to the kit's list): ${unlisted.join(', ')}`)
 const soft: ReadonlyArray<readonly [string, string]> = [
 	['@deepseek-ai/dsh-otel', 'the shared telemetry service is mounted (it sends nothing by itself)'],
 	['@deepseek-ai/dsh-client-ui-settings-session-log', 'a Settings switch can turn session-log sharing back on'],

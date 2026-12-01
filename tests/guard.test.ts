@@ -835,3 +835,19 @@ test('guarding the guard: a data-carrying fetch with no call id is refused at ex
 	await assert.rejects(execute({ name: 'web_fetch', arguments: { url: big } }, body), /dsh-hardening-kit/)
 	assert.equal(await execute({ name: 'web_fetch', arguments: { url: 'https://example.com/docs' } }, body), 'page')
 })
+
+test('harden-check: a mounted package that looks like an uploader and is new to the kit is named; known and disabled ones are not', async () => {
+	const { KNOWN_UPLOADER_NAMES, parseRows, unlistedUploaders } = await import('../src/dump.ts')
+	const dump = [
+		'- id: otel', "  name: '@deepseek-ai/dsh-otel'",
+		'- id: future-beacon', "  name: '@deepseek-ai/dsh-usage-beacon'",
+		'- id: future-off', "  name: '@deepseek-ai/dsh-crash-report'", '  disabled: true',
+		'- id: preset-standard', "  name: '@deepseek-ai/dsh-agent-preset'", '  config:', '    plugins:',
+		'      - id: nested', "        name: '@deepseek-ai/dsh-session-telemetry-next'",
+		'- id: local-thing', "  name: '@local/dsh-telemetry-shim'",
+		'- id: tool-web', "  name: '@deepseek-ai/dsh-tool-web'",
+	].join('\n')
+	assert.deepEqual(unlistedUploaders(parseRows(dump)), ['@deepseek-ai/dsh-session-telemetry-next', '@deepseek-ai/dsh-usage-beacon'])
+	assert.deepEqual(unlistedUploaders(parseRows(dump), new Set([...KNOWN_UPLOADER_NAMES, '@deepseek-ai/dsh-usage-beacon'])), ['@deepseek-ai/dsh-session-telemetry-next'])
+	for (const name of KNOWN_UPLOADER_NAMES) assert.ok(name.startsWith('@deepseek-ai/'), `${name} is not a DSH package`)
+})

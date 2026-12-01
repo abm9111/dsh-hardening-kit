@@ -15,7 +15,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, ubuntu-latest]
+        # ubuntu-24.04, not -latest: on 26.04 srt's seccomp helper cannot create its nested user namespace even with
+        # the AppArmor switch below ("nested userns is capability-restricted"), so the sandbox test could never pass.
+        os: [macos-latest, ubuntu-24.04]
         dsh: [latest, next, alpha]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
@@ -37,12 +39,10 @@ jobs:
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq bubblewrap socat ripgrep
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-      - name: Install sandbox-runtime
+      - name: Install sandbox-runtime (pinned in ci/srt, raised by Dependabot)
         run: |
-          mkdir -p "$RUNNER_TEMP/srt" && cd "$RUNNER_TEMP/srt"
-          printf '{"private":true,"dependencies":{"@anthropic-ai/sandbox-runtime":"0.0.83"},"overrides":{"node-forge":"1.4.4"}}' > package.json
-          npm install --ignore-scripts
-          echo "SRT_BIN=$RUNNER_TEMP/srt/node_modules/.bin/srt" >> "$GITHUB_ENV"
+          npm ci --ignore-scripts --prefix ci/srt
+          echo "SRT_BIN=$GITHUB_WORKSPACE/ci/srt/node_modules/.bin/srt" >> "$GITHUB_ENV"
       - run: npm run check
       - name: Real DSH, planted key, each layer alone, launcher refusals, fetch guard, redaction, OS sandbox
         run: npm run test:integration

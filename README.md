@@ -7,8 +7,9 @@ Fail-closed hardening for [DeepSeek Harness](https://github.com/deepseek-ai/deep
   requests;
 - **`dsh-guarded`**, a launcher that refuses to start DSH unless the plugin loads and reports active, and with
   `--sandbox` runs DSH under an OS sandbox built from the same deny lists;
-- **`harden-check`**, an audit of a DSH profile: guard, telemetry senders, risky rows, default permissions, a
-  planted-key canary in a throwaway DSH, the live guard's heartbeat, and loopback-only listeners;
+- **`harden-check`**, an audit of a DSH profile: guard, telemetry senders (and, by name, any new DSH package that
+  looks like one), risky rows, default permissions, a planted-key canary in a throwaway DSH, the live guard's
+  heartbeat, and loopback-only listeners;
 - **`examples/privacy.patch.yml`**, profile rows that turn DSH's uploads and telemetry off and start new sessions in
   `workspace-write`.
 
@@ -82,6 +83,8 @@ A plugin that silently fails to load protects nothing, and DSH ships several pre
 | A tool runs without having passed the gate | the execute wrapper checks every call again and compares call ids | the call is still refused; `DEGRADED` recorded |
 | A session rewrites the guard, or switches its row off for the next start | rule 6 on file tools and command text; with `--sandbox`, the OS for every process | the write is refused |
 | A new DSH release breaks any of this | `.github/workflows/upstream.yml`: daily unit and real-DSH suites against the `latest`, `next` and `alpha` channels | red build before you upgrade |
+| A new DSH adds a sender the kit has never seen | `harden-check` `new-senders`: a mounted `@deepseek-ai/*` package whose name looks like telemetry, analytics, uploads, logs, feedback or inventory, and is not on the kit's list | WARN naming the package |
+| gitleaks adds or changes key formats | `.github/workflows/gitleaks-rules.yml`: weekly, regenerates the rules from gitleaks' latest config | red build until the rules are regenerated and reviewed |
 
 Hard failures exit with code 78 (`onFailure: exit`, the default). The running plugin writes a heartbeat to
 `<DSH home>/hardening-kit/status.json` (state, layers, self-test, degraded, counts).
@@ -263,6 +266,11 @@ audit with a planted-key canary, and a daily CI run against DSH's pre-release ch
 
 The integration suite starts a fake OpenAI-compatible server on loopback, a real DSH in a temporary home, and a
 scripted model that asks for a planted key. Nothing leaves the machine and your real home is not touched.
+
+Updates: Dependabot opens weekly PRs for the npm dependencies, the CI copy of sandbox-runtime (`ci/srt`) and the
+pinned GitHub Actions; each PR runs the real-DSH suite. When `gitleaks-rules` goes red, regenerate with
+`python3 -I scripts/gen-gitleaks-rules.py <gitleaks.toml> <commit>` for the commit the run prints, review the diff,
+and update the commit in `THIRD_PARTY_NOTICES.md`.
 
 ## License
 

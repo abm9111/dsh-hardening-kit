@@ -1,0 +1,32 @@
+# Are the kit's redaction rules still gitleaks' current rules? Weekly, regenerate src/gitleaks-rules.generated.ts from
+# gitleaks' latest config and fail when the rule data changed. A red run means: regenerate locally with the commit it
+# names (scripts/gen-gitleaks-rules.py), run npm run check, review the new rules, and commit. It never writes.
+name: gitleaks-rules
+on:
+  schedule: [{ cron: '41 4 * * 1' }]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  rules-current:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with: { persist-credentials: false }
+      - name: Regenerate from gitleaks' latest config
+        run: |
+          git clone --quiet --depth 1 --filter=blob:none --sparse https://github.com/gitleaks/gitleaks.git "$RUNNER_TEMP/gitleaks"
+          git -C "$RUNNER_TEMP/gitleaks" sparse-checkout set config
+          sha=$(git -C "$RUNNER_TEMP/gitleaks" rev-parse HEAD)
+          echo "gitleaks HEAD: $sha"
+          python3 -I scripts/gen-gitleaks-rules.py "$RUNNER_TEMP/gitleaks/config/gitleaks.toml" "$sha"
+      - name: Compare (the source commit line is expected to differ)
+        run: |
+          if git diff --quiet -I '^// Source: gitleaks' -- src/gitleaks-rules.generated.ts; then
+            echo "the kit's rules match gitleaks HEAD"
+          else
+            git diff --stat -I '^// Source: gitleaks' -- src/gitleaks-rules.generated.ts
+            echo "::error::gitleaks' rules changed since the kit's copy: regenerate with the commit printed above and review"
+            exit 1
+          fi

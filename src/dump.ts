@@ -77,3 +77,39 @@ export function profileOf(args: readonly string[]): string | undefined {
 	if (flag >= 0) return args[flag + 1]
 	return args.find((arg) => !arg.startsWith('-'))
 }
+
+/**
+ * Package names that look like they send data off the machine (telemetry, analytics, uploads, logs, feedback,
+ * inventories). harden-check reviews the ones it knows by name; this catches the ones a later DSH adds.
+ */
+export const UPLOADER_PATTERN = /telemetry|analytics|otel|upload|session-log|track|metric|beacon|report|crash|feedback|usage|inventory|sentry|posthog/i
+
+/**
+ * DSH packages matching UPLOADER_PATTERN that existed when this list was last compared with a DSH release
+ * (DSH 0.2.x, 1 Dec 2026). Being listed means "seen", not "safe": the risky ones have their own checks.
+ */
+export const KNOWN_UPLOADER_NAMES: ReadonlySet<string> = new Set([
+	'@deepseek-ai/dsh-client-file-upload',
+	'@deepseek-ai/dsh-client-product-analytics',
+	'@deepseek-ai/dsh-client-ui-message-feedback',
+	'@deepseek-ai/dsh-client-ui-settings-plugin-inventory',
+	'@deepseek-ai/dsh-client-ui-settings-session-log',
+	'@deepseek-ai/dsh-command-feedback',
+	'@deepseek-ai/dsh-host-plugin-inventory',
+	'@deepseek-ai/dsh-host-product-telemetry-otel',
+	'@deepseek-ai/dsh-message-feedback',
+	'@deepseek-ai/dsh-otel',
+	'@deepseek-ai/dsh-plugin-package-inventory-deepseek',
+	'@deepseek-ai/dsh-session-log-deepseek',
+	'@deepseek-ai/dsh-session-log-export',
+	'@deepseek-ai/dsh-session-telemetry-otel',
+])
+
+/** Mounted DSH packages that look like uploaders and are not in `known`: new in this DSH, so nobody has read them. */
+export function unlistedUploaders(rows: readonly Row[], known: ReadonlySet<string> = KNOWN_UPLOADER_NAMES): string[] {
+	const names = rows
+		.filter((row) => row.state !== 'disabled' && row.name.startsWith('@deepseek-ai/') && UPLOADER_PATTERN.test(row.name))
+		.map((row) => row.name)
+		.filter((name) => !known.has(name))
+	return [...new Set(names)].sort()
+}
