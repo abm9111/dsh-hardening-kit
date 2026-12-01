@@ -563,7 +563,16 @@ function checkWord(word: string, recursive: boolean, state: ReadState): string |
 			let matched = true
 			let reaches = false
 			for (const [i, part] of rest.entries()) {
-				if (part.includes(UNKNOWN) || part === '**' || i >= below.length) { reaches = true; break }
+				if (part === '**' || i >= below.length) { reaches = true; break }
+				// An unknown value can hold anything, `/` included, but not the literal text written before it: `"$a $b"`
+				// is home, then a name starting with a space, which no protected entry has.
+				const unknownAt = part.indexOf(UNKNOWN)
+				if (unknownAt >= 0) {
+					const head = part.slice(0, unknownAt)
+					if (head === '' || segmentMatches(`${head}*`, below[i] ?? '')) { reaches = true; break }
+					matched = false
+					break
+				}
 				if (!segmentMatches(part, below[i] ?? '')) { matched = false; break }
 			}
 			if (!matched) continue
