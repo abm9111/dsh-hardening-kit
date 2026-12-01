@@ -93,7 +93,7 @@ export function namedInCommand(command: string, protect: readonly string[], home
 			const rel = entry.slice(home.length + 1)
 			forms.push(`~/${rel}`, `$HOME/${rel}`, `\${HOME}/${rel}`)
 		}
-		// The default volume folds case, accents and compatibility letters, so `~/.DSH/...` is the same file.
+		// The default volume folds case, accent spellings and compatibility letters, so `~/.DSH/...` is the same file.
 		if (forms.some((form) => lower.includes(fold(form)))) return entry
 	}
 	return undefined

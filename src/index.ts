@@ -271,7 +271,7 @@ export function checkCall(tool: string, rawArgs: unknown, cwds: readonly string[
 		for (const field of ['file_path', 'path']) {
 			const path = text(args, field)
 			if (path === undefined) continue
-			// Candidates are folded canonical keys (the volume folds case, accents and compatibility letters); isProtected folds its entries too.
+			// Candidates are folded canonical keys (the volume folds case, accent spellings and compatibility letters); isProtected folds its entries too.
 			const hit = resolveCandidates(path, cwds, rules).find((candidate) => isProtected(candidate, protect))
 			if (hit !== undefined) return `dsh-hardening-kit: "${tool}" refused: ${path} is a file this guard protects (a DSH profile patch, or the guard itself). A session must not change the guard or the profile it runs under; ask the user to make that change.`
 		}

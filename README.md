@@ -35,7 +35,10 @@ planted key; with it, the same script is refused three ways and an ordinary read
 1. Refuses credential stores, agent transcripts and shell histories (`src/paths.ts`) and values files (`.env`,
    `.env.*`, `*.local.md`; `.env.example` and similar are allowed) to the file tools, in every mode. Paths are
    compared at their real location: a symlink into a store is refused, a relative path is resolved against the
-   session's working folder, and a search may not start at or above a store.
+   session's working folder, and a search may not start at or above a store. A `..` after a link is checked where
+   the kernel opens it (`link/..` is the folder above the link's target) as well as with the `..` collapsed on paper.
+   Names are compared the way the default macOS volume compares them (see Config below), and
+   `/System/Volumes/Data/<path>` is the same file as `/<path>`.
 2. Refuses a command that spells a refused path in its home form (`~/.ssh`, `$HOME/.aws`, the absolute path), or
    whose words resolve into a store. The command is split into words as a shell splits them (quotes and `\ ` keep a
    word together), variables are expanded in order (`D=$HOME; cat "$D/.secrets/api.env"`), a variable not set by then
@@ -230,11 +233,15 @@ home); each became a unit test and a rule-2 check. A model run is a sample, not 
 - `protectWrite` covers DSH's file tools only: `write`, `edit` and `str_replace_editor` (its `view` command is a read,
   so it passes; a store is still refused to it). Commands (`bash`, `pwsh`,
   `terminal_open`, `terminal_send`) and other tools are not matched against it, so a command can still write a listed
-  path. `dsh-guarded --sandbox` does not read the list either: its write fence is DSH's home, temp folders and your
+  path; `run_code` is one of them, because its Node child writes files the way a command does. `dsh-guarded --sandbox` does not read the list either: its write fence is DSH's home, temp folders and your
   `--allow-write` folders, so a listed file inside one of those stays writable to commands. Pair the list with a
   sandbox runner that denies the same paths.
-- `noEscalation` refuses the request field: a tool call that carries `sandbox_permissions`. It does not change DSH's
-  own approval dialog.
+- `noEscalation` refuses a tool call that carries `sandbox_permissions`, and DSH's `plugin_manager` tool by name (it
+  asks for the widest sandbox without that field, and can switch plugins, this guard among them, off). It does not
+  change DSH's own approval dialog.
+- A path is resolved when the guard checks the call, and DSH opens it a moment later (the execute layer checks again
+  just before the tool body). A command running in the background can swap a link in between, so the file DSH opens
+  may not be the one that was checked: a time-of-check race. Only an OS sandbox that denies the path closes it.
 
 ## Config (all optional)
 
@@ -252,15 +259,22 @@ home); each became a unit test and a rule-2 check. A model run is a sample, not 
 | `blockedHosts` | `['deepseeksvc.com']` | Hosts (and their subdomains) the fetch guard refuses: DSH's telemetry collector |
 | `redact` / `redactTimeoutMs` | `true` / 5000 | Redact secrets in tool results; how long one result's scan may take before it is withheld |
 | `protectSelf` | `true` | Refuse writes to the kit's folder and DSH's profile patches; switch off only to develop the kit inside DSH |
-| `protectWrite` | `[]` | Path patterns (`**`, `*`, `?`; absolute or `~/`) that the file tools `write`, `edit` and `str_replace_editor` may never write (`str_replace_editor`'s `view` is a read), matched in any letter case. Use it for files that decide what later sessions load: instruction files, skills, agent settings (`~/code/**/AGENTS.md`). Commands are not covered (see Limits): pair it with a sandbox runner that denies the same paths |
-| `noEscalation` | `false` | Refuse every tool call that carries `sandbox_permissions` (a request for a wider sandbox for that one call), so the model cannot ask for one. DSH's own approval dialog is not changed |
+| `protectWrite` | `[]` | Path patterns (`**`, `*`, `?`; absolute or `~/`) that the file tools `write`, `edit` and `str_replace_editor` may never write (`str_replace_editor`'s `view` is a read), matched the way the default macOS volume compares names (letter case, precomposed and decomposed accents, and compatibility letters are folded). Use it for files that decide what later sessions load: instruction files, skills, agent settings (`~/code/**/AGENTS.md`). Commands are not covered (see Limits): pair it with a sandbox runner that denies the same paths |
+| `noEscalation` | `false` | Refuse every tool call that carries `sandbox_permissions` (a request for a wider sandbox for that one call) and the `plugin_manager` tool, so the model cannot ask for one. DSH's own approval dialog is not changed |
 
 An unknown key, a wrong type, or a `protectWrite` pattern that is not a normal absolute or `~/` path stops the mount.
 
 `protectWrite` patterns: `**` matches any number of folders, none included, and as the last part it covers a folder and
-everything under it; `*` matches any characters inside one name and `?` one character. Write normal paths: no `//`,
-`/./`, `/../` or trailing `/`, and at least one folder before the first wildcard. The part before the first wildcard
-is resolved through links, so a pattern names where files really are.
+everything under it; `*` matches any characters inside one name and `?` one character (a letter with its accents
+counts as one). Write normal paths: no `//`, `/./`, `/../` or trailing `/`, and at least one folder before the first
+wildcard. The part before the first wildcard is resolved through links, so a pattern names where files really are.
+
+Letters the volume treats as one name: the default macOS volume does not tell `AGENTS.md` from `agents.md`, from
+`AGENT` + long s + `.md` (U+017F is `s`), or from a spelling with `ss` for the sharp s (U+00DF), and it treats a
+precomposed accent and its decomposed spelling as one (`e` + accent is not `e`: accents are kept, only their two
+spellings are made equal). The kit folds case, those two accent spellings and these compatibility letters on both
+sides of every comparison, a rule's and a call's, so each spelling meets the rule its plain spelling meets. This holds
+on every platform; on a case-sensitive volume it can refuse a name that is a different file there.
 
 `harden-check` proves both settings on its throwaway DSH, with the row's own `protectWrite` and `noEscalation` (its
 canary also lists one pattern, `AGENTS.md` anywhere in its own workspace). Next to the planted-key reads, the scripted
