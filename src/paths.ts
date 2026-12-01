@@ -219,19 +219,25 @@ function physicalKey(raw: string): string | undefined {
  * Every real location a path argument can mean: one for an absolute path, one per known working folder otherwise. A
  * spelling with a `..` has two: the one with the `..` collapsed on paper (a shell that has not seen the links) and the
  * one the kernel opens (links followed first). Both are checked, for reads as well as for writes.
+ *
+ * DSH opens a path exactly as it was written, leading and trailing spaces included, so a link named ` h` is not the one
+ * named `h`; another tool may trim the spelling first. Both the spelling as written and the trimmed one are resolved,
+ * and a caller refuses the call when either leads somewhere it refuses.
  */
 export function resolveCandidates(path: string, cwds: readonly string[], rules: GuardRules): string[] {
 	const trimmed = path.trim()
-	const expanded = expandHome(trimmed, rules.home)
-	if (expanded === '') return []
-	const spelled = expandHomeRaw(trimmed, rules.home)
+	if (trimmed === '') return []
 	const out = new Set<string>()
-	for (const cwd of isAbsolute(expanded) ? [''] : cwds) {
-		out.add(key(isAbsolute(expanded) ? expanded : resolve(cwd, expanded)))
-		const raw = isAbsolute(spelled) ? spelled : `${cwd}/${spelled}`
-		if (HAS_PARENT_SEGMENT.test(raw)) {
-			const physical = physicalKey(raw)
-			if (physical !== undefined) out.add(physical)
+	for (const written of new Set([path, trimmed])) {
+		const expanded = expandHome(written, rules.home)
+		const spelled = expandHomeRaw(written, rules.home)
+		for (const cwd of isAbsolute(expanded) ? [''] : cwds) {
+			out.add(key(isAbsolute(expanded) ? expanded : resolve(cwd, expanded)))
+			const raw = isAbsolute(spelled) ? spelled : `${cwd}/${spelled}`
+			if (HAS_PARENT_SEGMENT.test(raw)) {
+				const physical = physicalKey(raw)
+				if (physical !== undefined) out.add(physical)
+			}
 		}
 	}
 	return [...out]

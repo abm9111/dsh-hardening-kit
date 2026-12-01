@@ -297,7 +297,8 @@ export function checkCall(tool: string, rawArgs: unknown, cwds: readonly string[
 		return `dsh-hardening-kit: "${tool}" refused: it carries a redaction marker, which stands in for a secret this guard hid from the model. Writing it would replace the real value. Leave that part of the file unchanged, or ask the user to edit it.`
 	}
 	// A relative path means nothing without the folder it starts from: with none known, it is refused, not waved through.
-	const adrift = (path: string): string | undefined => (cwds.length === 0 && !isAbsolute(expandHome(path.trim(), rules.home)) ? 'a relative path while the session folder is unknown' : undefined)
+	// Either spelling counts (as written, or trimmed): one that is relative cannot be placed without the folder.
+	const adrift = (path: string): string | undefined => (cwds.length === 0 && [path, path.trim()].some((spelling) => !isAbsolute(expandHome(spelling, rules.home))) ? 'a relative path while the session folder is unknown' : undefined)
 	if (FILE_TOOLS.has(tool)) {
 		for (const field of ['file_path', 'path']) {
 			const path = text(args, field)
@@ -314,8 +315,9 @@ export function checkCall(tool: string, rawArgs: unknown, cwds: readonly string[
 		if (prefix !== undefined) roots.push(prefix)
 		// A relative pattern's literal folders (`innocent/**`, `./innocent/*`) are searched too: resolve them under the root.
 		// Joined as written, not with `join`: a `..` after a link must reach the resolver as the kernel would see it.
+		// The spelling as written counts too: ` /x/*` (a leading space) names a folder called ` ` under the working folder.
 		const literal = /^[^*?[{]*\//.exec(pattern)?.[0]
-		if (prefix === undefined && literal !== undefined && !isAbsolute(literal)) roots.push(`${roots[0] ?? '.'}/${literal}`)
+		if ((prefix === undefined || pattern !== pattern.trim()) && literal !== undefined && !isAbsolute(literal)) roots.push(`${roots[0] ?? '.'}/${literal}`)
 		for (const root of roots) {
 			const why = adrift(root) ?? refuseSearchRoot(root, cwds, rules)
 			if (why !== undefined) return refusal(tool, root, why)
@@ -334,8 +336,9 @@ export function checkCall(tool: string, rawArgs: unknown, cwds: readonly string[
 		// could run, so `cat .ssh/x` and `grep -r KEY .` are refused rather than resolved against nothing.
 		const known = cwds.length > 0 ? cwds : [rules.home]
 		const workdir = text(args, 'workdir') ?? text(args, 'cwd')
-		const at = workdir === undefined ? undefined : expandHome(workdir.trim(), rules.home)
-		const commandCwds = at === undefined || at === '' ? known : [...(isAbsolute(at) ? [resolve(at)] : known.map((cwd) => resolve(cwd, at))), ...known]
+		// The folder as written and trimmed: DSH opens the first, another tool may open the second.
+		const ats = workdir === undefined ? [] : [...new Set([workdir, workdir.trim()])].map((entry) => expandHome(entry, rules.home)).filter((entry) => entry.trim() !== '')
+		const commandCwds = ats.length === 0 ? known : [...ats.flatMap((at) => (isAbsolute(at) ? [resolve(at)] : known.map((cwd) => resolve(cwd, at)))), ...known]
 		for (const field of fields) {
 			const command = text(args, field)
 			const hit = command === undefined ? undefined : refuseCommand(command, rules)

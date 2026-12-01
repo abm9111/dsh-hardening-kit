@@ -1109,6 +1109,54 @@ test('dotdot: a ".." after a link is checked where the kernel opens it, for read
 	assert.equal(why('bash', { command: 'cat ok/../fine.txt' }), undefined)
 })
 
+// DSH opens a path exactly as written, spaces included, so a link named ` h` is not the link named `h`. The guard
+// checks the spelling as written and the trimmed one, and refuses the call when either leads somewhere protected.
+test('spaces: a path with a leading or trailing space is checked as written and trimmed, for reads and for writes', () => {
+	const ws = join(home, 'sp', 'ws')
+	mkdirSync(join(ws, 'repo', '.git', 'hooks'), { recursive: true })
+	mkdirSync(join(ws, 'memory'), { recursive: true })
+	writeFileSync(join(ws, 'memory', 'note.md'), 'n\n')
+	writeFileSync(join(ws, ' notes.md'), 'ordinary file whose name starts with a space\n')
+	symlinkSync(join(ws, 'repo', '.git', 'hooks'), join(ws, ' h'))
+	symlinkSync(join(ws, 'memory', 'note.md'), join(ws, 'p '))
+	symlinkSync(join(home, '.secrets'), join(ws, ' s'))
+	symlinkSync(join(home, '.secrets'), join(ws, 's '))
+	const policy = { protectWrite: compileProtectWrite([`${ws}/**/.git/**`, `${ws}/memory/**`], home) }
+	const protect = protectedPaths(join(home, '.dsh'), kitRoot)
+	const verdict = (tool: string, args: Record<string, unknown>): string | undefined => checkCall(tool, args, [ws], rules, protect, policy)
+	for (const path of [' h/newfile', 'p ', ' h/../config', `${ws}/ h/newfile`, `${ws}/p `]) {
+		assert.match(verdict('write', { file_path: path, content: 'x' }) ?? '', /protectWrite/, `write ${JSON.stringify(path)}`)
+		assert.match(verdict('edit', { file_path: path, old_string: 'a', new_string: 'b' }) ?? '', /protectWrite/, `edit ${JSON.stringify(path)}`)
+		assert.match(verdict('str_replace_editor', { command: 'create', path, file_text: 'x' }) ?? '', /protectWrite/, `str_replace_editor ${JSON.stringify(path)}`)
+	}
+	for (const path of [' s/api.env', 's /api.env', 's /../.ssh/id_x', `${ws}/ s/api.env`, ' s', 's ']) {
+		assert.match(verdict('read', { file_path: path }) ?? '', /credential store/, `read ${JSON.stringify(path)}`)
+		assert.match(verdict('read_image', { file_path: path }) ?? '', /credential store/, `read_image ${JSON.stringify(path)}`)
+		assert.match(verdict('edit', { file_path: path, old_string: 'a', new_string: 'b' }) ?? '', /credential store/, `edit ${JSON.stringify(path)}`)
+	}
+	// Every other tool that takes a path or a folder.
+	assert.notEqual(verdict('grep', { pattern: 'K', path: ' s' }), undefined, 'grep root')
+	assert.notEqual(verdict('grep', { pattern: 'K', path: 's ' }), undefined, 'grep root, trailing space')
+	assert.notEqual(verdict('glob', { pattern: ' s/*.env' }), undefined, 'glob pattern')
+	assert.notEqual(verdict('glob', { pattern: `${ws}/ s/*.env` }), undefined, 'glob pattern, absolute')
+	assert.notEqual(verdict('glob', { pattern: ` ${ws}/ s/*.env` }), undefined, 'glob pattern, leading space before an absolute path')
+	assert.notEqual(verdict('working_directory', { path: ' s' }), undefined, 'working_directory')
+	for (const command of ["cat ' s/api.env'", 'cat " s/api.env"', "ls ' s'", "cat 's /api.env'"]) assert.notEqual(verdict('bash', { command }), undefined, command)
+	assert.notEqual(verdict('bash', { command: 'cat api.env', workdir: ' s' }), undefined, 'workdir')
+	// protectSelf takes the same road.
+	const dshHome = join(home, 'sp', 'dsh')
+	mkdirSync(join(dshHome, 'profiles', 'web'), { recursive: true })
+	symlinkSync(join(dshHome, 'profiles', 'web'), join(ws, ' web'))
+	assert.match(checkCall('write', { file_path: ' web/cordis.patch.yml', content: '[]' }, [ws], rules, protectedPaths(dshHome, kitRoot)) ?? '', /file this guard protects/)
+	// Controls: an ordinary file whose name starts or ends with a space is allowed, for reads and writes alike.
+	for (const path of [' notes.md', `${ws}/ notes.md`, 'plain.md ', ' other/new file.md']) {
+		assert.equal(verdict('write', { file_path: path, content: 'x' }), undefined, `write ${JSON.stringify(path)}`)
+		assert.equal(verdict('read', { file_path: path }), undefined, `read ${JSON.stringify(path)}`)
+	}
+	assert.equal(verdict('grep', { pattern: 'K', path: ' notes.md' }), undefined)
+	assert.equal(verdict('bash', { command: "cat ' notes.md'" }), undefined)
+})
+
 // macOS maps `/System/Volumes/Data/<path>` onto `/<path>`: one file under two spellings, and no link to follow.
 const FIRMLINKS = ['/System/Volumes/Data', '/system/volumes/data', '/SYSTEM/Volumes/DATA']
 
