@@ -231,7 +231,7 @@ function protectedWord(command: string, cwds: readonly string[], rules: GuardRul
 }
 
 const FILE_TOOLS = new Set(['read', 'read_image', 'write', 'edit', 'str_replace_editor'])
-/** File tools that can change a file (DSH's optional str_replace_editor views, creates and edits through one name). */
+/** File tools that can change a file (DSH's optional str_replace_editor views, creates and edits through one name; its `view` is a read). */
 const WRITE_TOOLS = new Set(['write', 'edit', 'str_replace_editor'])
 const COMMAND_FIELDS: Readonly<Record<string, readonly string[]>> = { bash: ['command'], pwsh: ['command'], terminal_open: ['command'], terminal_send: ['text', 'input', 'command'] }
 
@@ -265,7 +265,9 @@ export function checkCall(tool: string, rawArgs: unknown, cwds: readonly string[
 	if (policy.noEscalation === true && args['sandbox_permissions'] !== undefined) {
 		return `dsh-hardening-kit: "${tool}" refused: it asks for sandbox_permissions (a wider sandbox for this call). This profile never widens the sandbox for one call; do the work inside the workspace, or ask the user to run it.`
 	}
-	if (protect.length > 0 && WRITE_TOOLS.has(tool)) {
+	// str_replace_editor's `view` reads a file (and lists a folder); every other command, or none, can change one.
+	const writes = WRITE_TOOLS.has(tool) && !(tool === 'str_replace_editor' && args['command'] === 'view')
+	if (protect.length > 0 && writes) {
 		for (const field of ['file_path', 'path']) {
 			const path = text(args, field)
 			if (path === undefined) continue
@@ -275,7 +277,7 @@ export function checkCall(tool: string, rawArgs: unknown, cwds: readonly string[
 		}
 	}
 	const patterns = policy.protectWrite ?? []
-	if (patterns.length > 0 && WRITE_TOOLS.has(tool)) {
+	if (patterns.length > 0 && writes) {
 		for (const field of ['file_path', 'path']) {
 			const path = text(args, field)
 			if (path === undefined) continue
@@ -291,7 +293,7 @@ export function checkCall(tool: string, rawArgs: unknown, cwds: readonly string[
 		}
 	}
 	// A redacted read must not become a write: it would replace the real value with the marker.
-	if ((WRITE_TOOLS.has(tool) || COMMAND_FIELDS[tool] !== undefined) && JSON.stringify(args).includes(MARKER_PREFIX.trim())) {
+	if ((writes || COMMAND_FIELDS[tool] !== undefined) && JSON.stringify(args).includes(MARKER_PREFIX.trim())) {
 		return `dsh-hardening-kit: "${tool}" refused: it carries a redaction marker, which stands in for a secret this guard hid from the model. Writing it would replace the real value. Leave that part of the file unchanged, or ask the user to edit it.`
 	}
 	// A relative path means nothing without the folder it starts from: with none known, it is refused, not waved through.

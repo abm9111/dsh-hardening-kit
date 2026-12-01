@@ -1188,3 +1188,26 @@ test('apply: a bad protectWrite pattern throws before anything is mounted, and l
 	// Control: a good pattern mounts.
 	assert.deepEqual(mount({ config: { protectWrite: [`${work}/**/AGENTS.md`] } }).failures, [])
 })
+
+test('str_replace_editor: view is a read, so a protected write path does not refuse it; every other command still does', () => {
+	const ws = join(home, 'view-ws')
+	mkdirSync(ws, { recursive: true })
+	const policy = { protectWrite: compileProtectWrite([`${ws}/**/AGENTS.md`], home) }
+	const protect = protectedPaths(join(home, '.dsh'), kitRoot)
+	const target = join(ws, 'AGENTS.md')
+	const patch = join(home, '.dsh', 'cordis.patch.yml')
+	assert.equal(checkCall('str_replace_editor', { command: 'view', path: target }, [ws], rules, protect, policy), undefined)
+	assert.equal(checkCall('str_replace_editor', { command: 'view', path: target, view_range: [1, 20] }, [ws], rules, protect, policy), undefined)
+	assert.equal(checkCall('str_replace_editor', JSON.stringify({ command: 'view', path: 'sub/AGENTS.md' }), [ws], rules, protect, policy), undefined)
+	assert.equal(checkCall('str_replace_editor', { command: 'view', path: patch }, [ws], rules, protect, policy), undefined, 'a profile patch may be read')
+	for (const command of ['create', 'str_replace', 'insert', 'undo_edit', 'VIEW', 'views', '']) {
+		assert.match(checkCall('str_replace_editor', { command, path: target, file_text: 'x', old_str: 'a', new_str: 'b' }, [ws], rules, protect, policy) ?? '', /protectWrite/, `command ${JSON.stringify(command)}`)
+	}
+	assert.match(checkCall('str_replace_editor', { path: target }, [ws], rules, protect, policy) ?? '', /protectWrite/, 'no command at all is not a view')
+	assert.match(checkCall('str_replace_editor', { command: 'create', path: patch, file_text: '[]' }, [ws], rules, protect, policy) ?? '', /file this guard protects/)
+	// A view is still a read: a store stays refused.
+	assert.match(checkCall('str_replace_editor', { command: 'view', path: join(home, '.secrets', 'api.env') }, [ws], rules, protect, policy) ?? '', /credential store/)
+	// `write` and `edit` have no read form: a field named command does not turn them into one.
+	assert.match(checkCall('write', { command: 'view', file_path: target, content: 'x' }, [ws], rules, protect, policy) ?? '', /protectWrite/)
+	assert.match(checkCall('edit', { command: 'view', file_path: target, old_string: 'a', new_string: 'b' }, [ws], rules, protect, policy) ?? '', /protectWrite/)
+})
