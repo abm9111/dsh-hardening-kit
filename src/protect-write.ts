@@ -1,12 +1,14 @@
 /**
  * `protectWrite`: path patterns DSH's file tools may never write, whatever the session's sandbox allows inside its
  * workspace. A pattern is absolute (or starts with `~/`); `**` matches any number of path segments (none included),
- * `*` any characters inside one segment, `?` one character inside one segment. Matching ignores letter case, because
- * the default macOS volume folds case and the guard compares lower-cased canonical paths. The part of a pattern before
- * its first wildcard is resolved through links, so a pattern names where files really are.
+ * `*` any characters inside one segment, `?` one character (with any accent that follows it) inside one segment.
+ * Matching folds letter case, accents and compatibility letters (`fold` in paths.ts) on both sides, the way the
+ * default macOS volume treats names, and the guard compares folded canonical paths. The part of a pattern before its
+ * first wildcard is resolved through links, so a pattern names where files really are.
  */
 import { realpathSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
+import { fold } from './paths.ts'
 
 const WILDCARD = /[*?]/
 
@@ -45,21 +47,24 @@ export function compileProtectWrite(patterns: readonly string[], home: string): 
 		const firstWild = segments.findIndex((segment) => WILDCARD.test(segment))
 		const literal = firstWild === -1 ? pattern : segments.slice(0, firstWild).join('/')
 		if (literal === '') fail(raw, 'must start with at least one folder before its first wildcard')
-		const prefix = realPrefix(literal)
-		const tail = firstWild === -1 ? [] : segments.slice(firstWild)
+		// Folded like every path the guard compares: the literal part after links are resolved, and each wildcard segment.
+		const prefix = fold(realPrefix(literal))
+		const tail = (firstWild === -1 ? [] : segments.slice(firstWild)).map((segment) => fold(segment))
 		let source = escapeRegex(prefix)
 		for (let i = 0; i < tail.length; i++) {
 			const segment = tail[i] ?? ''
 			const last = i === tail.length - 1
 			if (segment === '**') { source += last ? '(?:/.*)?' : '(?:/[^/]+)*'; continue }
-			source += '/' + segment.split('').map((ch) => (ch === '*' ? '[^/]*' : ch === '?' ? '[^/]' : escapeRegex(ch))).join('')
+			// A folded name is decomposed, so one visible character may be a letter plus accents: `?` takes them with the letter.
+			source += '/' + [...segment].map((ch) => (ch === '*' ? '[^/]*' : ch === '?' ? '[^/]\\p{M}*' : escapeRegex(ch))).join('')
 		}
-		// `s`: the trailing `.*` must also cross \n, \r, U+2028 and U+2029, which a file name may hold.
-		return new RegExp(`^${source}$`, 'is')
+		// `s`: the trailing `.*` must also cross \n, \r, U+2028 and U+2029, which a file name may hold. `u`: `?` and `\p{M}` read whole characters.
+		return new RegExp(`^${source}$`, 'isu')
 	})
 }
 
-/** Whether a canonical path matches any compiled pattern. */
+/** Whether a canonical path matches any compiled pattern. The path is folded here too, so a caller cannot forget to. */
 export function matchesAny(path: string, compiled: readonly RegExp[]): boolean {
-	return compiled.some((re) => re.test(path))
+	const folded = fold(path)
+	return compiled.some((re) => re.test(folded))
 }

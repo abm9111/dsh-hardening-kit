@@ -18,7 +18,7 @@
 import { readdirSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, isAbsolute, join, resolve } from 'node:path'
-import { canonical, isWithin, SECRET_FILES, SECRET_SUBPATHS, TRACE_FILES, TRACE_SUBPATHS } from './paths.ts'
+import { canonical, fold, isWithin, SECRET_FILES, SECRET_SUBPATHS, TRACE_FILES, TRACE_SUBPATHS } from './paths.ts'
 
 export interface SandboxOptions {
 	readonly home: string
@@ -74,10 +74,10 @@ export function protectedPaths(dshHome: string, kitRoot: string): string[] {
 	return unique([canonical(kitRoot), join(home, PATCH_FILE), ...existing, join(profiles, '*', PATCH_FILE)])
 }
 
-/** Whether a path (lower-cased canonical, as the guard compares) is one of the protected entries or lies below one. */
+/** Whether a path (folded canonical, as the guard compares) is one of the protected entries or lies below one. */
 export function isProtected(path: string, protect: readonly string[]): boolean {
 	return protect.some((entry) => {
-		const root = entry.toLowerCase()
+		const root = fold(entry)
 		if (!root.includes('*')) return isWithin(path, root)
 		const [before = '', after = ''] = root.split('*')
 		return path.startsWith(before) && path.endsWith(after) && !path.slice(before.length, path.length - after.length).includes('/')
@@ -86,15 +86,15 @@ export function isProtected(path: string, protect: readonly string[]): boolean {
 
 /** The protected entry a command names, if any: an absolute or home-form path, or a pattern's file name. */
 export function namedInCommand(command: string, protect: readonly string[], home: string): string | undefined {
-	const lower = command.toLowerCase()
+	const lower = fold(command)
 	for (const entry of protect) {
 		const forms = entry.includes('*') ? [basename(entry)] : [entry]
 		if (!entry.includes('*') && isWithin(entry, home) && entry !== home) {
 			const rel = entry.slice(home.length + 1)
 			forms.push(`~/${rel}`, `$HOME/${rel}`, `\${HOME}/${rel}`)
 		}
-		// APFS folds case by default, so `~/.DSH/...` is the same file.
-		if (forms.some((form) => lower.includes(form.toLowerCase()))) return entry
+		// The default volume folds case, accents and compatibility letters, so `~/.DSH/...` is the same file.
+		if (forms.some((form) => lower.includes(fold(form)))) return entry
 	}
 	return undefined
 }
@@ -109,7 +109,7 @@ export function buildSrtSettings(options: SandboxOptions): SrtSettings {
 		// Both the path as written and its real location: a store can be a symlink, and the sandbox may match either.
 		.flatMap((entry) => { const written = isAbsolute(entry) ? entry : join(options.home, entry); return [written, underHome(entry)] })
 		// A deny that covers DSH's home would stop DSH itself (DSH_HOME can sit anywhere, even at the home folder).
-		.filter((path) => !isWithin(dshHome.toLowerCase(), path.toLowerCase()))
+		.filter((path) => !isWithin(fold(dshHome), fold(path)))
 	return {
 		filesystem: {
 			denyRead: unique(denied),

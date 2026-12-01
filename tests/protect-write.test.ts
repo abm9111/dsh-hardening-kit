@@ -89,3 +89,18 @@ test('protectWrite: ~/ patterns are held to the same normal form as absolute one
 	}
 	assert.doesNotThrow(() => compileProtectWrite(['~/work/memory/**', '~/.claude/**'], home))
 })
+
+const LONG_S = 'ſ'
+const E_NFC = 'é'
+const E_NFD = 'é'
+
+test('protectWrite: letters the volume treats as the same name match, whichever side spells them', () => {
+	const re = compileProtectWrite([`${ws}/**/AGENTS.md`, `${ws}/skills/**`, `${ws}/caf${E_NFC}/**`, `${ws}/n?.txt`], home)
+	for (const p of [`${ws}/AGENT${LONG_S}.md`, `${ws}/a/agent${LONG_S}.MD`, `${ws}/${LONG_S}kills/x`, `${ws}/caf${E_NFD}/x`, `${ws}/caf${E_NFC}/x`, `${ws}/n${E_NFC}.txt`, `${ws}/n${E_NFD}.txt`, `${ws}/ne.txt`]) {
+		assert.equal(matchesAny(p, re), true, JSON.stringify(p))
+	}
+	for (const p of [`${ws}/AGENTS.md.txt`, `${ws}/xskills/x`, `${ws}/cafe-2/x`, `${ws}/n${E_NFD}${E_NFD}.txt`]) assert.equal(matchesAny(p, re), false, JSON.stringify(p))
+	// A pattern spelled with the folded letter matches the plain spelling too.
+	const reverse = compileProtectWrite([`${ws}/${LONG_S}kills/**`, `${ws}/caf${E_NFD}/**`], home)
+	for (const p of [`${ws}/skills/x`, `${ws}/SKILLS/x`, `${ws}/caf${E_NFC}/x`]) assert.equal(matchesAny(p, reverse), true, JSON.stringify(p))
+})

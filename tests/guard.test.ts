@@ -918,3 +918,93 @@ test('dump: configList and configFlag read a row config', async () => {
 	assert.equal(configFlag(row, 'noEscalation'), true)
 	assert.equal(configFlag(row, 'protectSelf'), undefined)
 })
+
+// The default macOS volume treats `ſ` (long s) as `s`, `ß` as `ss` and NFC and NFD spellings as one name;
+// `toLowerCase()` does not. Every comparison goes through `fold`, so each of these spellings meets the rule its plain
+// spelling meets. Characters are written as escapes so no editor or tool normalises them away.
+const LONG_S = 'ſ'
+const SHARP_S = 'ß'
+const E_NFC = 'é'
+const E_NFD = 'é'
+
+test('fold: case, accents and compatibility letters collapse the way the default macOS volume does', async () => {
+	const { fold } = await import('../src/paths.ts')
+	assert.equal(fold(`AGENT${LONG_S}.md`), 'agents.md')
+	assert.equal(fold(`.${LONG_S}${LONG_S}h`), '.ssh')
+	assert.equal(fold(`Stra${SHARP_S}e`), 'strasse')
+	assert.equal(fold(`caf${E_NFC}`), fold(`caf${E_NFD}`))
+	assert.equal(fold('README'), fold('readme'))
+	assert.notEqual(fold('AGENTS.md.txt'), fold('AGENTS.md'))
+})
+
+test('fold: a store is refused under every spelling the volume treats as the same name; look-alikes are not', () => {
+	for (const path of [join(home, `.${LONG_S}${LONG_S}h`, 'id_x'), join(home, `.${LONG_S}ecrets`, 'api.env'), join(home, `.S${LONG_S}H`, 'id_x'), join(home, '.SECRETS', 'api.env')]) {
+		assert.notEqual(refuseFile(path, [work], rules), undefined, path)
+		assert.match(checkCall('read', { file_path: path }, [work], rules) ?? '', /credential store/, path)
+		assert.match(checkCall('edit', { file_path: path, old_string: 'a', new_string: 'b' }, [work], rules) ?? '', /credential store/, path)
+	}
+	assert.notEqual(refuseSearchRoot(join(home, `.${LONG_S}ecrets`), [work], rules), undefined)
+	assert.notEqual(checkCall('grep', { pattern: 'K', path: join(home, `.${LONG_S}${LONG_S}h`) }, [work], rules), undefined)
+	assert.notEqual(checkCall('glob', { pattern: join(home, `.${LONG_S}ecrets`, '*.env') }, [work], rules), undefined)
+	assert.notEqual(checkCall('working_directory', { path: join(home, `.${LONG_S}${LONG_S}h`) }, [work], rules), undefined)
+	// A values file keeps its refusal under a folded spelling of its name, and its allowed template stays allowed.
+	assert.notEqual(refuseFile('config/.ENV', [work], rules), undefined)
+	assert.notEqual(refuseFile('notes/CLAUDE.LOCAL.MD', [work], rules), undefined)
+	assert.equal(refuseFile('config/.ENV.EXAMPLE', [work], rules), undefined)
+	// Controls: names that merely look similar are not stores.
+	for (const path of [join(home, `.${LONG_S}${LONG_S}h-old`, 'x'), join(home, `x${LONG_S}ecrets`, 'x'), join(work, 'src', 'a.ts'), join(home, '.secrets-old', 'x')]) {
+		assert.equal(refuseFile(path, [work], rules), undefined, path)
+	}
+})
+
+test('fold: a store named with an accent is refused under the NFC and the NFD spelling alike', () => {
+	for (const written of [E_NFC, E_NFD]) {
+		const named = buildRules({ home, extraRoots: [`vault-caf${written}`] })
+		for (const spelling of [E_NFC, E_NFD]) assert.notEqual(refuseFile(join(home, `vault-caf${spelling}`, 'note.md'), [work], named), undefined, `${JSON.stringify(written)} rule, ${JSON.stringify(spelling)} path`)
+		assert.equal(refuseFile(join(home, 'vault-cafe-other', 'note.md'), [work], named), undefined)
+	}
+})
+
+test('fold: a command that spells a store or a protected file with a folded letter is refused', () => {
+	const protect = protectedPaths(join(home, '.dsh'), kitRoot)
+	for (const command of [`cat ~/.${LONG_S}ecrets/api.env`, `ls "$HOME/.${LONG_S}${LONG_S}h"`, `cat ${home}/.${LONG_S}ecrets/api.env`, `grep -r KEY ${home}/.${LONG_S}ecrets`]) {
+		assert.notEqual(refuseCommand(command, rules) ?? refuseCommandPaths(command, [work], rules), undefined, command)
+		assert.notEqual(checkCall('bash', { command }, [work], rules), undefined, command)
+	}
+	assert.match(checkCall('bash', { command: `echo "- id: x" >> ~/.dsh/cordi${LONG_S}.patch.yml` }, [work], rules, protect) ?? '', /which this guard protects/)
+	assert.match(checkCall('bash', { command: `echo x > ${join(home, '.dsh', 'profiles', 'web')}/CORDI${LONG_S}.PATCH.YML` }, [work], rules, protect) ?? '', /which this guard protects/)
+	assert.equal(checkCall('bash', { command: 'echo ok > ~/.dsh/cordis-notes.txt' }, [work], rules, protect), undefined)
+})
+
+test('fold: protectSelf refuses a write to a profile patch or the kit under a folded spelling', () => {
+	const dshHome = join(home, '.dsh')
+	const protect = protectedPaths(dshHome, kitRoot)
+	const kitSpelled = kitRoot.replace(/s/g, LONG_S)
+	assert.notEqual(kitSpelled, kitRoot, 'the kit folder has an s to respell')
+	for (const path of [join(dshHome, `cordi${LONG_S}.patch.yml`), join(dshHome, 'profiles', 'web', `CORDI${LONG_S}.patch.yml`), join(dshHome, 'profiles', 'later', 'CORDIS.PATCH.YML'), join(kitSpelled, 'lib', 'index.js'), join(kitRoot.toUpperCase(), 'lib', 'index.js')]) {
+		assert.match(checkCall('write', { file_path: path, content: '[]' }, [work], rules, protect) ?? '', /file this guard protects/, path)
+		assert.match(checkCall('edit', { file_path: path, old_string: 'a', new_string: 'b' }, [work], rules, protect) ?? '', /file this guard protects/, path)
+	}
+	// Controls: a look-alike name, DSH's own rewritten file and an unrelated file stay writable.
+	for (const path of [join(dshHome, `cordi${LONG_S}.patch.yml.txt`), join(dshHome, 'profiles', 'web', 'cordis.yml'), join(work, 'src', 'new.ts')]) {
+		assert.equal(checkCall('write', { file_path: path, content: 'x' }, [work], rules, protect), undefined, path)
+	}
+})
+
+test('fold: protectWrite matches a pattern under every spelling the volume treats as the same name; look-alikes are not', () => {
+	const ws = join(home, 'fold-ws')
+	mkdirSync(join(ws, 'skills'), { recursive: true })
+	const policy = { protectWrite: compileProtectWrite([`${ws}/**/AGENTS.md`, `${ws}/skills/**`, `${ws}/stra${SHARP_S}e/**`, `${ws}/caf${E_NFC}/**`, `${ws}/ma${LONG_S}${LONG_S}/**`], home) }
+	const verdict = (path: string): string | undefined => checkCall('write', { file_path: path, content: 'x' }, [ws], rules, [], policy)
+	for (const name of [
+		`AGENT${LONG_S}.md`, `sub/agent${LONG_S}.MD`, `${LONG_S}kills/SKILL.md`, 'SKILLS/x', 'skills/x',
+		'strasse/x', `Stra${SHARP_S}e/x`, `caf${E_NFC}/x`, `caf${E_NFD}/x`, 'MASS/x', `ma${SHARP_S}/x`,
+	]) {
+		assert.match(verdict(join(ws, name)) ?? '', /protectWrite/, JSON.stringify(name))
+	}
+	// A relative spelling meets the same pattern.
+	assert.match(verdict(`${LONG_S}kills/x`) ?? '', /protectWrite/)
+	assert.match(checkCall('edit', { file_path: join(ws, `AGENT${LONG_S}.md`), old_string: 'a', new_string: 'b' }, [ws], rules, [], policy) ?? '', /protectWrite/)
+	assert.match(checkCall('str_replace_editor', { command: 'create', path: join(ws, `${LONG_S}kills`, 'n.md'), file_text: 'x' }, [ws], rules, [], policy) ?? '', /protectWrite/)
+	for (const name of ['AGENTS.md.txt', 'xskills/a', 'notes.md', 'cafe-x/a', `${LONG_S}kill/a`]) assert.equal(verdict(join(ws, name)), undefined, name)
+})

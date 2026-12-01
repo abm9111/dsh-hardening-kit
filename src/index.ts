@@ -34,7 +34,7 @@ import { join } from 'node:path'
 import { isAbsolute, resolve } from 'node:path'
 import { DEFAULT_BLOCKED_HOSTS, installFetchGuard, type FetchHolder } from './fetch-guard.ts'
 import { fileURLToPath } from 'node:url'
-import { buildRules, canonical, expandHome, globPrefix, refuseCommand, refuseCommandPaths, refuseFile, refuseSearchRoot, resolveCandidates, type GuardRules } from './paths.ts'
+import { buildRules, canonical, expandHome, fold, globPrefix, refuseCommand, refuseCommandPaths, refuseFile, refuseSearchRoot, resolveCandidates, type GuardRules } from './paths.ts'
 import { MARKER_PREFIX, type GitleaksRule } from './redact.ts'
 import { compileProtectWrite, matchesAny } from './protect-write.ts'
 import { Redactor } from './redactor.ts'
@@ -224,7 +224,7 @@ function text(args: Record<string, unknown>, field: string): string | undefined 
  * folder above them do not count: protection is about changing these files (Grok review, v0.1.0).
  */
 function protectedWord(command: string, cwds: readonly string[], rules: GuardRules, protect: readonly string[]): string | undefined {
-	const roots = protect.filter((entry) => !entry.includes('*')).map((entry) => entry.toLowerCase())
+	const roots = protect.filter((entry) => !entry.includes('*')).map((entry) => fold(entry))
 	if (roots.length === 0) return undefined
 	const scoped: GuardRules = { ...rules, subpaths: roots, files: [], allow: [], allowNames: [], denyNames: [] }
 	return refuseCommandPaths(command, cwds.length > 0 ? cwds : [rules.home], scoped, false) === undefined ? undefined : 'a path the guard protects'
@@ -264,7 +264,7 @@ export function checkCall(tool: string, rawArgs: unknown, cwds: readonly string[
 		for (const field of ['file_path', 'path']) {
 			const path = text(args, field)
 			if (path === undefined) continue
-			// Candidates are lower-cased canonical keys (APFS folds case); isProtected compares lower-cased too.
+			// Candidates are folded canonical keys (the volume folds case, accents and compatibility letters); isProtected folds its entries too.
 			const hit = resolveCandidates(path, cwds, rules).find((candidate) => isProtected(candidate, protect))
 			if (hit !== undefined) return `dsh-hardening-kit: "${tool}" refused: ${path} is a file this guard protects (a DSH profile patch, or the guard itself). A session must not change the guard or the profile it runs under; ask the user to make that change.`
 		}

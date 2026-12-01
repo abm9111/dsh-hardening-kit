@@ -51,15 +51,15 @@ export const ALLOW_NAMES: readonly string[] = ['.env.example', '.env.sample', '.
 export interface GuardRules {
 	/** The real home folder. */
 	readonly home: string
-	/** Every spelling of the home folder a path may start with (configured and real), lower-cased. */
+	/** Every spelling of the home folder a path may start with (configured and real), folded. */
 	readonly homes: readonly string[]
-	/** Refused subtrees: absolute, canonical, lower-cased. */
+	/** Refused subtrees: absolute, canonical, folded. */
 	readonly subpaths: readonly string[]
-	/** Refused single files: absolute, canonical, lower-cased. */
+	/** Refused single files: absolute, canonical, folded. */
 	readonly files: readonly string[]
-	/** Home-relative names of every refused subtree and file, lower-cased, for the command scan. */
+	/** Home-relative names of every refused subtree and file, folded, for the command scan. */
 	readonly relNames: readonly string[]
-	/** Subtrees and files allowed although a rule above covers them: absolute, canonical, lower-cased. */
+	/** Subtrees and files allowed although a rule above covers them: absolute, canonical, folded. */
 	readonly allow: readonly string[]
 	readonly denyNames: readonly string[]
 	readonly allowNames: readonly string[]
@@ -97,12 +97,22 @@ export function canonical(path: string): string {
 	}
 }
 
-/** Case-insensitive key of a canonical path (the default APFS volume folds case). */
-function key(path: string): string {
-	return canonical(path).toLowerCase()
+/**
+ * The one comparison form of a path or a name. The default macOS volume treats names that differ in letter case, in
+ * normalisation (NFC and NFD spellings) or in compatibility letters (`\u017f` is `s`, `\u00df` is `ss`) as one name, and
+ * `toLowerCase()` alone sees none of the last two. Every path compared in this kit, on the rule side and on the call
+ * side, goes through here, so each spelling meets the rule its plain spelling meets.
+ */
+export function fold(text: string): string {
+	return text.normalize('NFD').toUpperCase().toLowerCase()
 }
 
-/** Whether `path` is `root` or lies below it. Both are lower-cased canonical paths. */
+/** Comparison key of a canonical path: the real location, folded. */
+function key(path: string): string {
+	return fold(canonical(path))
+}
+
+/** Whether `path` is `root` or lies below it. Both are folded canonical paths. */
 export function isWithin(path: string, root: string): boolean {
 	return path === root || path.startsWith(root.endsWith(sep) ? root : root + sep)
 }
@@ -120,20 +130,20 @@ export function buildRules(options: RuleOptions): GuardRules {
 	const fileRel = [...SECRET_FILES, ...(traces ? TRACE_FILES : [])]
 	const subpaths = new Set<string>()
 	// A folder is refused where it is configured AND where it really lives (a store reached through a link).
-	for (const rel of subRel) for (const base of [configuredHome, home]) { subpaths.add(join(base, rel).toLowerCase()); subpaths.add(key(join(base, rel))) }
-	for (const extra of options.extraRoots ?? []) { subpaths.add(absoluteFrom(home, extra).toLowerCase()); subpaths.add(key(absoluteFrom(home, extra))) }
+	for (const rel of subRel) for (const base of [configuredHome, home]) { subpaths.add(fold(join(base, rel))); subpaths.add(key(join(base, rel))) }
+	for (const extra of options.extraRoots ?? []) { subpaths.add(fold(absoluteFrom(home, extra))); subpaths.add(key(absoluteFrom(home, extra))) }
 	const files = new Set<string>()
-	for (const rel of fileRel) for (const base of [configuredHome, home]) { files.add(join(base, rel).toLowerCase()); files.add(key(join(base, rel))) }
-	const relNames = [...subRel, ...fileRel].map((rel) => rel.toLowerCase())
+	for (const rel of fileRel) for (const base of [configuredHome, home]) { files.add(fold(join(base, rel))); files.add(key(join(base, rel))) }
+	const relNames = [...subRel, ...fileRel].map((rel) => fold(rel))
 	return {
 		home,
-		homes: [...new Set([configuredHome.toLowerCase(), home.toLowerCase()])],
+		homes: [...new Set([fold(configuredHome), fold(home)])],
 		subpaths: [...subpaths],
 		files: [...files],
 		relNames,
 		allow: (options.allow ?? []).map((entry) => key(absoluteFrom(home, entry))),
-		denyNames: (options.denyNames ?? DENY_NAMES).map((name) => name.toLowerCase()),
-		allowNames: (options.allowNames ?? ALLOW_NAMES).map((name) => name.toLowerCase()),
+		denyNames: (options.denyNames ?? DENY_NAMES).map((name) => fold(name)),
+		allowNames: (options.allowNames ?? ALLOW_NAMES).map((name) => fold(name)),
 	}
 }
 
@@ -451,7 +461,7 @@ function checkWord(word: string, recursive: boolean, state: ReadState): string |
 	const folder = slash < 0 ? '.' : slash === 0 ? '/' : path.slice(0, slash)
 	const direct = refuseFile(folder, cwds, rules, false)
 	if (direct !== undefined) return direct
-	const rest = path.slice(slash + 1).toLowerCase().split('/').filter((part) => part !== '')
+	const rest = fold(path.slice(slash + 1)).split('/').filter((part) => part !== '')
 	for (const base of resolveCandidates(folder, cwds, rules)) {
 		for (const root of [...rules.subpaths, ...rules.files]) {
 			if (Date.now() > state.until) return TOO_SLOW
@@ -550,7 +560,7 @@ const BOUNDARY = /[\s'"`;|&()<>/*?[\]{},:=]/
  * profile that denies the same paths.
  */
 export function refuseCommand(command: string, rules: GuardRules): string | undefined {
-	const text = command.toLowerCase()
+	const text = fold(command)
 	const prefixes = ['~', '$home', '${home}', ...rules.homes]
 	for (const rel of rules.relNames) {
 		for (const prefix of prefixes) {
@@ -561,7 +571,7 @@ export function refuseCommand(command: string, rules: GuardRules): string | unde
 				if (at < 0) break
 				const next = text[at + needle.length]
 				if (next === undefined || BOUNDARY.test(next)) {
-					const allowed = rules.allow.some((entry) => isWithin(join(rules.home, rel).toLowerCase(), entry))
+					const allowed = rules.allow.some((entry) => isWithin(fold(join(rules.home, rel)), entry))
 					if (!allowed) return `~/${rel}`
 				}
 				from = at + 1
