@@ -75,7 +75,7 @@ if (deepseekRoutes.length > 0) {
 // A later DSH can add a sender this list has never seen: name-match what is mounted against the names known at release.
 const unlisted = unlistedUploaders(rows)
 add('new-senders', unlisted.length === 0 ? 'PASS' : 'WARN', unlisted.length === 0
-	? 'every mounted DSH package that looks like an uploader is one the kit has seen'
+	? 'every mounted DSH package whose name looks like an uploader was already in DSH when the kit was released (seen, not cleared: the risky ones have their own rows)'
 	: `mounted, looks like it may send data, and is new to the kit (read it, then disable it or add it to the kit's list): ${unlisted.join(', ')}`)
 const soft: ReadonlyArray<readonly [string, string]> = [
 	['@deepseek-ai/dsh-otel', 'the shared telemetry service is mounted (it sends nothing by itself)'],

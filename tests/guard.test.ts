@@ -848,6 +848,8 @@ test('harden-check: a mounted package that looks like an uploader and is new to 
 		'- id: tool-web', "  name: '@deepseek-ai/dsh-tool-web'",
 	].join('\n')
 	assert.deepEqual(unlistedUploaders(parseRows(dump)), ['@deepseek-ai/dsh-session-telemetry-next', '@deepseek-ai/dsh-usage-beacon'])
+	const relay = "- id: liveshare\n  name: '@deepseek-ai/dsh-experimental-liveshare'"
+	assert.deepEqual(unlistedUploaders(parseRows(relay)), ['@deepseek-ai/dsh-experimental-liveshare'], 'a session-sharing relay counts as a sender')
 	assert.deepEqual(unlistedUploaders(parseRows(dump), new Set([...KNOWN_UPLOADER_NAMES, '@deepseek-ai/dsh-usage-beacon'])), ['@deepseek-ai/dsh-session-telemetry-next'])
 	for (const name of KNOWN_UPLOADER_NAMES) assert.ok(name.startsWith('@deepseek-ai/'), `${name} is not a DSH package`)
 })

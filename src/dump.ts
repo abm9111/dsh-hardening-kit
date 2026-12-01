@@ -80,9 +80,10 @@ export function profileOf(args: readonly string[]): string | undefined {
 
 /**
  * Package names that look like they send data off the machine (telemetry, analytics, uploads, logs, feedback,
- * inventories). harden-check reviews the ones it knows by name; this catches the ones a later DSH adds.
+ * inventories, sharing or relays). Name-only: a sender with an innocent name is not seen. harden-check reviews the
+ * ones it knows by name; this catches the ones a later DSH adds.
  */
-export const UPLOADER_PATTERN = /telemetry|analytics|otel|upload|session-log|track|metric|beacon|report|crash|feedback|usage|inventory|sentry|posthog/i
+export const UPLOADER_PATTERN = /telemetry|analytics|otel|upload|session-log|track|metric|beacon|report|crash|feedback|usage|inventory|sentry|posthog|share|relay|sync|tunnel|webhook/i
 
 /**
  * DSH packages matching UPLOADER_PATTERN that existed when this list was last compared with a DSH release
