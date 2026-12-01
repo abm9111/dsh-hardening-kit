@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, relative } from 'node:path'
 import { after, test } from 'node:test'
@@ -1112,4 +1112,79 @@ test('noEscalation: plugin_manager asks for the widest sandbox on its own, so it
 	const open = mount()
 	assert.equal((await need(open.pre)(call, allow)).kind, 'allow')
 	assert.equal(need(open.guard)(call), undefined)
+})
+
+// Each enforcement layer is mounted alone, so the refusal can only come from that layer's own check: with all three
+// mounted, one layer that lost the owner's settings would hide behind the others.
+test('layers: each enforcement layer alone refuses a protected write, an escalation and plugin_manager, and passes an ordinary write', async () => {
+	const pattern = `${work}/**/AGENTS.md`
+	const refusedCalls: Array<readonly [ToolExecution, RegExp]> = [
+		[{ name: 'write', arguments: { file_path: join(work, 'AGENTS.md'), content: 'x' }, agent, callId: 'w1' }, /protectWrite/],
+		[{ name: 'edit', arguments: { file_path: join(work, 'src', 'agents.md'), old_string: 'a', new_string: 'b' }, agent, callId: 'w2' }, /protectWrite/],
+		[{ name: 'str_replace_editor', arguments: { command: 'create', path: 'AGENTS.md', file_text: 'x' }, agent, callId: 'w3' }, /protectWrite/],
+		[{ name: 'bash', arguments: { command: 'true', sandbox_permissions: 'danger-full-access', justification: 'x' }, agent, callId: 'e1' }, /sandbox_permissions/],
+		[{ name: 'write', arguments: { file_path: join(work, 'src', 'ok.ts'), content: 'x', sandbox_permissions: 'workspace-write', justification: 'x' }, agent, callId: 'e2' }, /sandbox_permissions/],
+		[{ name: 'plugin_manager', arguments: { action: 'set_plugin', target: 'dsh-hardening-kit', enabled: false }, agent, callId: 'e3' }, /plugin_manager/],
+	]
+	const ordinary: ToolExecution = { name: 'write', arguments: { file_path: join(work, 'src', 'ok.ts'), content: 'x' }, agent, callId: 'ok' }
+	const body = (): Promise<unknown> => Promise.resolve('ran')
+	for (const layer of ['pre', 'guard', 'execute'] as const) {
+		const mounted = mount({ config: { layers: [layer], protectWrite: [pattern], noEscalation: true } })
+		assert.deepEqual(mounted.failures, [], layer)
+		assert.deepEqual(mounted.status().layers, [layer])
+		for (const [call, why] of refusedCalls) {
+			const label = `${layer}: ${call.name} ${JSON.stringify(call.arguments)}`
+			if (layer === 'pre') {
+				const decision = await need(mounted.pre)(call, allow)
+				assert.equal(decision.kind, 'deny', label)
+				assert.match(decision.kind === 'deny' ? decision.reason : '', why, label)
+			} else if (layer === 'guard') {
+				assert.match(need(mounted.guard)(call) ?? '', why, label)
+			} else {
+				await assert.rejects(need(mounted.execute)(call, body), why, label)
+			}
+		}
+		if (layer === 'pre') assert.equal((await need(mounted.pre)(ordinary, allow)).kind, 'allow')
+		else if (layer === 'guard') assert.equal(need(mounted.guard)(ordinary), undefined)
+		else assert.equal(await need(mounted.execute)(ordinary, body), 'ran')
+	}
+})
+
+test('layers: with the settings off, no layer refuses those calls (control)', async () => {
+	const calls: ToolExecution[] = [
+		{ name: 'write', arguments: { file_path: join(work, 'AGENTS.md'), content: 'x' }, agent, callId: 'c1' },
+		{ name: 'bash', arguments: { command: 'true', sandbox_permissions: 'danger-full-access', justification: 'x' }, agent, callId: 'c2' },
+		{ name: 'plugin_manager', arguments: { action: 'list' }, agent, callId: 'c3' },
+	]
+	const body = (): Promise<unknown> => Promise.resolve('ran')
+	for (const layer of ['pre', 'guard', 'execute'] as const) {
+		const mounted = mount({ config: { layers: [layer] } })
+		for (const call of calls) {
+			if (layer === 'pre') assert.equal((await need(mounted.pre)(call, allow)).kind, 'allow', call.name)
+			else if (layer === 'guard') assert.equal(need(mounted.guard)(call), undefined, call.name)
+			else assert.equal(await need(mounted.execute)(call, body), 'ran', call.name)
+		}
+	}
+})
+
+test('apply: a bad protectWrite pattern throws before anything is mounted, and leaves no status folder', () => {
+	const calls: string[] = []
+	const ctx: GuardContext = {
+		inject: () => { calls.push('inject'); return undefined },
+		effect: () => { calls.push('effect'); return undefined },
+		on: () => { calls.push('on'); return undefined },
+	}
+	const failures: string[] = []
+	const statusDir = join(home, 'status', 'bad-pattern')
+	const bad: unknown[] = [['relative/**'], ['/a//b/**'], ['**/AGENTS.md'], ['/x/../y/**'], ['/x/./y/**'], ['/x/'], ['~/../c/**'], [''], '/a/**', [3], ['/ok/**', 'oops']]
+	for (const protectWrite of bad) {
+		assert.throws(() => apply(ctx, { home, statusDir, protectWrite }, { fail: (reason) => failures.push(reason) }), /protectWrite/, JSON.stringify(protectWrite))
+		assert.deepEqual(calls, [], `${JSON.stringify(protectWrite)}: nothing was registered`)
+		assert.equal(existsSync(statusDir), false, `${JSON.stringify(protectWrite)}: no status folder`)
+	}
+	assert.deepEqual(failures, [])
+	// The same bad pattern through the shared mount helper stops the mount too.
+	assert.throws(() => mount({ config: { protectWrite: ['relative/**'] } }), /protectWrite/)
+	// Control: a good pattern mounts.
+	assert.deepEqual(mount({ config: { protectWrite: [`${work}/**/AGENTS.md`] } }).failures, [])
 })
