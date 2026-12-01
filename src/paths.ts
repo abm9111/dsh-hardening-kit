@@ -569,7 +569,9 @@ function checkWord(word: string, recursive: boolean, state: ReadState): string |
 				const unknownAt = part.indexOf(UNKNOWN)
 				if (unknownAt >= 0) {
 					const head = part.slice(0, unknownAt)
-					if (head === '' || segmentMatches(`${head}*`, below[i] ?? '')) { reaches = true; break }
+					// The shell globs after it expands: a `[` (or an escape) before the value can be closed by it, so
+					// `~/[$b` with b='.]ssh/x' is ~/[.]ssh/x. Such a head says nothing about the name.
+					if (head === '' || /[[\\]/.test(head) || segmentMatches(`${head}*`, below[i] ?? '')) { reaches = true; break }
 					matched = false
 					break
 				}
