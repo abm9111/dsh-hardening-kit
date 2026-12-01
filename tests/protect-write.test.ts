@@ -63,3 +63,29 @@ test('protectWrite: both ends are anchored and ** never matches part of a segmen
 	const re = compileProtectWrite([`${ws}/**/AGENTS.md`], home)
 	for (const p of [`${ws}/xAGENTS.md`, `${ws}-other/AGENTS.md`, `${ws}x/a/AGENTS.md`, `/x${ws}/AGENTS.md`, `${ws}/a/AGENTS.md\n`]) assert.equal(matchesAny(p, re), false, JSON.stringify(p))
 })
+
+test('protectWrite: a name holding a line terminator still matches under **, *, and ?', () => {
+	// \n, \r, U+2028 and U+2029 are the characters a bare `.` refuses to match.
+	const odd = ['a\nb', 'a\rb', 'a b', 'a b']
+	const folders = compileProtectWrite([`${ws}/**/.claude/**`, `${ws}/memory/**`], home)
+	const named = compileProtectWrite([`${ws}/**/AGENTS.md`, `${ws}/memory/*.md`, `${ws}/n?.txt`], home)
+	for (const name of odd) {
+		const label = JSON.stringify(name)
+		for (const p of [`${ws}/.claude/${name}`, `${ws}/.claude/${name}/y`, `${ws}/memory/${name}`, `${ws}/memory/${name}/y`, `${ws}/x/.claude/${name}/y`, `${ws}/${name}/.claude/z`]) {
+			assert.equal(matchesAny(p, folders), true, `trailing **: ${JSON.stringify(p)}`)
+		}
+		for (const p of [`${ws}/${name}/AGENTS.md`, `${ws}/x/${name}/y/AGENTS.md`, `${ws}/memory/${name}.md`, `${ws}/n${name.slice(0, 1)}.txt`]) {
+			assert.equal(matchesAny(p, named), true, `middle **, * and ?: ${JSON.stringify(p)} (${label})`)
+		}
+		// Control: a different folder still does not match, odd name or not.
+		assert.equal(matchesAny(`${ws}/other/${name}`, folders), false, `control: ${label}`)
+		assert.equal(matchesAny(`${ws}/my.claude/${name}`, folders), false, `control: ${label}`)
+	}
+})
+
+test('protectWrite: ~/ patterns are held to the same normal form as absolute ones', () => {
+	for (const bad of ['~/./a/**', '~//b/**', '~/../c/**', '~/..', '~/x/']) {
+		assert.throws(() => compileProtectWrite([bad], home), /protectWrite: /, bad)
+	}
+	assert.doesNotThrow(() => compileProtectWrite(['~/work/memory/**', '~/.claude/**'], home))
+})

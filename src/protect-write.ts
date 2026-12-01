@@ -32,13 +32,15 @@ function escapeRegex(text: string): string {
 	return text.replace(/[\\^$.|+()[\]{}]/g, '\\$&')
 }
 
-/** Turn validated patterns into anchored, case-insensitive regular expressions. */
+/** Turn validated patterns into anchored, case-insensitive regular expressions; every wildcard also spans line terminators. */
 export function compileProtectWrite(patterns: readonly string[], home: string): RegExp[] {
 	return patterns.map((raw) => {
 		if (typeof raw !== 'string' || raw === '') fail(String(raw), 'must be a non-empty string')
+		// The normal-form check reads what the owner wrote: join() below would quietly tidy `~/./a` or `~/../c`.
+		const written = raw.startsWith('~/') ? raw.slice(1) : raw
+		if (!written.startsWith('/')) fail(raw, 'must be absolute or start with ~/')
+		if (/\/\/|\/\.\/|\/\.\.\/|\/\.{1,2}$/.test(written) || (written.length > 1 && written.endsWith('/'))) fail(raw, 'must be a normal path (no //, /./, /../ or trailing /)')
 		const pattern = raw.startsWith('~/') ? join(home, raw.slice(2)) : raw
-		if (!pattern.startsWith('/')) fail(raw, 'must be absolute or start with ~/')
-		if (/\/\/|\/\.\/|\/\.\.\/|\/\.{1,2}$/.test(pattern) || (pattern.length > 1 && pattern.endsWith('/'))) fail(raw, 'must be a normal path (no //, /./, /../ or trailing /)')
 		const segments = pattern.split('/')
 		const firstWild = segments.findIndex((segment) => WILDCARD.test(segment))
 		const literal = firstWild === -1 ? pattern : segments.slice(0, firstWild).join('/')
@@ -52,7 +54,8 @@ export function compileProtectWrite(patterns: readonly string[], home: string): 
 			if (segment === '**') { source += last ? '(?:/.*)?' : '(?:/[^/]+)*'; continue }
 			source += '/' + segment.split('').map((ch) => (ch === '*' ? '[^/]*' : ch === '?' ? '[^/]' : escapeRegex(ch))).join('')
 		}
-		return new RegExp(`^${source}$`, 'i')
+		// `s`: the trailing `.*` must also cross \n, \r, U+2028 and U+2029, which a file name may hold.
+		return new RegExp(`^${source}$`, 'is')
 	})
 }
 
