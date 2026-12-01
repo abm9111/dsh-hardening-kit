@@ -1063,3 +1063,31 @@ test('dotdot: a ".." after a link is checked where the kernel opens it, for read
 	assert.equal(why('grep', { pattern: 'K', path: 'ok/..' }), undefined)
 	assert.equal(why('bash', { command: 'cat ok/../fine.txt' }), undefined)
 })
+
+// macOS maps `/System/Volumes/Data/<path>` onto `/<path>`: one file under two spellings, and no link to follow.
+const FIRMLINKS = ['/System/Volumes/Data', '/system/volumes/data', '/SYSTEM/Volumes/DATA']
+
+test('firmlink: a path spelled through the Data volume prefix meets the rules of the plain path', () => {
+	const ws = join(home, 'fl', 'ws')
+	mkdirSync(join(ws, 'repo', '.git', 'hooks'), { recursive: true })
+	symlinkSync(join(ws, 'repo', '.git', 'hooks'), join(ws, 'h'))
+	const policy = { protectWrite: compileProtectWrite([`${ws}/**/AGENTS.md`, `${ws}/**/.git/**`], home) }
+	const protect = protectedPaths(join(home, '.dsh'), kitRoot)
+	for (const prefix of FIRMLINKS) {
+		assert.match(checkCall('write', { file_path: `${prefix}${join(ws, 'AGENTS.md')}`, content: 'x' }, [ws], rules, [], policy) ?? '', /protectWrite/, `protectWrite ${prefix}`)
+		assert.match(checkCall('edit', { file_path: `${prefix}${join(ws, 'sub', 'AGENTS.md')}`, old_string: 'a', new_string: 'b' }, [ws], rules, [], policy) ?? '', /protectWrite/, `edit ${prefix}`)
+		assert.match(checkCall('write', { file_path: `${prefix}${join(home, '.dsh', 'cordis.patch.yml')}`, content: '[]' }, [ws], rules, protect) ?? '', /file this guard protects/, `protectSelf ${prefix}`)
+		assert.match(checkCall('read', { file_path: `${prefix}${join(home, '.secrets', 'api.env')}` }, [ws], rules) ?? '', /credential store/, `read ${prefix}`)
+		assert.match(checkCall('read', { file_path: `${prefix}${home}/.SSH/id_x` }, [ws], rules) ?? '', /credential store/, `read ${prefix}`)
+		assert.notEqual(checkCall('grep', { pattern: 'K', path: `${prefix}${join(home, '.secrets')}` }, [ws], rules), undefined, `grep ${prefix}`)
+		assert.notEqual(checkCall('bash', { command: `cat ${prefix}${join(home, '.secrets', 'api.env')}` }, [ws], rules), undefined, `bash ${prefix}`)
+		// ".." after a link, through the prefix: the kernel's own resolution keeps the prefix, the comparison must not.
+		assert.match(checkCall('write', { file_path: `${prefix}${ws}/h/../config`, content: 'x' }, [ws], rules, [], policy) ?? '', /protectWrite/, `dotdot ${prefix}`)
+		// Controls: an ordinary file through the prefix is allowed, and so is a look-alike folder name.
+		assert.equal(checkCall('write', { file_path: `${prefix}${join(ws, 'notes.md')}`, content: 'x' }, [ws], rules, [], policy), undefined, `control ${prefix}`)
+		assert.equal(checkCall('read', { file_path: `${prefix}${join(work, 'src', 'a.ts')}` }, [work], rules), undefined, `control read ${prefix}`)
+		assert.equal(checkCall('read', { file_path: `${prefix}${join(home, '.secrets-old', 'x')}` }, [ws], rules), undefined, `look-alike ${prefix}`)
+	}
+	// Only a leading prefix is a prefix: the same words further down are just folders.
+	assert.equal(checkCall('write', { file_path: join(ws, 'System', 'Volumes', 'Data', 'AGENTS.md.txt'), content: 'x' }, [ws], rules, [], policy), undefined)
+})

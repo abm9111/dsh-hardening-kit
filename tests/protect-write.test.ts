@@ -104,3 +104,11 @@ test('protectWrite: letters the volume treats as the same name match, whichever 
 	const reverse = compileProtectWrite([`${ws}/${LONG_S}kills/**`, `${ws}/caf${E_NFD}/**`], home)
 	for (const p of [`${ws}/skills/x`, `${ws}/SKILLS/x`, `${ws}/caf${E_NFC}/x`]) assert.equal(matchesAny(p, reverse), true, JSON.stringify(p))
 })
+
+test('protectWrite: a pattern spelled through the Data volume prefix names the same files as the plain pattern', () => {
+	const re = compileProtectWrite([`/System/Volumes/Data${ws}/**/AGENTS.md`], home)
+	for (const p of [`${ws}/AGENTS.md`, `${ws}/a/AGENTS.md`, `/System/Volumes/Data${ws}/a/AGENTS.md`]) assert.equal(matchesAny(p, re), true, p)
+	assert.equal(matchesAny(`${ws}/AGENTS.md.txt`, re), false)
+	const plain = compileProtectWrite([`${ws}/**/AGENTS.md`], home)
+	assert.equal(matchesAny(`/System/Volumes/Data${ws}/a/AGENTS.md`, plain), true, 'a candidate spelled through the prefix')
+})

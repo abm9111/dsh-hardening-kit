@@ -78,8 +78,21 @@ export interface RuleOptions {
 }
 
 /**
+ * macOS also shows the Data volume at `/System/Volumes/Data/<path>`, a firmlink and not a symlink, so `realpath` keeps
+ * it: `/System/Volumes/Data/Users/x/f` and `/Users/x/f` are one file. Drop a leading `/System/Volumes/Data` (any letter
+ * case, as the volume folds it), so both spellings compare equal.
+ */
+export function stripFirmlink(path: string): string {
+	let parts = path.split('/')
+	if (parts[0] !== '') return path
+	while (parts.length >= 4 && fold(parts.slice(1, 4).join('/')) === 'system/volumes/data') parts = ['', ...parts.slice(4)]
+	return parts.length === 1 ? '/' : parts.join('/')
+}
+
+/**
  * The real location of a path: the deepest existing ancestor resolved through its symlinks, with the missing tail
- * appended. A write target that does not exist yet therefore still resolves through a linked parent folder.
+ * appended. A write target that does not exist yet therefore still resolves through a linked parent folder. The
+ * Data volume prefix (see `stripFirmlink`) is dropped.
  */
 export function canonical(path: string): string {
 	const start = resolve(path)
@@ -87,10 +100,10 @@ export function canonical(path: string): string {
 	const tail: string[] = []
 	for (;;) {
 		try {
-			return join(realpathSync(current), ...tail.reverse())
+			return stripFirmlink(join(realpathSync(current), ...tail.reverse()))
 		} catch {
 			const parent = dirname(current)
-			if (parent === current) return start
+			if (parent === current) return stripFirmlink(start)
 			tail.push(basename(current))
 			current = parent
 		}
@@ -190,7 +203,7 @@ function physicalKey(raw: string): string | undefined {
 	for (;;) {
 		try {
 			const real = realpathSync.native(head)
-			return missing.includes('..') ? undefined : fold(join(real, ...missing))
+			return missing.includes('..') ? undefined : fold(stripFirmlink(join(real, ...missing)))
 		} catch {
 			const parent = dirname(head)
 			if (parent === head) return undefined

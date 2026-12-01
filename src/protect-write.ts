@@ -4,11 +4,12 @@
  * `*` any characters inside one segment, `?` one character (with any accent that follows it) inside one segment.
  * Matching folds letter case, accents and compatibility letters (`fold` in paths.ts) on both sides, the way the
  * default macOS volume treats names, and the guard compares folded canonical paths. The part of a pattern before its
- * first wildcard is resolved through links, so a pattern names where files really are.
+ * first wildcard is resolved through links, so a pattern names where files really are; a leading `/System/Volumes/Data`
+ * (macOS's second spelling of the same files) is dropped from it.
  */
 import { realpathSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
-import { fold } from './paths.ts'
+import { fold, stripFirmlink } from './paths.ts'
 
 const WILDCARD = /[*?]/
 
@@ -21,9 +22,9 @@ function realPrefix(prefix: string): string {
 	let head = prefix
 	let rest = ''
 	for (;;) {
-		try { return join(realpathSync(head), rest) } catch {
+		try { return stripFirmlink(join(realpathSync(head), rest)) } catch {
 			const parent = dirname(head)
-			if (parent === head) return prefix
+			if (parent === head) return stripFirmlink(prefix)
 			rest = rest === '' ? basename(head) : join(basename(head), rest)
 			head = parent
 		}
@@ -65,6 +66,6 @@ export function compileProtectWrite(patterns: readonly string[], home: string): 
 
 /** Whether a canonical path matches any compiled pattern. The path is folded here too, so a caller cannot forget to. */
 export function matchesAny(path: string, compiled: readonly RegExp[]): boolean {
-	const folded = fold(path)
+	const folded = fold(stripFirmlink(path))
 	return compiled.some((re) => re.test(folded))
 }
