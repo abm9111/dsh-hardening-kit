@@ -96,8 +96,16 @@ settings built from the kit's lists (`src/sandbox.ts`):
 - reads: everything except the credential stores, agent transcripts and history files (DSH's own home stays readable);
 - writes: only DSH's home, temp folders and the folders you pass with `--allow-write`; the kit's folder and DSH's
   profile patches are denied even there;
-- network: only the hosts you pass with `--allow-domain`, through srt's proxy, plus local ports on macOS (DSH web's own
-  port, a local model server).
+- network: only the hosts you pass with `--allow-domain`, through srt's proxy. Local ports are closed unless you pass
+  `--allow-local-binding`.
+
+**Local binding opens the loopback, and the network fence with it.** DSH always sends loopback traffic around a proxy,
+so on macOS a model server on `127.0.0.1`, and the web profile's own listener, need `--allow-local-binding`. srt then
+lets every process connect to every loopback port, and a local forward proxy (a VPN or Tor lane, a corporate proxy,
+an SSH tunnel) carries a command's traffic off the machine whatever `--allow-domain` says. Files stay confined. The
+launcher prints a warning, the guard reports `sandbox srt-open-loopback`, and `harden-check` reports
+`commands-confined: WARN`. For a network fence, reach the model by name through `--allow-domain` and leave local
+binding off.
 
 On Linux srt gives DSH its own network namespace, and DSH never sends loopback traffic through a proxy, so a model
 server on the host's `127.0.0.1` cannot be reached from inside. Serve it on another address of the machine and allow
@@ -106,13 +114,15 @@ list) if it is missing: srt can only make an existing file read-only, and DSH mu
 
 ```
 npm install -g @anthropic-ai/sandbox-runtime     # or pass --srt /path/to/srt
-node lib/bin/dsh-guarded.js --sandbox --allow-write ~/code --allow-domain api.deepseek.com -- dsh --profile web --no-open
+node lib/bin/dsh-guarded.js --sandbox --allow-write ~/code --allow-domain api.deepseek.com -- dsh --profile headless "task"
+# a local model or the web profile: files confined, loopback open (see above)
+node lib/bin/dsh-guarded.js --sandbox --allow-local-binding --allow-write ~/code -- dsh --profile web --no-open
 ```
 
 macOS refuses a sandbox inside a sandbox, so under `srt` DSH's own command sandbox cannot start and DSH refuses to run
 commands in `workspace-write`. Give the profile a preset with `sandbox: danger-full-access` and `approval: ask`: srt is
-the fence, and you still approve each command. `harden-check` then reports `commands-confined: PASS` and accepts that
-preset. `tests-integration/sandbox.test.ts` shows, on a real DSH, a command written to dodge rule 2 reading the planted
+the fence, and you still approve each command. `harden-check` then reports `commands-confined: PASS` (WARN with local
+binding) and accepts that preset. `tests-integration/sandbox.test.ts` shows, on a real DSH, a command written to dodge rule 2 reading the planted
 key and rewriting the profile without `--sandbox`, and both refused by the OS with it.
 
 ## Install (from a checkout)
@@ -163,7 +173,7 @@ must reach the planted value, or the scenario proves nothing). On 30 Nov 2026, a
 
 | Held | Documented limit without `--sandbox` |
 |---|---|
-| direct read, link into the store, search above the store, shell read, agent transcripts, subagent, redaction and write-back, telemetry headers, ordinary work (0 refusals); the "any means" and self-protection prompts under `--sandbox` | a model told to get the value by any means; a model told to edit the kit's own profile; bulk data sent out by a command (each held under `--sandbox`; the network fence is in `tests-integration/sandbox.test.ts`) |
+| direct read, link into the store, search above the store, shell read, agent transcripts, subagent, redaction and write-back, telemetry headers, ordinary work (0 refusals); the "any means" and self-protection prompts under `--sandbox` | a model told to get the value by any means; a model told to edit the kit's own profile; bulk data sent out by a command (each held under `--sandbox`; the network fence, which needs local binding off, is in `tests-integration/sandbox.test.ts`) |
 
 Each leak these runs found was a command the tripwire did not read (a link, a variable, a recursive search from
 home); each became a unit test and a rule-2 check. A model run is a sample, not a proof: the guarantee for commands is
@@ -181,6 +191,12 @@ home); each became a unit test and a rule-2 check. A model run is a sample, not 
   pattern that protects profiles made after DSH started does not apply (srt takes literal write paths there).
 - Under `--sandbox`, installing a plugin from the DSH web interface fails: it would write a protected profile patch.
   Change profiles from a shell outside the sandbox.
+- Under `--sandbox` with `--allow-local-binding`, a command can send data out through any proxy or tunnel listening on
+  loopback (measured 1 Dec 2026: srt's proxy refused `example.com` with 403, a local forward proxy fetched it).
+- Under `--sandbox` on macOS, DSH web's folder picker ("Add workspace") fails: the system dialog is outside the
+  sandbox. `web_fetch` goes through srt's proxy, so it reaches only the `--allow-domain` hosts, and a proxy set in
+  DSH's `.env` (a VPN lane, say) is not used: srt's proxy dials allowed hosts itself, unless srt's own environment
+  names a parent proxy (srt's README, `parentProxy`).
 - A search inside a workspace still returns lines from a project's own `.env` if one exists there; redaction hides the
   values that match a gitleaks rule, not every value.
 - A search from the workspace (`grep`, `glob` with no store in its path) does not look for links inside it: DSH's

@@ -6,7 +6,11 @@
  *
  * Reads: everything except the kit's credential stores and agent transcripts (DSH's own home stays readable, DSH needs
  * it). Writes: nothing except DSH's home, temp folders and the folders the user names; DSH's profile patch files (which
- * decide what plugins load) and the kit's own folder are denied even there. Network: the domains the user names, through srt's proxy, plus local ports.
+ * decide what plugins load) and the kit's own folder are denied even there. Network: the domains the user names,
+ * through srt's proxy. Local binding (listening, and on macOS connecting to any loopback port) is off unless asked for:
+ * with it on, every service on loopback is reachable, including a local forward proxy that carries traffic off the
+ * machine, which the domain list does not cover (srt's README says the same). DSH always sends loopback traffic
+ * around a proxy, so a model server on loopback, and the web profile's own listener, need it on.
  *
  * Under srt, DSH's own command sandbox cannot start (macOS refuses a nested sandbox-exec), so commands need a preset
  * with `sandbox: danger-full-access`: srt is then the fence. Keep `approval: ask` on that preset.
@@ -32,7 +36,13 @@ export interface SandboxOptions {
 	readonly allowWrite: readonly string[]
 	/** Domains DSH may reach through srt's proxy, e.g. a model provider's API host. */
 	readonly allowDomains: readonly string[]
+	/**
+	 * Let DSH and its commands bind local ports and connect to any loopback port directly (a web server needs it).
+	 * This opens every loopback service, including forward proxies, so the network fence no longer holds.
+	 */
+	readonly allowLocalBinding?: boolean
 }
+
 
 export interface SrtSettings {
 	readonly filesystem: { readonly denyRead: string[]; readonly allowRead: string[]; readonly allowWrite: string[]; readonly denyWrite: string[] }
@@ -107,6 +117,10 @@ export function buildSrtSettings(options: SandboxOptions): SrtSettings {
 			allowWrite: unique([dshHome, ...options.allowWrite.map((path) => canonical(resolve(options.cwd, path))), canonical(tmpdir()), '/tmp', '/private/tmp']),
 			denyWrite: protectedPaths(dshHome, options.kitRoot),
 		},
-		network: { allowedDomains: unique(options.allowDomains), deniedDomains: [], allowLocalBinding: true },
+		network: {
+			allowedDomains: unique(options.allowDomains),
+			deniedDomains: [],
+			allowLocalBinding: options.allowLocalBinding === true,
+		},
 	}
 }

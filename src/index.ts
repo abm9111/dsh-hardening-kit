@@ -120,8 +120,8 @@ export interface GuardStatus {
 	fetchGuard: 'on' | 'off' | 'unavailable'
 	redaction: 'on' | 'off' | 'unavailable'
 	redactRules: number
-	/** `srt` when `dsh-guarded --sandbox` started DSH under sandbox-runtime. */
-	sandbox: 'srt' | 'none'
+	/** `srt` when `dsh-guarded --sandbox` started DSH under sandbox-runtime; `srt-open-loopback` with local binding on. */
+	sandbox: SandboxMode
 	failure?: string
 	readonly counts: { pre: number; guard: number; execute: number; refused: number; asked: number; redacted: number; withheld: number }
 }
@@ -327,6 +327,13 @@ function remember(set: Set<string>, id: string | undefined): void {
 	if (set.size > 4096) for (const oldest of set) { set.delete(oldest); break }
 }
 
+export type SandboxMode = 'srt' | 'srt-open-loopback' | 'none'
+
+/** The sandbox `dsh-guarded` reported in the environment; anything it did not set is `none`. */
+export function sandboxMode(value: string | undefined): SandboxMode {
+	return value === 'srt' || value === 'srt-open-loopback' ? value : 'none'
+}
+
 /** Mount the guard. Throws on bad config, so DSH reports the row as not activated instead of running it weakened. */
 export function apply(ctx: GuardContext, raw?: unknown, hooks: GuardHooks = {}): void {
 	const config = parseConfig(raw)
@@ -336,7 +343,7 @@ export function apply(ctx: GuardContext, raw?: unknown, hooks: GuardHooks = {}):
 	const status: GuardStatus = {
 		name, version: VERSION, pid: process.pid, startedAt: new Date().toISOString(), updatedAt: new Date().toISOString(), state: 'starting',
 		layers: [], selfTest: 'pending', degraded: [], fetchGuard: 'off', redaction: 'off', redactRules: 0,
-		sandbox: process.env['DSH_HARDENING_SANDBOX'] === 'srt' ? 'srt' : 'none',
+		sandbox: sandboxMode(process.env['DSH_HARDENING_SANDBOX']),
 		counts: { pre: 0, guard: 0, execute: 0, refused: 0, asked: 0, redacted: 0, withheld: 0 },
 	}
 	let statusBroken = false

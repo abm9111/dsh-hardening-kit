@@ -111,10 +111,13 @@ else {
 	else if ((status.degraded ?? []).length > 0) add('live-guard', 'FAIL', `degraded: ${(status.degraded ?? []).join('; ')}`)
 	else add('live-guard', status.selfTest === 'passed' || status.selfTest === 'shadowed' ? 'PASS' : 'WARN', `active, layers ${(status.layers ?? []).join('+')}, self-test ${status.selfTest}, fetch guard ${status.fetchGuard ?? 'unknown'}, heartbeat ${age} s old`)
 	if (alive && age < 120) {
-		const fenced = status.sandbox === 'srt'
-		add('commands-confined', fenced ? 'PASS' : 'WARN', fenced
+		const openLoopback = status.sandbox === 'srt-open-loopback'
+		const fenced = status.sandbox === 'srt' || openLoopback
+		add('commands-confined', status.sandbox === 'srt' ? 'PASS' : 'WARN', status.sandbox === 'srt'
 			? 'DSH runs under sandbox-runtime: commands and child processes are kept out of the stores, and the guard\'s files are read-only, at the OS level'
-			: 'commands are not confined at the OS level (the kit checks only their text): start DSH with dsh-guarded --sandbox')
+			: openLoopback
+				? 'files are confined by sandbox-runtime, but local binding is on: every loopback port is open, so a command can send data out through a local forward proxy'
+				: 'commands are not confined at the OS level (the kit checks only their text): start DSH with dsh-guarded --sandbox')
 		// Under srt, DSH's own sandbox cannot nest, so danger-full-access is the expected preset: srt is the fence.
 		const at = checks.findIndex((check) => check.id === 'default-permission' && check.level === 'FAIL')
 		if (fenced && at >= 0) checks[at] = { id: 'default-permission', level: 'PASS', detail: 'new sessions start in danger-full-access, inside sandbox-runtime (keep approval: ask on that preset)' }

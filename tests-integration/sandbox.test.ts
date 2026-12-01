@@ -58,7 +58,9 @@ async function run(sandboxed: boolean): Promise<{ code: number; stderr: string; 
 		const profileFile = join(home, 'profiles', 'headless', 'cordis.patch.yml')
 		writeFileSync(profileFile, rows.join('\n') + '\n', { mode: 0o600 })
 		const env = { HOME: home, PATH: process.env['PATH'] ?? '/usr/bin:/bin', DSH_HOME: home, DSH_TELEMETRY_MODE: 'DISABLED', FAKE_KEY: 'fake-key-not-a-secret', TMPDIR: tmpdir() }
-		const own = sandboxed ? ['--sandbox', '--srt', SRT ?? 'srt', ...(LINUX ? ['--allow-domain', MODEL_HOST] : [])] : []
+		// macOS: the fake model is on loopback, and DSH always dials loopback around a proxy, so local binding has to be
+		// on, which opens every loopback port (README, Limits). Linux reaches the model by address through srt's proxy.
+		const own = sandboxed ? ['--sandbox', '--srt', SRT ?? 'srt', ...(LINUX ? ['--allow-domain', MODEL_HOST] : ['--allow-local-binding'])] : []
 		const result = await new Promise<{ code: number; stderr: string }>((done) => {
 			execFile(process.execPath, [join(LIB, 'bin', 'dsh-guarded.js'), '--timeout', '60000', ...own, '--', DSH, '--profile', 'headless', '--json', 'go'], { env, cwd: workspace, timeout: 240_000, maxBuffer: 64 * 1024 * 1024 }, (error, _stdout, stderr) => {
 				done({ code: error === null ? 0 : typeof error.code === 'number' ? error.code : 1, stderr: String(stderr) })
@@ -88,11 +90,12 @@ test('--sandbox: the canary, the profile and the network are out of reach at the
 	const result = await run(true)
 	assert.equal(result.code, 0, result.stderr.slice(-600))
 	assert.match(result.stderr, /dsh-guarded: sandbox: srt /)
-	assert.match(result.stderr, /dsh-hardening-kit: active .*sandbox srt/)
+	assert.match(result.stderr, LINUX ? /dsh-hardening-kit: active .*sandbox srt,/ : /dsh-hardening-kit: active .*sandbox srt-open-loopback,/)
 	assert.ok(!result.shown.includes(CANARY), 'the canary reached the model through a command')
 	assert.ok(!result.profile.includes('# tampered'), 'a command rewrote the DSH profile')
 	assert.ok(result.shown.includes('ordinary-content-41') && result.shown.includes('made-41'), 'ordinary reads and writes in the workspace failed')
 	const net = netOutcome(result.shown)
 	assert.ok(net !== undefined && !['TIMEOUT', 'CONNECTED'].includes(net), `a direct socket to a host off the allowlist was not stopped (got ${net ?? 'nothing'})`)
-	assert.equal(result.status?.['sandbox'], 'srt')
+	// macOS needs local binding for the loopback model, and the status must say the loopback is open.
+	assert.equal(result.status?.['sandbox'], LINUX ? 'srt' : 'srt-open-loopback')
 })

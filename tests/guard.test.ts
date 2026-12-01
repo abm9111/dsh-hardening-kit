@@ -5,7 +5,7 @@ import { join, relative } from 'node:path'
 import { after, test } from 'node:test'
 import { readFileSync } from 'node:fs'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { apply, checkCall, parseConfig, type ExecuteWrapper, type GateDecision, type GuardContext, type GuardStatus, type Layer, type PostDecision, type PostExecute, type PreExecute, type ToolExecution, type ToolGuard } from '../src/index.ts'
+import { apply, checkCall, parseConfig, sandboxMode, type ExecuteWrapper, type GateDecision, type GuardContext, type GuardStatus, type Layer, type PostDecision, type PostExecute, type PreExecute, type ToolExecution, type ToolGuard } from '../src/index.ts'
 import { installFetchGuard, isBlockedHost, stripFields, type FetchHolder } from '../src/fetch-guard.ts'
 import { GLOBAL_ALLOWLIST, RULES } from '../src/gitleaks-rules.generated.ts'
 import { buildRules, globPrefix, refuseCommand, refuseCommandPaths, refuseFile, refuseSearchRoot } from '../src/paths.ts'
@@ -738,7 +738,7 @@ test('final review (Grok, v0.1.0): many long path segments ask like one long run
 	assert.equal(fetchNeedsApproval('https://docs.example.com/guides/getting-started-with-the-configuration-system/overview', DEFAULT_LIMITS), undefined)
 })
 
-test('sandbox settings: stores denied (not DSH home), writes only where allowed, guard files read-only, local ports allowed', () => {
+test('sandbox settings: stores denied (not DSH home), writes only where allowed, guard files read-only, loopback closed', () => {
 	const dshHome = join(home, '.dsh')
 	const settings = buildSrtSettings({ home, dshHome, kitRoot, cwd: work, guardTraces: true, extraRoots: ['vault'], allow: ['.ssh/known_hosts'], allowWrite: ['.', '../other'], allowDomains: ['api.deepseek.com'] })
 	for (const rel of ['.secrets', '.ssh', '.aws', '.claude', '.npmrc', 'vault']) assert.ok(settings.filesystem.denyRead.includes(join(home, rel)), `not denied: ${rel}`)
@@ -749,7 +749,17 @@ test('sandbox settings: stores denied (not DSH home), writes only where allowed,
 	assert.ok(settings.filesystem.allowWrite.some((path) => path.endsWith('/.dsh')))
 	assert.deepEqual(settings.filesystem.denyWrite, protectedPaths(dshHome, kitRoot))
 	assert.ok(settings.filesystem.denyWrite.some((path) => path.endsWith('/profiles/*/cordis.patch.yml')))
-	assert.deepEqual(settings.network, { allowedDomains: ['api.deepseek.com'], deniedDomains: [], allowLocalBinding: true })
+	assert.deepEqual(settings.network, { allowedDomains: ['api.deepseek.com'], deniedDomains: [], allowLocalBinding: false })
+})
+
+test('sandbox settings: local binding only when asked, and the status names it as an open loopback', () => {
+	const base = { home, dshHome: join(home, '.dsh'), kitRoot, cwd: work, guardTraces: true, extraRoots: [], allow: [], allowWrite: [], allowDomains: [] }
+	assert.equal(buildSrtSettings(base).network.allowLocalBinding, false)
+	assert.equal(buildSrtSettings({ ...base, allowLocalBinding: false }).network.allowLocalBinding, false)
+	assert.equal(buildSrtSettings({ ...base, allowLocalBinding: true }).network.allowLocalBinding, true)
+	assert.equal(sandboxMode('srt'), 'srt')
+	assert.equal(sandboxMode('srt-open-loopback'), 'srt-open-loopback')
+	for (const other of [undefined, '', 'SRT', 'srt ', 'none', 'yes']) assert.equal(sandboxMode(other), 'none', `${String(other)} is not a sandbox`)
 })
 
 test('sandbox settings: with DSH_HOME at the home folder itself, the stores are still denied', () => {

@@ -2,9 +2,10 @@
 /**
  * dsh-guarded: start DSH only when the guard is proven loadable, and stop it unless the guard reports active.
  *
- *   dsh-guarded [--timeout MS] [--sandbox [--srt PATH] [--allow-write DIR]... [--allow-domain HOST]...] -- <dsh> <args...>
+ *   dsh-guarded [--timeout MS] [--sandbox [--srt PATH] [--allow-write DIR]... [--allow-domain HOST]... [--allow-local-binding]] -- <dsh> <args...>
  *   dsh-guarded -- dsh --profile web --no-open
- *   dsh-guarded --sandbox --allow-write ~/code --allow-domain api.deepseek.com -- dsh --profile web --no-open
+ *   dsh-guarded --sandbox --allow-write ~/code --allow-domain api.deepseek.com -- dsh --profile headless "task"
+ *   dsh-guarded --sandbox --allow-local-binding --allow-write ~/code -- dsh --profile web --no-open
  *
  * 1. Preflight, before anything runs: the profile's composed config must hold an enabled dsh-hardening-kit row, and a
  *    guard mounted by path must exist and import. A missing, disabled or broken guard never reaches a model call.
@@ -13,8 +14,10 @@
  * 3. With --sandbox, DSH runs under Anthropic's sandbox-runtime (`srt`, installed separately), with settings built from
  *    the kit's deny lists (src/sandbox.ts): commands and every child process are then kept out of the stores at the OS
  *    level, writes are limited to DSH's home, temp folders and --allow-write folders, the guard's own files and DSH's
- *    profiles are read-only, and the network reaches only --allow-domain hosts (and local ports). Use a preset with
+ *    profiles are read-only, and the network reaches only --allow-domain hosts. Use a preset with
  *    `sandbox: danger-full-access` and `approval: ask`: macOS refuses DSH's own nested sandbox.
+ *    --allow-local-binding lets DSH listen (the web profile) and reach a model server on loopback, but opens every
+ *    loopback port to every process, including any local forward proxy, so commands can send data out through one.
  * Exit code 78 means the guard was not proven; otherwise DSH's own exit code.
  */
 import { spawn, spawnSync } from 'node:child_process'
@@ -32,7 +35,7 @@ function refuse(reason: string): never {
 	process.exit(REFUSED)
 }
 
-const USAGE = 'usage: dsh-guarded [--timeout MS] [--sandbox [--srt PATH] [--allow-write DIR]... [--allow-domain HOST]...] -- <dsh> <args...>'
+const USAGE = 'usage: dsh-guarded [--timeout MS] [--sandbox [--srt PATH] [--allow-write DIR]... [--allow-domain HOST]... [--allow-local-binding]] -- <dsh> <args...>'
 const argv = process.argv.slice(2)
 const split = argv.indexOf('--')
 if (split < 0 || split === argv.length - 1) refuse(USAGE)
@@ -43,6 +46,7 @@ let sandbox = false
 let srt = 'srt'
 const allowWrite: string[] = []
 const allowDomains: string[] = []
+let allowLocalBinding = false
 for (let i = 0; i < own.length; i++) {
 	const flag = own[i]
 	const value = (): string => { const next = own[++i]; if (next === undefined || next.startsWith('--')) refuse(`${flag} needs a value`); return next }
@@ -51,10 +55,13 @@ for (let i = 0; i < own.length; i++) {
 	else if (flag === '--srt') srt = value()
 	else if (flag === '--allow-write') allowWrite.push(value().replace(/^~(?=\/|$)/, homedir()))
 	else if (flag === '--allow-domain') allowDomains.push(value())
+	else if (flag === '--allow-local-binding') allowLocalBinding = true
 	else refuse(`unknown option ${flag}; ${USAGE}`)
 }
 if (!Number.isInteger(timeoutMs) || timeoutMs < 1) refuse('--timeout needs a positive number of milliseconds')
-if (!sandbox && (allowWrite.length > 0 || allowDomains.length > 0 || srt !== 'srt')) refuse('--srt, --allow-write and --allow-domain need --sandbox')
+if (!sandbox && (allowWrite.length > 0 || allowDomains.length > 0 || allowLocalBinding || srt !== 'srt')) {
+	refuse('--srt, --allow-write, --allow-domain and --allow-local-binding need --sandbox')
+}
 
 // 1. Preflight
 const profile = profileOf(dshArgs)
@@ -102,6 +109,7 @@ if (sandbox) {
 	const settings = buildSrtSettings({
 		home: homedir(), dshHome, kitRoot: fileURLToPath(new URL('../..', import.meta.url)), cwd: process.cwd(),
 		guardTraces: !enabled.some((row) => row.text.includes('guardTraces: false')), extraRoots: [], allow: [], allowWrite, allowDomains,
+		allowLocalBinding,
 	})
 	const settingsDir = mkdtempSync(join(tmpdir(), 'dsh-guarded-'))
 	process.on('exit', () => rmSync(settingsDir, { recursive: true, force: true }))
@@ -110,8 +118,9 @@ if (sandbox) {
 	command = srt
 	commandArgs = ['--settings', file, '--', dsh, ...dshArgs]
 	// Node's fetch uses srt's proxy only when asked; DSH_HARDENING_SANDBOX tells the guard (and harden-check) it is fenced.
-	env = { ...process.env, NODE_USE_ENV_PROXY: '1', DSH_HARDENING_SANDBOX: 'srt' }
-	console.error(`dsh-guarded: sandbox: srt ${version.stdout.trim()}, ${settings.filesystem.denyRead.length} read-denied paths, writes to ${settings.filesystem.allowWrite.length} folders, ${allowDomains.length} allowed domains (settings ${file})`)
+	env = { ...process.env, NODE_USE_ENV_PROXY: '1', DSH_HARDENING_SANDBOX: allowLocalBinding ? 'srt-open-loopback' : 'srt' }
+	console.error(`dsh-guarded: sandbox: srt ${version.stdout.trim()}, ${settings.filesystem.denyRead.length} read-denied paths, writes to ${settings.filesystem.allowWrite.length} folders, ${allowDomains.length} allowed domains, local binding ${allowLocalBinding ? 'ON' : 'off'} (settings ${file})`)
+	if (allowLocalBinding) console.error('dsh-guarded: sandbox: WARNING: local binding opens every loopback port, so commands can send data out through any local forward proxy; the network is not fenced')
 }
 
 // 2. Boot watch
