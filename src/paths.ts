@@ -63,8 +63,8 @@ export interface GuardRules {
 	readonly allow: readonly string[]
 	readonly denyNames: readonly string[]
 	readonly allowNames: readonly string[]
-	/** Refuse `/.vol/<device>/<inode>` paths (on in every rule set `buildRules` makes). */
-	readonly volumeIds: boolean
+	/** Refuse `/.vol/<device>/<inode>` paths. On unless a rule set says `false`, so one built by hand without it keeps the refusal. */
+	readonly volumeIds?: boolean
 }
 
 export interface RuleOptions {
@@ -273,9 +273,9 @@ function startsWithVolumeId(path: string): boolean {
 export function refuseFile(path: string, cwds: readonly string[], rules: GuardRules, names = true): string | undefined {
 	// Before the carve-outs: no rule about where a file lies can see what a volume-id path opens. The spelling counts as
 	// written (`/.vol/../x` too) and so does every place it resolves to (a relative path from `/`, a link into it).
-	if (rules.volumeIds && startsWithVolumeId(path)) return VOLUME_ID
+	if (rules.volumeIds !== false && startsWithVolumeId(path)) return VOLUME_ID
 	for (const resolved of resolveCandidates(path, cwds, rules)) {
-		if (rules.volumeIds && inVolumeIds(resolved)) return VOLUME_ID
+		if (rules.volumeIds !== false && inVolumeIds(resolved)) return VOLUME_ID
 		if (rules.allow.some((entry) => isWithin(resolved, entry))) continue
 		if (rules.subpaths.some((root) => isWithin(resolved, root))) return 'a credential store or agent transcript folder'
 		if (rules.files.includes(resolved)) return 'a credential or history file'
@@ -556,7 +556,7 @@ function checkWord(word: string, recursive: boolean, state: ReadState): string |
 	const rest = fold(path.slice(slash + 1)).split('/').filter((part) => part !== '')
 	for (const base of resolveCandidates(folder, cwds, rules)) {
 		// `/.vol` is matched like a store: `/.v?l/1/2` and `/.v*` name it for the shell.
-		for (const root of [...rules.subpaths, ...rules.files, ...(rules.volumeIds ? [VOLUME_ID_ROOT] : [])]) {
+		for (const root of [...rules.subpaths, ...rules.files, ...(rules.volumeIds !== false ? [VOLUME_ID_ROOT] : [])]) {
 			if (Date.now() > state.until) return TOO_SLOW
 			if (root === base || !isWithin(root, base) || (root !== VOLUME_ID_ROOT && rules.allow.some((entry) => isWithin(root, entry)))) continue
 			const below = root.slice(base.endsWith(sep) ? base.length : base.length + 1).split(sep)

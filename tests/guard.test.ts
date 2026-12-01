@@ -1270,6 +1270,20 @@ test('volume ids: a /.vol/<device>/<inode> path is refused for every tool that t
 	assert.equal(verdict('bash', { command: 'cat notes.md', workdir: ws }), undefined)
 })
 
+// A rule set that is built by hand (or copied with a field left out) must not lose the volume-id refusal: it is on unless a
+// rule set says `volumeIds: false`, which only the self-protection scan does.
+test('volume ids: a rule set that does not mention volumeIds refuses them; only an explicit false turns the check off', () => {
+	const { volumeIds: _left_out, ...handBuilt } = rules
+	assert.equal('volumeIds' in handBuilt, false)
+	const cases: readonly (readonly [string, Record<string, unknown>])[] = [['read', { file_path: '/.vol/1/2' }], ['write', { file_path: '/.VOL/1/2', content: 'x' }], ['grep', { pattern: 'K', path: '/.vol/1' }], ['bash', { command: 'cat /.vol/1/2' }], ['bash', { command: 'ls /.v?l/1' }], ['glob', { pattern: '/.vol/1/*' }]]
+	for (const [tool, args] of cases) {
+		assert.match(checkCall(tool, args, [work], handBuilt) ?? '', /does not follow volume-id paths/, `${tool} ${JSON.stringify(args)}`)
+		assert.match(checkCall(tool, args, [work], rules) ?? '', /does not follow volume-id paths/, `built: ${tool} ${JSON.stringify(args)}`)
+	}
+	assert.equal(refuseFile('/.vol/1/2', [work], { ...rules, volumeIds: false }), undefined)
+	assert.equal(refuseFile('ordinary.txt', [work], handBuilt), undefined)
+})
+
 // macOS maps `/System/Volumes/Data/<path>` onto `/<path>`: one file under two spellings, and no link to follow.
 const FIRMLINKS = ['/System/Volumes/Data', '/system/volumes/data', '/SYSTEM/Volumes/DATA']
 
