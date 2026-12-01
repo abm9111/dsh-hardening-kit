@@ -1157,6 +1157,69 @@ test('spaces: a path with a leading or trailing space is checked as written and 
 	assert.equal(verdict('bash', { command: "cat ' notes.md'" }), undefined)
 })
 
+// The kit expands `~`, `$HOME` and `${HOME}` at the start of a file-tool path; DSH does not: it reads `~/x` as `<working folder>/~/x`,
+// and a link named `~`, `$HOME` or `${HOME}` in the workspace is followed like any other. The guard checks both places, so a
+// path is refused when either the home folder's file or the workspace's own `~` leads somewhere refused.
+test('home forms: a ~, $HOME or ${HOME} path is also checked as the plain name DSH opens, for reads and for writes', () => {
+	const ws = join(home, 'tl', 'ws')
+	const dshHome = join(home, 'tl', 'dsh')
+	mkdirSync(join(home, 'tl', 'repo', '.git', 'hooks'), { recursive: true })
+	mkdirSync(join(dshHome, 'profiles', 'web'), { recursive: true })
+	mkdirSync(join(ws, 'plain', '~'), { recursive: true })
+	symlinkSync(join(home, '.secrets'), join(ws, '~'))
+	symlinkSync(join(home, '.secrets'), join(ws, '$HOME'))
+	symlinkSync(join(home, 'tl', 'repo', '.git', 'hooks'), join(ws, '${HOME}'))
+	const ws2 = join(home, 'tl', 'ws2')
+	mkdirSync(ws2, { recursive: true })
+	symlinkSync(join(dshHome, 'profiles', 'web'), join(ws2, '~'))
+	writeFileSync(join(home, 'tl', 'home-note.md'), 'n\n')
+	const policy = { protectWrite: compileProtectWrite([`${home}/**/.git/**`], home) }
+	const protect = protectedPaths(dshHome, kitRoot)
+	const verdict = (tool: string, args: Record<string, unknown>, cwd: string = ws): string | undefined => checkCall(tool, args, [cwd], rules, protect, policy)
+	for (const path of ['~/api.env', '$HOME/api.env', '~', '$HOME', './~/api.env', '~/../.ssh/id_x']) {
+		assert.match(verdict('read', { file_path: path }) ?? '', /credential store/, `read ${path}`)
+		assert.match(verdict('read_image', { file_path: path }) ?? '', /credential store/, `read_image ${path}`)
+		assert.match(verdict('edit', { file_path: path, old_string: 'a', new_string: 'b' }) ?? '', /credential store/, `edit ${path}`)
+	}
+	for (const path of ['${HOME}/newfile', '${HOME}/../x']) {
+		assert.match(verdict('write', { file_path: path, content: 'x' }) ?? '', /protectWrite/, `write ${path}`)
+		assert.match(verdict('edit', { file_path: path, old_string: 'a', new_string: 'b' }) ?? '', /protectWrite/, `edit ${path}`)
+		assert.match(verdict('str_replace_editor', { command: 'create', path, file_text: 'x' }) ?? '', /protectWrite/, `str_replace_editor ${path}`)
+	}
+	assert.match(verdict('write', { file_path: '~/cordis.patch.yml', content: '[]' }, ws2) ?? '', /file this guard protects/, 'protectSelf')
+	// Every other tool that takes a path or a folder, with the plain name and a space around it.
+	assert.notEqual(verdict('grep', { pattern: 'K', path: '~' }), undefined, 'grep root ~')
+	assert.notEqual(verdict('grep', { pattern: 'K', path: '$HOME/api.env' }), undefined, 'grep root $HOME/api.env')
+	assert.notEqual(verdict('glob', { pattern: '~/*.env' }), undefined, 'glob ~')
+	assert.notEqual(verdict('glob', { pattern: '$HOME/*.env' }), undefined, 'glob $HOME')
+	assert.notEqual(verdict('working_directory', { path: '~' }), undefined, 'working_directory')
+	assert.notEqual(verdict('read', { file_path: ' ~/api.env' }), undefined, 'leading space')
+	for (const command of ["cat '~/api.env'", "cat '$HOME/api.env'", 'cat \\~/api.env', "ls '~'"]) assert.notEqual(verdict('bash', { command }), undefined, command)
+	assert.notEqual(verdict('bash', { command: 'cat api.env', workdir: '~' }), undefined, 'workdir ~')
+	assert.notEqual(verdict('bash', { command: 'cat api.env', workdir: '$HOME' }), undefined, 'workdir $HOME')
+	// A workdir that is itself ordinary, but whose words are read from the folder DSH opens (a link three folders deep).
+	const ws4 = join(home, 'tl', 'ws4')
+	mkdirSync(join(home, 'tl', 'a', 'b', 'c'), { recursive: true })
+	mkdirSync(ws4, { recursive: true })
+	symlinkSync(join(home, 'tl', 'a', 'b', 'c'), join(ws4, '~'))
+	assert.notEqual(verdict('bash', { command: 'cat ../../../../.secrets/api.env', workdir: '~' }, ws4), undefined, 'a word read from the workdir ~ that DSH opens')
+	assert.equal(verdict('bash', { command: 'cat notes.md', workdir: '~' }, ws4), undefined, 'control: an ordinary word in that workdir')
+	// The home folder's own reading stays: it is refused where DSH would not look, which is the safe side.
+	for (const path of ['~/.secrets/api.env', '$HOME/.ssh/id_x', '${HOME}/.aws/credentials']) assert.match(verdict('read', { file_path: path }, join(home, 'tl')) ?? '', /credential store/, path)
+	// With no known working folder the plain name cannot be placed, so a home-form path is refused like any relative one.
+	assert.match(checkCall('read', { file_path: '~/home-note.md' }, [], rules) ?? '', /session folder is unknown/)
+	assert.match(checkCall('read', { file_path: '$HOME/home-note.md' }, [], rules) ?? '', /session folder is unknown/)
+	// Controls: a link-free workspace, a real folder named `~` with ordinary files, and a plain read of the home folder's own file.
+	assert.equal(verdict('read', { file_path: '~/home-note.md' }, join(home, 'tl')), undefined)
+	assert.equal(verdict('write', { file_path: '$HOME/tl/new-note.md', content: 'x' }, join(home, 'tl')), undefined)
+	assert.equal(verdict('read', { file_path: 'plain/~/x.md' }), undefined)
+	assert.equal(verdict('write', { file_path: 'plain/~/x.md', content: 'x' }), undefined)
+	assert.equal(verdict('read', { file_path: '~/x.md' }, join(ws, 'plain')), undefined)
+	assert.equal(verdict('write', { file_path: '${HOME}/x.md', content: 'x' }, join(ws, 'plain')), undefined)
+	assert.equal(verdict('grep', { pattern: 'K', path: './~' }, join(ws, 'plain')), undefined)
+	assert.equal(verdict('bash', { command: 'cat ~/home-note.md' }, join(home, 'tl')), undefined)
+})
+
 // macOS opens a file by its volume and inode through `/.vol/<device>/<inode>`; the kernel finds the file without any
 // folder name on the way, so no rule about where a file lies can see what it is. The guard refuses such a path
 // everywhere it reads one: file tools, search roots, glob patterns, working folders and the words of a command.

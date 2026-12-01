@@ -226,20 +226,25 @@ function physicalKey(raw: string): string | undefined {
  * DSH opens a path exactly as it was written, leading and trailing spaces included, so a link named ` h` is not the one
  * named `h`; another tool may trim the spelling first. Both the spelling as written and the trimmed one are resolved,
  * and a caller refuses the call when either leads somewhere it refuses.
+ *
+ * DSH also does not expand `~`, `$HOME` or `${HOME}`: it reads `~/x` as the file `x` in a folder named `~` under the
+ * working folder, and follows a link of that name. Each spelling is therefore resolved twice, once with the home form
+ * expanded (what a shell opens) and once as the plain name against the working folders (what DSH opens).
  */
 export function resolveCandidates(path: string, cwds: readonly string[], rules: GuardRules): string[] {
 	const trimmed = path.trim()
 	if (trimmed === '') return []
 	const out = new Set<string>()
 	for (const written of new Set([path, trimmed])) {
-		const expanded = expandHome(written, rules.home)
-		const spelled = expandHomeRaw(written, rules.home)
-		for (const cwd of isAbsolute(expanded) ? [''] : cwds) {
-			out.add(key(isAbsolute(expanded) ? expanded : resolve(cwd, expanded)))
-			const raw = isAbsolute(spelled) ? spelled : `${cwd}/${spelled}`
-			if (HAS_PARENT_SEGMENT.test(raw)) {
-				const physical = physicalKey(raw)
-				if (physical !== undefined) out.add(physical)
+		const forms = [{ expanded: expandHome(written, rules.home), spelled: expandHomeRaw(written, rules.home) }, { expanded: written, spelled: written }]
+		for (const { expanded, spelled } of forms) {
+			for (const cwd of isAbsolute(expanded) ? [''] : cwds) {
+				out.add(key(isAbsolute(expanded) ? expanded : resolve(cwd, expanded)))
+				const raw = isAbsolute(spelled) ? spelled : `${cwd}/${spelled}`
+				if (HAS_PARENT_SEGMENT.test(raw)) {
+					const physical = physicalKey(raw)
+					if (physical !== undefined) out.add(physical)
+				}
 			}
 		}
 	}

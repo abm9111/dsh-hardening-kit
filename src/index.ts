@@ -297,8 +297,9 @@ export function checkCall(tool: string, rawArgs: unknown, cwds: readonly string[
 		return `dsh-hardening-kit: "${tool}" refused: it carries a redaction marker, which stands in for a secret this guard hid from the model. Writing it would replace the real value. Leave that part of the file unchanged, or ask the user to edit it.`
 	}
 	// A relative path means nothing without the folder it starts from: with none known, it is refused, not waved through.
-	// Either spelling counts (as written, or trimmed): one that is relative cannot be placed without the folder.
-	const adrift = (path: string): string | undefined => (cwds.length === 0 && [path, path.trim()].some((spelling) => !isAbsolute(expandHome(spelling, rules.home))) ? 'a relative path while the session folder is unknown' : undefined)
+	// Either spelling counts (as written, or trimmed), and a home form counts as the plain name DSH opens (`~/x` is `<folder>/~/x`
+	// to DSH): a spelling that is relative cannot be placed without the folder.
+	const adrift = (path: string): string | undefined => (cwds.length === 0 && [path, path.trim()].some((spelling) => !isAbsolute(spelling)) ? 'a relative path while the session folder is unknown' : undefined)
 	if (FILE_TOOLS.has(tool)) {
 		for (const field of ['file_path', 'path']) {
 			const path = text(args, field)
@@ -336,8 +337,9 @@ export function checkCall(tool: string, rawArgs: unknown, cwds: readonly string[
 		// could run, so `cat .ssh/x` and `grep -r KEY .` are refused rather than resolved against nothing.
 		const known = cwds.length > 0 ? cwds : [rules.home]
 		const workdir = text(args, 'workdir') ?? text(args, 'cwd')
-		// The folder as written and trimmed: DSH opens the first, another tool may open the second.
-		const ats = workdir === undefined ? [] : [...new Set([workdir, workdir.trim()])].map((entry) => expandHome(entry, rules.home)).filter((entry) => entry.trim() !== '')
+		// The folder as written and trimmed (DSH opens the first, another tool may open the second), with a home form both
+		// expanded (a shell) and as the plain name under the working folder (DSH).
+		const ats = workdir === undefined ? [] : [...new Set([workdir, workdir.trim()].flatMap((entry) => [expandHome(entry, rules.home), entry]))].filter((entry) => entry.trim() !== '')
 		const commandCwds = ats.length === 0 ? known : [...ats.flatMap((at) => (isAbsolute(at) ? [resolve(at)] : known.map((cwd) => resolve(cwd, at)))), ...known]
 		for (const field of fields) {
 			const command = text(args, field)

@@ -38,7 +38,10 @@ planted key; with it, the same script is refused three ways and an ordinary read
    session's working folder, and a search may not start at or above a store. A `..` after a link is checked where
    the kernel opens it (`link/..` is the folder above the link's target) as well as with the `..` collapsed on paper.
    A path with a leading or trailing space is checked as written (DSH opens it that way, so a link named ` h` is not
-   `h`) and trimmed; the call is refused when either spelling is.
+   `h`) and trimmed; the call is refused when either spelling is. DSH does not expand `~`, `$HOME` or `${HOME}` (it reads
+   `~/x` as `<working folder>/~/x`, and follows a link of that name), so a path that starts with one is checked both ways:
+   expanded to the home folder, and as the plain name against the working folder. With no known working folder a
+   home-form path is refused like any relative one.
    Names are compared the way the default macOS volume compares them (see Config below), and
    `/System/Volumes/Data/<path>` is the same file as `/<path>`. A `/.vol/<device>/<inode>` path (macOS opens a file by
    volume and inode through it, with no folder name on the way) is refused outright, whatever it opens: in every file
