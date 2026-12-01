@@ -42,7 +42,7 @@ import { isProtected, namedInCommand, protectedPaths } from './sandbox.ts'
 import { DEFAULT_LIMITS, fetchNeedsApproval, type FetchAsk, type UrlLimits } from './url.ts'
 
 export const name = 'dsh-hardening-kit'
-export const VERSION = '0.1.4'
+export const VERSION = '0.2.0'
 /** Empty on purpose: see "Guarding the guard" above. */
 export const inject: readonly string[] = []
 
@@ -125,6 +125,10 @@ export interface GuardStatus {
 	fetchGuard: 'on' | 'off' | 'unavailable'
 	redaction: 'on' | 'off' | 'unavailable'
 	redactRules: number
+	/** How many `protectWrite` patterns are in force. */
+	readonly protectWrite: number
+	/** Whether tool calls that ask for `sandbox_permissions` are refused. */
+	readonly noEscalation: boolean
 	/** `srt` when `dsh-guarded --sandbox` started DSH under sandbox-runtime; `srt-open-loopback` with local binding on. */
 	sandbox: SandboxMode
 	failure?: string
@@ -373,6 +377,7 @@ export function apply(ctx: GuardContext, raw?: unknown, hooks: GuardHooks = {}):
 	const status: GuardStatus = {
 		name, version: VERSION, pid: process.pid, startedAt: new Date().toISOString(), updatedAt: new Date().toISOString(), state: 'starting',
 		layers: [], selfTest: 'pending', degraded: [], fetchGuard: 'off', redaction: 'off', redactRules: 0,
+		protectWrite: config.protectWrite.length, noEscalation: config.noEscalation,
 		sandbox: sandboxMode(process.env['DSH_HARDENING_SANDBOX']),
 		counts: { pre: 0, guard: 0, execute: 0, refused: 0, asked: 0, redacted: 0, withheld: 0 },
 	}

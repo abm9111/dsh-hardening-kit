@@ -900,3 +900,12 @@ test('parseConfig: noEscalation defaults to false and must be a boolean', () => 
 	assert.equal(parseConfig({ noEscalation: true }).noEscalation, true)
 	assert.throws(() => parseConfig({ noEscalation: 'yes' }))
 })
+
+test('status.json reports protectWrite patterns and noEscalation', () => {
+	const mounted = mount({ config: { protectWrite: ['/a/**', '/b/*.md'], noEscalation: true } })
+	assert.deepEqual(mounted.failures, [])
+	const status = mounted.status()
+	assert.equal(status.protectWrite, 2)
+	assert.equal(status.noEscalation, true)
+	assert.equal(status.version, '0.2.0')
+})

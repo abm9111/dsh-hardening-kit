@@ -1,6 +1,6 @@
 {
   "name": "dsh-hardening-kit",
-  "version": "0.1.4",
+  "version": "0.2.0",
   "private": true,
   "description": "Fail-closed hardening for DeepSeek Harness: file tools cannot read credential stores or agent transcripts, web_fetch asks before a data-carrying URL leaves, a launcher refuses to start DSH unguarded, and harden-check audits a profile with a planted-key canary",
   "license": "MIT",
