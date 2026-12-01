@@ -13,7 +13,7 @@ Fail-closed hardening for [DeepSeek Harness](https://github.com/deepseek-ai/deep
 - **`examples/privacy.patch.yml`**, profile rows that turn DSH's uploads and telemetry off and start new sessions in
   `workspace-write`.
 
-Status: v0.1.3, tested on DSH 0.2.1-rc.5 and 0.2.2-rc.5 (macOS, Linux). Not published to npm; install from a checkout.
+Status: v0.1.4, tested on DSH 0.2.1-rc.5 and 0.2.2-rc.5 (macOS, Linux). Not published to npm; install from a checkout.
 
 ## Why
 

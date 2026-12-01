@@ -41,7 +41,7 @@ import { isProtected, namedInCommand, protectedPaths } from './sandbox.ts'
 import { DEFAULT_LIMITS, fetchNeedsApproval, type FetchAsk, type UrlLimits } from './url.ts'
 
 export const name = 'dsh-hardening-kit'
-export const VERSION = '0.1.3'
+export const VERSION = '0.1.4'
 /** Empty on purpose: see "Guarding the guard" above. */
 export const inject: readonly string[] = []
 
