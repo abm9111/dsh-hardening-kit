@@ -51,6 +51,8 @@ export function compileProtectWrite(patterns: readonly string[], home: string): 
 		if (literal === '') fail(raw, 'must start with at least one folder before its first wildcard')
 		// Folded like every path the guard compares: the literal part after links are resolved, and each wildcard segment.
 		const prefix = fold(realPrefix(literal))
+		// `/System/Volumes/Data` is the root folder under its second name: a pattern that starts there with a wildcard names every file or none.
+		if (prefix === '/') fail(raw, 'must start with a folder below the root folder (the Data volume prefix is the root folder: it names every file or none)')
 		const tail = (firstWild === -1 ? [] : segments.slice(firstWild)).map((segment) => fold(segment))
 		let source = escapeRegex(prefix)
 		for (let i = 0; i < tail.length; i++) {

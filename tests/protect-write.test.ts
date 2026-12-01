@@ -53,6 +53,21 @@ test('protectWrite: relative and non-normal patterns are refused', () => {
 	}
 })
 
+// `/System/Volumes/Data` is the root folder under its second name, so a pattern whose folder part is only that prefix
+// names every file (`/System/Volumes/Data/**`) or none (`/System/Volumes/Data/*`), and it must not mount as one that protects nothing.
+test('protectWrite: a pattern whose folder part is only the root folder or its Data volume spelling is refused', () => {
+	for (const bad of ['/System/Volumes/Data/**', '/System/Volumes/Data/**/AGENTS.md', '/System/Volumes/Data/*', '/System/Volumes/Data', '/system/volumes/data/**', '/SYSTEM/Volumes/DATA/**', '/System/Volumes/Data/System/Volumes/Data/**', '/']) {
+		assert.throws(() => compileProtectWrite([bad], home), /protectWrite: .*root folder/, bad)
+		assert.throws(() => compileProtectWrite([`${ws}/**`, bad], home), /protectWrite: .*root folder/, `with a good pattern: ${bad}`)
+	}
+	// Controls: a real folder after the prefix, a folder that merely starts with the same words, and the plain spelling.
+	const re = compileProtectWrite([`/System/Volumes/Data${ws}/**`, '/System/Volumes/Data-old/**', '/System/Volumes/Datax/x/**', '/System/Volumes/**/x', `${ws}/**`], home)
+	assert.equal(matchesAny(`${ws}/a`, re), true)
+	assert.equal(matchesAny('/System/Volumes/Data-old/a', re), true)
+	assert.equal(matchesAny('/System/Volumes/Datax/x/a', re), true)
+	assert.equal(matchesAny('/Users/x/other', re), false)
+})
+
 test('protectWrite: a pattern under a top-level folder that does not exist keeps its whole name', () => {
 	const re = compileProtectWrite(['/protect-write-no-such-root/**/AGENTS.md', '/protect-write-no-such-root/deep/er/**'], home)
 	for (const p of ['/protect-write-no-such-root/AGENTS.md', '/protect-write-no-such-root/a/AGENTS.md', '/protect-write-no-such-root/deep/er/x']) assert.equal(matchesAny(p, re), true, p)

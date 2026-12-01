@@ -1319,7 +1319,7 @@ test('apply: a bad protectWrite pattern throws before anything is mounted, and l
 	}
 	const failures: string[] = []
 	const statusDir = join(home, 'status', 'bad-pattern')
-	const bad: unknown[] = [['relative/**'], ['/a//b/**'], ['**/AGENTS.md'], ['/x/../y/**'], ['/x/./y/**'], ['/x/'], ['~/../c/**'], [''], '/a/**', [3], ['/ok/**', 'oops']]
+	const bad: unknown[] = [['relative/**'], ['/a//b/**'], ['**/AGENTS.md'], ['/x/../y/**'], ['/x/./y/**'], ['/x/'], ['~/../c/**'], [''], '/a/**', [3], ['/ok/**', 'oops'], ['/System/Volumes/Data/**'], ['/']]
 	for (const protectWrite of bad) {
 		assert.throws(() => apply(ctx, { home, statusDir, protectWrite }, { fail: (reason) => failures.push(reason) }), /protectWrite/, JSON.stringify(protectWrite))
 		assert.deepEqual(calls, [], `${JSON.stringify(protectWrite)}: nothing was registered`)

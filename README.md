@@ -271,6 +271,9 @@ An unknown key, a wrong type, or a `protectWrite` pattern that is not a normal a
 everything under it; `*` matches any characters inside one name and `?` one character of the folded name (a letter with
 its accents counts as one). Write normal paths: no `//`, `/./`, `/../` or trailing `/`, and at least one folder before
 the first wildcard. The part before the first wildcard is resolved through links, so a pattern names where files really are.
+A leading `/System/Volumes/Data` is the root folder under its second name, so `/System/Volumes/Data/Users/x/**` is
+`/Users/x/**`, and a pattern with nothing but that prefix before its first wildcard (`/System/Volumes/Data/**`, or `/`)
+is refused at mount: it would name every file, or none.
 
 `?` counts characters after folding, so a letter that the fold turns into several counts as several: the sharp s
 (U+00DF, and the capital U+1E9E) is `ss` to the volume, and a Hangul syllable is two or three jamo. `Stra?e.md` does
