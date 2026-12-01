@@ -91,6 +91,7 @@ test('protectWrite: ~/ patterns are held to the same normal form as absolute one
 })
 
 const LONG_S = 'ſ'
+const SHARP_S = '\u{df}'
 const E_NFC = 'é'
 const E_NFD = 'é'
 
@@ -111,4 +112,28 @@ test('protectWrite: a pattern spelled through the Data volume prefix names the s
 	assert.equal(matchesAny(`${ws}/AGENTS.md.txt`, re), false)
 	const plain = compileProtectWrite([`${ws}/**/AGENTS.md`], home)
 	assert.equal(matchesAny(`/System/Volumes/Data${ws}/a/AGENTS.md`, plain), true, 'a candidate spelled through the prefix')
+})
+
+// `?` is read on the folded name, where the volume's own spelling of a letter may be several letters: the sharp s is
+// `ss`, and a Hangul syllable is two or three jamo. The README says so and names `*` and `??` as the way to cover them.
+test('protectWrite: ? stands for one character of the folded name; a letter that folds to several counts as several', () => {
+	const matches = (pattern: string, name: string): boolean => matchesAny(`${ws}/${name}`, compileProtectWrite([`${ws}/${pattern}`], home))
+	// A letter and its accents are one character, in either spelling.
+	assert.equal(matches('n?.txt', `n${E_NFC}.txt`), true)
+	assert.equal(matches('n?.txt', `n${E_NFD}.txt`), true)
+	// The sharp s is `ss` to the volume: one `?` does not reach it, `??` and `*` do, whichever spelling the file has.
+	for (const name of [`Stra${SHARP_S}e.md`, 'strasse.md', `STRA${'\u{1e9e}'}E.md`]) {
+		assert.equal(matches('Stra?e.md', name), false, `Stra?e.md vs ${JSON.stringify(name)}`)
+		assert.equal(matches('Stra??e.md', name), true, `Stra??e.md vs ${JSON.stringify(name)}`)
+		assert.equal(matches('Stra*e.md', name), true, `Stra*e.md vs ${JSON.stringify(name)}`)
+	}
+	assert.equal(matches('Stra??e.md', 'Strae.md'), false)
+	// A Hangul syllable is two jamo (or three, with a final consonant).
+	assert.equal(matches('n?.txt', 'n\u{ac00}.txt'), false)
+	assert.equal(matches('n??.txt', 'n\u{ac00}.txt'), true)
+	assert.equal(matches('n???.txt', 'n\u{ac01}.txt'), true)
+	assert.equal(matches('n*.txt', 'n\u{ac01}.txt'), true)
+	// `?` still stays inside one name.
+	assert.equal(matches('n?.txt', 'n12.txt'), false)
+	assert.equal(matches('Stra??e.md', 'sub/strasse.md'), false)
 })

@@ -268,9 +268,14 @@ home); each became a unit test and a rule-2 check. A model run is a sample, not 
 An unknown key, a wrong type, or a `protectWrite` pattern that is not a normal absolute or `~/` path stops the mount.
 
 `protectWrite` patterns: `**` matches any number of folders, none included, and as the last part it covers a folder and
-everything under it; `*` matches any characters inside one name and `?` one character (a letter with its accents
-counts as one). Write normal paths: no `//`, `/./`, `/../` or trailing `/`, and at least one folder before the first
-wildcard. The part before the first wildcard is resolved through links, so a pattern names where files really are.
+everything under it; `*` matches any characters inside one name and `?` one character of the folded name (a letter with
+its accents counts as one). Write normal paths: no `//`, `/./`, `/../` or trailing `/`, and at least one folder before
+the first wildcard. The part before the first wildcard is resolved through links, so a pattern names where files really are.
+
+`?` counts characters after folding, so a letter that the fold turns into several counts as several: the sharp s
+(U+00DF, and the capital U+1E9E) is `ss` to the volume, and a Hangul syllable is two or three jamo. `Stra?e.md` does
+not name `Straße.md` (that is `strasse.md`); write `Stra*e.md`, or `Stra??e.md` for exactly two letters between `Stra`
+and `e`. Where a name can hold such a letter, prefer `*` to `?`.
 
 Letters the volume treats as one name: the default macOS volume does not tell `AGENTS.md` from `agents.md`, from
 `AGENT` + long s + `.md` (U+017F is `s`), or from a spelling with `ss` for the sharp s (U+00DF), and it treats a

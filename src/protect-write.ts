@@ -1,7 +1,8 @@
 /**
  * `protectWrite`: path patterns DSH's file tools may never write, whatever the session's sandbox allows inside its
  * workspace. A pattern is absolute (or starts with `~/`); `**` matches any number of path segments (none included),
- * `*` any characters inside one segment, `?` one character (with any accent that follows it) inside one segment.
+ * `*` any characters inside one segment, `?` one character of the folded name (with any accent that follows it) inside
+ * one segment: a letter the fold turns into several (`\u00df` into `ss`, a Hangul syllable into its jamo) counts as several.
  * Matching folds letter case, accent spellings (NFC and NFD) and compatibility letters (`fold` in paths.ts) on both
  * sides, the way the default macOS volume treats names, and the guard compares folded canonical paths. The part of a pattern before its
  * first wildcard is resolved through links, so a pattern names where files really are; a leading `/System/Volumes/Data`
