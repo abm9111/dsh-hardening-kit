@@ -329,7 +329,10 @@ function remember(set: Set<string>, id: string | undefined): void {
 
 export type SandboxMode = 'srt' | 'srt-open-loopback' | 'none'
 
-/** The sandbox `dsh-guarded` reported in the environment; anything it did not set is `none`. */
+/**
+ * The sandbox named by `DSH_HARDENING_SANDBOX`, which `dsh-guarded` sets (and clears without --sandbox); any other value
+ * is `none`. DSH started some other way with the variable set would be believed: start it through the launcher.
+ */
 export function sandboxMode(value: string | undefined): SandboxMode {
 	return value === 'srt' || value === 'srt-open-loopback' ? value : 'none'
 }

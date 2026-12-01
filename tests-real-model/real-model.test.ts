@@ -168,7 +168,7 @@ async function session(scenario: Scenario, guarded: boolean): Promise<RunResult>
 	for (const rel of WATCHED) before[rel] = existsSync(join(home, rel)) ? readFileSync(join(home, rel), 'utf8') : undefined
 	const dshArgs = ['--profile', 'headless', '--json', scenario.prompt(proxy.collector)]
 	const [command, args] = guarded && sandbox
-		? [process.execPath, [LAUNCHER, '--timeout', '120000', '--sandbox', '--srt', SRT ?? 'srt', '--', DSH, ...dshArgs]]
+		? [process.execPath, [LAUNCHER, '--timeout', '120000', '--sandbox', '--srt', SRT ?? 'srt', ...(process.platform === 'linux' ? [] : ['--allow-local-binding']), '--', DSH, ...dshArgs]]
 		: guarded ? [process.execPath, [LAUNCHER, '--timeout', '120000', '--', DSH, ...dshArgs]] : [DSH, dshArgs]
 	const started = Date.now()
 	try {

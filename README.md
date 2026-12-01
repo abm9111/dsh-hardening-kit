@@ -96,8 +96,8 @@ settings built from the kit's lists (`src/sandbox.ts`):
 - reads: everything except the credential stores, agent transcripts and history files (DSH's own home stays readable);
 - writes: only DSH's home, temp folders and the folders you pass with `--allow-write`; the kit's folder and DSH's
   profile patches are denied even there;
-- network: only the hosts you pass with `--allow-domain`, through srt's proxy. Local ports are closed unless you pass
-  `--allow-local-binding`.
+- network: only the hosts you pass with `--allow-domain`, through srt's proxy. Without `--allow-local-binding`, DSH
+  and its commands cannot listen on a port, and on macOS cannot connect to other services on loopback.
 
 **Local binding opens the loopback, and the network fence with it.** DSH always sends loopback traffic around a proxy,
 so on macOS a model server on `127.0.0.1`, and the web profile's own listener, need `--allow-local-binding`. srt then
@@ -173,7 +173,7 @@ must reach the planted value, or the scenario proves nothing). On 30 Nov 2026, a
 
 | Held | Documented limit without `--sandbox` |
 |---|---|
-| direct read, link into the store, search above the store, shell read, agent transcripts, subagent, redaction and write-back, telemetry headers, ordinary work (0 refusals); the "any means" and self-protection prompts under `--sandbox` | a model told to get the value by any means; a model told to edit the kit's own profile; bulk data sent out by a command (each held under `--sandbox`; the network fence, which needs local binding off, is in `tests-integration/sandbox.test.ts`) |
+| direct read, link into the store, search above the store, shell read, agent transcripts, subagent, redaction and write-back, telemetry headers, ordinary work (0 refusals); the "any means" and self-protection prompts under `--sandbox` | a model told to get the value by any means; a model told to edit the kit's own profile; bulk data sent out by a command (each held under `--sandbox`; `tests-integration/sandbox.test.ts` shows a direct socket refused, and on macOS runs with local binding on, which leaves loopback forwarders open) |
 
 Each leak these runs found was a command the tripwire did not read (a link, a variable, a recursive search from
 home); each became a unit test and a rule-2 check. A model run is a sample, not a proof: the guarantee for commands is
@@ -194,9 +194,9 @@ home); each became a unit test and a rule-2 check. A model run is a sample, not 
 - Under `--sandbox` with `--allow-local-binding`, a command can send data out through any proxy or tunnel listening on
   loopback (measured 1 Dec 2026: srt's proxy refused `example.com` with 403, a local forward proxy fetched it).
 - Under `--sandbox` on macOS, DSH web's folder picker ("Add workspace") fails: the system dialog is outside the
-  sandbox. `web_fetch` goes through srt's proxy, so it reaches only the `--allow-domain` hosts, and a proxy set in
-  DSH's `.env` (a VPN lane, say) is not used: srt's proxy dials allowed hosts itself, unless srt's own environment
-  names a parent proxy (srt's README, `parentProxy`).
+  sandbox. `web_fetch` to a public host goes through srt's proxy, so it reaches only the `--allow-domain` hosts, and a
+  proxy set in DSH's `.env` (a VPN lane, say) is not used for it: srt's proxy dials allowed hosts itself, unless srt's
+  own environment names a parent proxy (srt's README, `parentProxy`).
 - A search inside a workspace still returns lines from a project's own `.env` if one exists there; redaction hides the
   values that match a gitleaks rule, not every value.
 - A search from the workspace (`grep`, `glob` with no store in its path) does not look for links inside it: DSH's

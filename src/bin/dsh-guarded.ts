@@ -90,7 +90,10 @@ for (const row of enabled) {
 // 3. The OS sandbox (optional): settings from the kit's deny lists, then DSH runs as srt's child.
 let command = dsh
 let commandArgs = dshArgs
-let env: NodeJS.ProcessEnv = process.env
+// Only this launcher may say DSH is sandboxed: an inherited value would make the guard and harden-check report a fence
+// that is not there.
+let env: NodeJS.ProcessEnv = { ...process.env }
+delete env['DSH_HARDENING_SANDBOX']
 if (sandbox) {
 	const version = spawnSync(srt, ['--version'], { encoding: 'utf8', timeout: 30_000 })
 	if (version.status !== 0) refuse(`--sandbox needs sandbox-runtime: "${srt} --version" failed (${version.status ?? version.error?.message}); install it with "npm install -g @anthropic-ai/sandbox-runtime" or pass --srt`)
