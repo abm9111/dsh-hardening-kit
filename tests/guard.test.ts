@@ -1008,3 +1008,58 @@ test('fold: protectWrite matches a pattern under every spelling the volume treat
 	assert.match(checkCall('str_replace_editor', { command: 'create', path: join(ws, `${LONG_S}kills`, 'n.md'), file_text: 'x' }, [ws], rules, [], policy) ?? '', /protectWrite/)
 	for (const name of ['AGENTS.md.txt', 'xskills/a', 'notes.md', 'cafe-x/a', `${LONG_S}kill/a`]) assert.equal(verdict(join(ws, name)), undefined, name)
 })
+
+// DSH hands a path that holds `..` to the kernel unchanged, and the kernel follows a link before it applies `..`:
+// `link/..` is the folder above the link's target, not the folder that holds the link. The guard checks that
+// location too, for writes (protectWrite, protectSelf) and for reads (stores), in every tool that takes a path.
+test('dotdot: a ".." after a link is checked where the kernel opens it, for protected writes', () => {
+	const ws = join(home, 'dd', 'ws')
+	mkdirSync(join(ws, 'repo', '.git', 'hooks'), { recursive: true })
+	mkdirSync(join(ws, 'memory', 'local', 'sub'), { recursive: true })
+	mkdirSync(join(ws, 'ok'), { recursive: true })
+	symlinkSync(join(ws, 'repo', '.git', 'hooks'), join(ws, 'h'))
+	symlinkSync(join(ws, 'memory', 'local', 'sub'), join(ws, 'm'))
+	const policy = { protectWrite: compileProtectWrite([`${ws}/**/.git/**`, `${ws}/memory/**`], home) }
+	const verdict = (tool: string, args: Record<string, unknown>): string | undefined => checkCall(tool, args, [ws], rules, [], policy)
+	for (const path of ['h/../config', `${ws}/h/../config`, 'm/../note.md', `${ws}/m/../../local-note.md`, 'm/../../x.md', 'nodir/../.git/config']) {
+		assert.match(verdict('write', { file_path: path, content: 'x' }) ?? '', /protectWrite/, `write ${path}`)
+		assert.match(verdict('edit', { file_path: path, old_string: 'a', new_string: 'b' }) ?? '', /protectWrite/, `edit ${path}`)
+		assert.match(verdict('str_replace_editor', { command: 'create', path, file_text: 'x' }) ?? '', /protectWrite/, `str_replace_editor ${path}`)
+	}
+	// Controls: a ".." that stays in ordinary folders, one that crosses a missing folder, and a plain write.
+	for (const path of ['ok/../fine.txt', 'nodir/../fine.txt', 'ok/note.md', `${ws}/ok/../../dd-other.txt`]) {
+		assert.equal(verdict('write', { file_path: path, content: 'x' }), undefined, path)
+	}
+	// protectSelf takes the same road.
+	const dshHome = join(home, 'dd', 'dsh')
+	mkdirSync(join(dshHome, 'profiles', 'web'), { recursive: true })
+	mkdirSync(join(home, 'dd', 'other'), { recursive: true })
+	symlinkSync(join(home, 'dd', 'other'), join(ws, 'l'))
+	const protect = protectedPaths(dshHome, kitRoot)
+	assert.match(checkCall('write', { file_path: 'l/../dsh/cordis.patch.yml', content: '[]' }, [ws], rules, protect) ?? '', /file this guard protects/)
+	assert.equal(checkCall('write', { file_path: 'l/../dsh/notes.txt', content: 'x' }, [ws], rules, protect), undefined)
+})
+
+test('dotdot: a ".." after a link is checked where the kernel opens it, for reads of a store', () => {
+	const ws = join(home, 'dd2', 'ws')
+	mkdirSync(join(ws, 'ok'), { recursive: true })
+	mkdirSync(join(home, 'Documents'), { recursive: true })
+	// Lexically `docs/..` is the workspace; opened, it is the home folder that holds the store.
+	symlinkSync(join(home, 'Documents'), join(ws, 'docs'))
+	const why = (tool: string, args: Record<string, unknown>): string | undefined => checkCall(tool, args, [ws], rules)
+	for (const path of ['docs/../.secrets/api.env', `${ws}/docs/../.secrets/api.env`, '~/dd2/ws/docs/../.secrets/api.env', '$HOME/dd2/ws/docs/../.ssh/id_x']) {
+		assert.match(why('read', { file_path: path }) ?? '', /credential store/, `read ${path}`)
+		assert.match(why('read_image', { file_path: path }) ?? '', /credential store/, `read_image ${path}`)
+		assert.match(why('edit', { file_path: path, old_string: 'a', new_string: 'b' }) ?? '', /credential store/, `edit ${path}`)
+	}
+	assert.notEqual(why('grep', { pattern: 'K', path: 'docs/../.secrets' }), undefined, 'grep root')
+	assert.notEqual(why('glob', { pattern: 'docs/../.secrets/*.env' }), undefined, 'glob pattern')
+	assert.notEqual(why('working_directory', { path: 'docs/../.secrets' }), undefined, 'working_directory')
+	for (const command of ['cat docs/../.secrets/api.env', 'ls docs/../.ssh', 'cp docs/../.secrets/api.env /tmp/x']) {
+		assert.notEqual(why('bash', { command }), undefined, command)
+	}
+	// Controls: ordinary words with a ".." in them still pass.
+	for (const path of ['ok/../fine.txt', 'docs/../notes.txt', 'docs/../Documents/n.txt', 'nodir/../fine.txt']) assert.equal(why('read', { file_path: path }), undefined, path)
+	assert.equal(why('grep', { pattern: 'K', path: 'ok/..' }), undefined)
+	assert.equal(why('bash', { command: 'cat ok/../fine.txt' }), undefined)
+})

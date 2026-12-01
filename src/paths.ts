@@ -169,12 +169,57 @@ export function expandHome(path: string, home: string): string {
 	return match === null ? path : join(home, path.slice(match[0].length))
 }
 
-/** Every real location a path argument can mean: one for an absolute path, one per known working folder otherwise. */
+/** `expandHome` that keeps the rest of the spelling as written (`join` would collapse a `..`). */
+function expandHomeRaw(path: string, home: string): string {
+	const match = /^(?:~|\$HOME|\$\{HOME\})(?=\/|$)/.exec(path)
+	return match === null ? path : home + path.slice(match[0].length)
+}
+
+/** A path with a `..` segment: DSH leaves such a spelling as written and lets the kernel resolve it. */
+const HAS_PARENT_SEGMENT = /(?:^|\/)\.\.(?:\/|$)/
+
+/**
+ * Where the kernel opens a spelling that holds `..`: it follows each link first, so `link/..` is the folder above the
+ * link's target, not the folder that holds the link. This is how DSH's file tools find the file (`realpath` of the
+ * spelling, or of its nearest existing folder with the missing rest appended); `undefined` when the spelling cannot be
+ * placed (DSH refuses a `..` that crosses a folder that does not exist).
+ */
+function physicalKey(raw: string): string | undefined {
+	const missing: string[] = []
+	let head = raw
+	for (;;) {
+		try {
+			const real = realpathSync.native(head)
+			return missing.includes('..') ? undefined : fold(join(real, ...missing))
+		} catch {
+			const parent = dirname(head)
+			if (parent === head) return undefined
+			missing.unshift(basename(head))
+			head = parent
+		}
+	}
+}
+
+/**
+ * Every real location a path argument can mean: one for an absolute path, one per known working folder otherwise. A
+ * spelling with a `..` has two: the one with the `..` collapsed on paper (a shell that has not seen the links) and the
+ * one the kernel opens (links followed first). Both are checked, for reads as well as for writes.
+ */
 export function resolveCandidates(path: string, cwds: readonly string[], rules: GuardRules): string[] {
-	const expanded = expandHome(path.trim(), rules.home)
+	const trimmed = path.trim()
+	const expanded = expandHome(trimmed, rules.home)
 	if (expanded === '') return []
-	const absolute = isAbsolute(expanded) ? [resolve(expanded)] : cwds.map((cwd) => resolve(cwd, expanded))
-	return absolute.map((entry) => key(entry))
+	const spelled = expandHomeRaw(trimmed, rules.home)
+	const out = new Set<string>()
+	for (const cwd of isAbsolute(expanded) ? [''] : cwds) {
+		out.add(key(isAbsolute(expanded) ? expanded : resolve(cwd, expanded)))
+		const raw = isAbsolute(spelled) ? spelled : `${cwd}/${spelled}`
+		if (HAS_PARENT_SEGMENT.test(raw)) {
+			const physical = physicalKey(raw)
+			if (physical !== undefined) out.add(physical)
+		}
+	}
+	return [...out]
 }
 
 /**

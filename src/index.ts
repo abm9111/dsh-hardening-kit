@@ -306,8 +306,9 @@ export function checkCall(tool: string, rawArgs: unknown, cwds: readonly string[
 		const prefix = tool === 'glob' ? globPrefix(pattern) : undefined
 		if (prefix !== undefined) roots.push(prefix)
 		// A relative pattern's literal folders (`innocent/**`, `./innocent/*`) are searched too: resolve them under the root.
+		// Joined as written, not with `join`: a `..` after a link must reach the resolver as the kernel would see it.
 		const literal = /^[^*?[{]*\//.exec(pattern)?.[0]
-		if (prefix === undefined && literal !== undefined && !isAbsolute(literal)) roots.push(join(roots[0] ?? '.', literal))
+		if (prefix === undefined && literal !== undefined && !isAbsolute(literal)) roots.push(`${roots[0] ?? '.'}/${literal}`)
 		for (const root of roots) {
 			const why = adrift(root) ?? refuseSearchRoot(root, cwds, rules)
 			if (why !== undefined) return refusal(tool, root, why)
