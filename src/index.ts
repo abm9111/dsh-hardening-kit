@@ -14,6 +14,8 @@
  *   6. DSH's profile patch files and the kit's own folder are refused to writes and to commands that name them, so a
  *      session cannot switch the guard off or rewrite it for the next start (config `protectSelf`). Under
  *      `dsh-guarded --sandbox` the OS sandbox enforces the same, for every process.
+ *   7. Optional (config `downloadRoute`, off by default): a command that downloads a file or a repository straight to disk
+ *      is refused in every permission mode, with a message that names the scanned route to use instead (`download.ts`).
  *
  * Three enforcement layers, each fail closed, on three different DSH hooks, so one hook changing upstream does not
  * open the policy: `tools/pre-execute` (knows the working folder, can ask), the monotonic `tools.guard()`, and a
@@ -32,6 +34,7 @@ import { mkdirSync, renameSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { isAbsolute, resolve } from 'node:path'
+import { downloadRefusal, parseDownloadRoute, refuseDownload, type DownloadRoute } from './download.ts'
 import { DEFAULT_BLOCKED_HOSTS, installFetchGuard, type FetchHolder } from './fetch-guard.ts'
 import { fileURLToPath } from 'node:url'
 import { buildRules, canonical, expandHome, fold, globPrefix, refuseCommand, refuseCommandPaths, refuseFile, refuseSearchRoot, resolveCandidates, type GuardRules } from './paths.ts'
@@ -110,6 +113,8 @@ export interface GuardConfig extends UrlLimits {
 	readonly protectWrite: readonly string[]
 	/** Refuse every tool call that asks for wider sandbox permissions (`sandbox_permissions`), and `plugin_manager`, which asks for the widest on its own. */
 	readonly noEscalation: boolean
+	/** Refuse commands that download a file or a repository straight to disk, and name the scanned route instead (see download.ts). Absent: off. */
+	readonly downloadRoute: DownloadRoute | undefined
 }
 /** What `status.json` holds. */
 export interface GuardStatus {
@@ -129,6 +134,8 @@ export interface GuardStatus {
 	readonly protectWrite: number
 	/** Whether tool calls that ask for `sandbox_permissions` are refused. */
 	readonly noEscalation: boolean
+	/** Whether commands that download or clone straight to disk are refused (config `downloadRoute`). */
+	readonly downloadRoute: boolean
 	/** `srt` when `dsh-guarded --sandbox` started DSH under sandbox-runtime; `srt-open-loopback` with local binding on. */
 	sandbox: SandboxMode
 	failure?: string
@@ -146,7 +153,7 @@ export interface GuardHooks {
 
 const FETCH_MODES: readonly FetchAsk[] = ['off', 'data', 'query', 'always']
 const LAYERS: readonly Layer[] = ['pre', 'guard', 'execute']
-const KEYS = new Set(['guardTraces', 'extraRoots', 'allow', 'home', 'fetchAsk', 'maxUrlChars', 'maxQueryChars', 'maxOpaqueRun', 'onFailure', 'layers', 'armTimeoutMs', 'heartbeatMs', 'statusDir', 'fetchGuard', 'blockedHosts', 'redact', 'redactTimeoutMs', 'protectSelf', 'protectWrite', 'noEscalation'])
+const KEYS = new Set(['guardTraces', 'extraRoots', 'allow', 'home', 'fetchAsk', 'maxUrlChars', 'maxQueryChars', 'maxOpaqueRun', 'onFailure', 'layers', 'armTimeoutMs', 'heartbeatMs', 'statusDir', 'fetchGuard', 'blockedHosts', 'redact', 'redactTimeoutMs', 'protectSelf', 'protectWrite', 'noEscalation', 'downloadRoute'])
 
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -212,6 +219,7 @@ export function parseConfig(raw: unknown): GuardConfig {
 		protectSelf,
 		protectWrite: record['protectWrite'] === undefined ? [] : stringList(record['protectWrite'], 'protectWrite'),
 		noEscalation,
+		downloadRoute: parseDownloadRoute(record['downloadRoute']),
 	}
 }
 
@@ -242,7 +250,7 @@ function refusal(tool: string, what: string, why: string): string {
 }
 
 /** Settings beyond the protect list that decide a call: compiled protectWrite patterns, and noEscalation. */
-export interface CallPolicy { readonly protectWrite?: readonly RegExp[]; readonly noEscalation?: boolean }
+export interface CallPolicy { readonly protectWrite?: readonly RegExp[]; readonly noEscalation?: boolean; readonly downloadRoute?: DownloadRoute | undefined }
 
 /**
  * Why a tool call is refused, or `undefined` when this guard has no objection.
@@ -349,6 +357,10 @@ export function checkCall(tool: string, rawArgs: unknown, cwds: readonly string[
 			if (hit !== undefined) return refusal(tool, hit, 'a credential store or agent transcript')
 			const why = command === undefined ? undefined : refuseCommandPaths(command, commandCwds, rules)
 			if (command !== undefined && why !== undefined) return refusal(tool, command.length > 120 ? `${command.slice(0, 117)}...` : command, `a command with a path that leads to ${why}`)
+			// Opt-in: a download or a clone straight to disk goes through the scanned route (see download.ts).
+			const route = policy.downloadRoute
+			const download = command === undefined || route === undefined ? undefined : refuseDownload(command, route, rules, commandCwds)
+			if (download !== undefined && route !== undefined) return downloadRefusal(tool, download, route)
 		}
 		const why = workdir === undefined ? undefined : refuseFile(workdir, known, rules)
 		if (workdir !== undefined && why !== undefined) return refusal(tool, workdir, why)
@@ -385,14 +397,14 @@ export function sandboxMode(value: string | undefined): SandboxMode {
 export function apply(ctx: GuardContext, raw?: unknown, hooks: GuardHooks = {}): void {
 	const config = parseConfig(raw)
 	// Compiled before anything is mounted, like parseConfig: a bad pattern throws, so DSH reports the row as not activated.
-	const policy: CallPolicy = { protectWrite: compileProtectWrite(config.protectWrite, config.home), noEscalation: config.noEscalation }
+	const policy: CallPolicy = { protectWrite: compileProtectWrite(config.protectWrite, config.home), noEscalation: config.noEscalation, downloadRoute: config.downloadRoute }
 	const rules = buildRules({ home: config.home, guardTraces: config.guardTraces, extraRoots: config.extraRoots, allow: config.allow })
 	// The status folder too: harden-check trusts status.json, so a session must not be able to forge it (Grok review, v0.1.0).
 	const protect = config.protectSelf ? [...protectedPaths(process.env['DSH_HOME'] ?? join(config.home, '.dsh'), fileURLToPath(new URL('..', import.meta.url))), canonical(config.statusDir)] : []
 	const status: GuardStatus = {
 		name, version: VERSION, pid: process.pid, startedAt: new Date().toISOString(), updatedAt: new Date().toISOString(), state: 'starting',
 		layers: [], selfTest: 'pending', degraded: [], fetchGuard: 'off', redaction: 'off', redactRules: 0,
-		protectWrite: config.protectWrite.length, noEscalation: config.noEscalation,
+		protectWrite: config.protectWrite.length, noEscalation: config.noEscalation, downloadRoute: config.downloadRoute !== undefined,
 		sandbox: sandboxMode(process.env['DSH_HARDENING_SANDBOX']),
 		counts: { pre: 0, guard: 0, execute: 0, refused: 0, asked: 0, redacted: 0, withheld: 0 },
 	}
@@ -644,6 +656,6 @@ export function apply(ctx: GuardContext, raw?: unknown, hooks: GuardHooks = {}):
 		holder[slot] = mine
 		const beat = setInterval(() => { if (holder[slot] === mine) writeStatus(); else clearInterval(beat) }, config.heartbeatMs)
 		beat.unref()
-		console.error(`dsh-hardening-kit: active (${rules.subpaths.length} folders, ${rules.files.length} files, traces ${config.guardTraces ? 'on' : 'off'}, web_fetch ask "${config.fetchAsk}", layers ${up.join('+')}, self-test ${status.selfTest}, fetch guard ${status.fetchGuard}, redaction ${status.redaction}, sandbox ${status.sandbox}, self-protection ${protect.length > 0 ? 'on' : 'off'})`)
+		console.error(`dsh-hardening-kit: active (${rules.subpaths.length} folders, ${rules.files.length} files, traces ${config.guardTraces ? 'on' : 'off'}, web_fetch ask "${config.fetchAsk}", layers ${up.join('+')}, self-test ${status.selfTest}, fetch guard ${status.fetchGuard}, redaction ${status.redaction}, sandbox ${status.sandbox}, self-protection ${protect.length > 0 ? 'on' : 'off'}, download route ${config.downloadRoute === undefined ? 'off' : 'on'})`)
 	})
 }

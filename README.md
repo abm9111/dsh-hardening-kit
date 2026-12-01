@@ -78,6 +78,9 @@ planted key; with it, the same script is refused three ways and an ordinary read
    `cordis.patch.yml`, which decide what plugins load), and commands that name them, so a session cannot switch the
    guard off or rewrite it for the next start. DSH rewrites each profile's `cordis.yml` itself, so that stays writable.
    `protectWrite` (see Config) extends the file-tool half of this refusal to the path patterns you list.
+7. Optional, off unless `downloadRoute` is set (see "Download route" below): refuses a command that downloads a file
+   or clones a repository straight to disk, in every permission mode, and says which route to use instead. A text
+   tripwire, not a network control.
 
 Rules 1 to 3 are enforced on three DSH hooks, each fail closed and each proven alone against a real DSH: a prepended
 `tools/pre-execute` listener (it can ask), the monotonic `tools.guard()`, and a `tools/execute` wrapper that checks
@@ -103,7 +106,7 @@ A plugin that silently fails to load protects nothing, and DSH ships several pre
 
 Hard failures exit with code 78 (`onFailure: exit`, the default). The running plugin writes a heartbeat to
 `<DSH home>/hardening-kit/status.json` (state, layers, self-test, degraded, counts, the number of `protectWrite`
-patterns, `noEscalation`).
+patterns, `noEscalation`, whether `downloadRoute` is on).
 
 ## OS sandbox (optional, recommended)
 
@@ -251,6 +254,16 @@ home); each became a unit test and a rule-2 check. A model run is a sample, not 
 - `noEscalation` refuses a tool call that carries `sandbox_permissions`, and DSH's `plugin_manager` tool by name (it
   asks for the widest sandbox without that field, and can switch plugins, this guard among them, off). It does not
   change DSH's own approval dialog.
+- `downloadRoute` reads command text, so it is a tripwire and not a network control: Full access runs commands unconfined,
+  and a command that is built at run time (`$(printf 'cu%s' rl)`, a variable the text never sets), a script's own text
+  (`bash install.sh`, `python3 fetch.py`), a command that is only piped into a shell (`echo '...' | sh`, `cat f | sh`),
+  another machine's shell (`ssh host curl ...`, `find -exec curl ...`), an alias or a tool the list does not name
+  (`aws s3 cp`, `docker pull`, `yt-dlp`, `huggingface-cli`, `ftp`, `nc`, `/dev/tcp`), a PowerShell cmdlet in `pwsh`,
+  `run_code`, a `web_fetch` whose result a file tool then writes, a package index or registry on another host
+  (`pip install --index-url https://other.example/simple name`), and a command typed into a terminal in several
+  `terminal_send` calls (each call is read alone) are not seen. Only the first 64 KiB of a command is read. The
+  one-liner tripwire trips on the word and not on the call (`urllib.parse` counts as `urllib`). Pair it with something
+  that enforces: the sandbox runner for commands, and the route you name for the files.
 - A path is resolved when the guard checks the call, and DSH opens it a moment later (the execute layer checks again
   just before the tool body). A command running in the background can swap a link in between, so the file DSH opens
   may not be the one that was checked: a time-of-check race. Only an OS sandbox that denies the path closes it.
@@ -273,6 +286,7 @@ home); each became a unit test and a rule-2 check. A model run is a sample, not 
 | `protectSelf` | `true` | Refuse writes to the kit's folder and DSH's profile patches; switch off only to develop the kit inside DSH |
 | `protectWrite` | `[]` | Path patterns (`**`, `*`, `?`; absolute or `~/`) that the file tools `write`, `edit` and `str_replace_editor` may never write (`str_replace_editor`'s `view` is a read), matched the way the default macOS volume compares names (letter case, precomposed and decomposed accents, and compatibility letters are folded). Use it for files that decide what later sessions load: instruction files, skills, agent settings (`~/code/**/AGENTS.md`). Commands are not covered (see Limits): pair it with a sandbox runner that denies the same paths |
 | `noEscalation` | `false` | Refuse every tool call that carries `sandbox_permissions` (a request for a wider sandbox for that one call) and the `plugin_manager` tool, so the model cannot ask for one. DSH's own approval dialog is not changed |
+| `downloadRoute` | absent (off) | `{ message, commands }`. Refuse commands that download a file or clone a repository straight to disk, in every permission mode. `message` (required) is shown in every refusal: what to do instead. `commands` (optional) is the list of tools to read, from `curl wget git gh pip npm aria2c axel svn hg scp rsync sftp python node ruby perl`; default all. A text tripwire, not a network control: see "Download route" and Limits |
 
 An unknown key, a wrong type, or a `protectWrite` pattern that is not a normal absolute or `~/` path stops the mount.
 
@@ -304,6 +318,55 @@ ordinary file, which must land, and, when `noEscalation` is on, makes a `bash` c
 `sandbox_permissions`, which must be refused. It does not write to each of your own patterns. The check reports WARN,
 not PASS, when `noEscalation` is on and the headless profile has no `bash` tool: the escalation refusal was not tested.
 It reads the row's `protectWrite` as a block list (`- pattern` lines); a flow-style `[..]` list is read as empty.
+
+## Download route (optional)
+
+Full access runs commands unconfined, so nothing stops `curl -o` there. If you have a route that scans what comes in
+(a download tool that fetches, scans and then releases a file), set `downloadRoute` and every command that would put a
+download on disk by another way is refused, in every permission mode, with your message:
+
+    config:
+      downloadRoute:
+        message: 'fetch it with your scanned download tool: `scan-fetch get <url>`'   # shown in every refusal
+        # commands: [curl, wget, git]                                                  # optional: read only these tools
+
+The refusal names the tool it found, repeats your message and says that the owner can run the command outside DSH.
+With the key absent nothing changes: the rule is off, and a config with an unknown sub-key, no `message`, an empty
+`commands` list or a name that is not on the list stops the mount like any other bad key.
+
+What it refuses, by the tool the command runs (read as rule 2 reads a command: quotes, escapes, variables, `$(...)`,
+`bash -c`, `eval`, here-documents a shell reads, and the prefixes `env`, `command`, `exec`, `nohup`, `time`, `sudo`,
+`xargs` and the like, so `\curl`, `/usr/bin/curl`, `CURL`, `C=curl; $C` and `$(which curl)` read as `curl`):
+
+- `curl` with `-o`, `-O`, `--output`, `--remote-name` or a redirect (`>`, `>>`, `&>`) into a file; `wget` unless it writes
+  to standard output (`-O -`) or only checks (`--spider`); either one piped into a shell or an interpreter that reads
+  its program from the pipe (`| sh`, `| sudo bash`, `| python3`), into `tar x`, `tee file` or `dd of=`, or into any
+  command whose output goes to a file (`| jq . > out.json`); either one whose output supplies a program
+  (`bash -c "$(curl ...)"`, `eval "$(wget -qO- ...)"`, `source <(curl ...)`); `curl -K`/`--config` (its options come from a
+  file this rule cannot read); and any `curl` or `wget` to `github.com`, `gist.github.com`, `codeload.github.com` or a
+  `githubusercontent.com` host, or to a tarball, zipball or release-asset path on `api.github.com`, whatever it does with
+  the output (a `curl -I`/`--head` to them stays allowed; the rest of `api.github.com` is JSON and stays allowed).
+- `git clone` of anything but a place on this machine (a local clone that also takes submodules, `--recurse-submodules`, is
+  refused: they come from their own URLs), `git fetch` and `git pull` (they download from a remote, named or
+  not, unless the source given is a local path), `git submodule update`, `git submodule add` of a remote, `git remote
+  update` and `git archive --remote`; `gh repo clone`, `gh gist clone`, `gh repo fork --clone`, `gh release download`,
+  `gh run download` and a `gh api` call for a tarball, a zipball, a release asset or raw file content.
+- `pip download`, `pip install` (also `python -m pip` and `uv pip`) of a URL or a version-control spec, `npm pack` and
+  `npm install` of a URL, a git spec or `owner/repo`; `aria2c`, `axel` and `sftp` (unless asked only for help or the
+  version); `svn checkout`/`co`/`export`, `hg clone`/`pull`; `scp` and `rsync` with a remote source (`host:path`,
+  `user@host:path`, `rsync://`).
+- `python -c`, `node -e`, `ruby -e` and `perl -e` (also a program read from standard input) whose text contains
+  `urlopen`, `urllib`, `requests.get`, `fetch(`, `http.get`/`https.get`/`.request(`, `Net::HTTP` or `LWP`.
+
+What stays allowed: read-only metadata (`gh api` JSON, `gh release list`/`view`, `git ls-remote`, `curl -I`/`--head`,
+`wget --spider`, `--version`, `--help`), `curl` and `wget` whose output goes to a pipe, to the terminal or to `/dev/null`
+(`curl -s url | jq .`), `pip install name` and `npm install name` from the registry (the route cannot tell a package from
+a download), a clone or fetch from a path on this machine, `git` without a remote (`status`, `log`, `commit`, `push`, ...),
+an upload (`scp file host:`), and text that only mentions a tool: `grep "git clone" README.md`, `echo curl -o`, a
+commit message, a comment, and a here-document that writes a README (`cat <<EOF > README.md`) are not commands.
+
+Not caught, because the text never says it: see the Download route item under Limits. The unit tests state each caught
+and each missed spelling one by one (`tests/download.test.ts`), so a change to either shows up as a red test and a README edit.
 
 ## Related projects
 
