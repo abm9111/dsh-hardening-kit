@@ -13,7 +13,8 @@ Fail-closed hardening for [DeepSeek Harness](https://github.com/deepseek-ai/deep
 - **`examples/privacy.patch.yml`**, profile rows that turn DSH's uploads and telemetry off and start new sessions in
   `workspace-write`.
 
-Status: v0.2.0, tested on DSH 0.2.1-rc.5 and 0.2.2-rc.5 (macOS, Linux). Not published to npm; install from a checkout.
+Status: v0.2.0. Its real-DSH run was made on DSH 0.2.1-rc.5 only (macOS; 2 of 15 tests skipped, see Tested with); v0.1.4
+was tested on 0.2.1-rc.5 and 0.2.2-rc.5 (macOS, Linux). Not published to npm; install from a checkout.
 
 ## Why
 
@@ -158,13 +159,20 @@ To run DSH web as a macOS LaunchAgent under the launcher, see `examples/macos-la
 ## Tested with
 
 The real-DSH suite (`npm run test:integration`: planted key, each layer alone, launcher refusals, fetch guard,
-redaction, OS sandbox) on Node 26, sandbox-runtime 0.0.83:
+redaction, OS sandbox):
 
-| DSH | macOS 27 (arm64) | Linux, Debian 12 (arm64, bubblewrap 0.8) |
-|---|---|---|
-| 0.2.1-rc.5 | 15/15 | not run |
-| 0.2.2-rc.5 (latest, next) | 15/15 | 15/15 |
-| 0.2.3-alpha.3 (alpha) | not run | not run |
+| Kit | DSH | macOS 27 (arm64) | Linux, Debian 12 (arm64, bubblewrap 0.8) |
+|---|---|---|---|
+| 0.2.0 | 0.2.1-rc.5 | 13 passed, 0 failed, 2 skipped (the two OS-sandbox tests: `SRT_BIN` was not set) | not run |
+| 0.2.0 | 0.2.2-rc.5 (latest, next) | not run | not run |
+| 0.1.4 (earlier) | 0.2.1-rc.5 | 15/15 | not run |
+| 0.1.4 (earlier) | 0.2.2-rc.5 (latest, next) | 15/15 | 15/15 |
+| 0.1.4 (earlier) | 0.2.3-alpha.3 (alpha) | not run | not run |
+
+The 0.1.4 rows ran on Node 26 with sandbox-runtime 0.0.83; the 0.2.0 row ran without sandbox-runtime, so the OS
+sandbox was not exercised on 0.2.0. The suite has no scenario for `protectWrite` or `noEscalation`. On 0.2.0 they were
+shown on a real DSH only by a live canary on DSH 0.2.1-rc.5 with `noEscalation` on: it reported ok (protected writes
+refused with the files unchanged, an ordinary write allowed, a `sandbox_permissions` request refused).
 
 DSH 0.2.2 renamed the registry call the self-test uses (`guardReason` became `checkGuards`); the kit uses whichever
 the running DSH has. `.github/workflows/upstream.yml` runs the same suite daily on every DSH channel; a new DSH that
@@ -259,6 +267,7 @@ model writes to `AGENTS.md` and to one in a subfolder, which must both be refuse
 ordinary file, which must land, and, when `noEscalation` is on, makes a `bash` call that carries
 `sandbox_permissions`, which must be refused. It does not write to each of your own patterns. The check reports WARN,
 not PASS, when `noEscalation` is on and the headless profile has no `bash` tool: the escalation refusal was not tested.
+It reads the row's `protectWrite` as a block list (`- pattern` lines); a flow-style `[..]` list is read as empty.
 
 ## Related projects
 
