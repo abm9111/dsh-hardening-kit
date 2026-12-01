@@ -36,6 +36,7 @@ import { DEFAULT_BLOCKED_HOSTS, installFetchGuard, type FetchHolder } from './fe
 import { fileURLToPath } from 'node:url'
 import { buildRules, canonical, expandHome, globPrefix, refuseCommand, refuseCommandPaths, refuseFile, refuseSearchRoot, resolveCandidates, type GuardRules } from './paths.ts'
 import { MARKER_PREFIX, type GitleaksRule } from './redact.ts'
+import { compileProtectWrite, matchesAny } from './protect-write.ts'
 import { Redactor } from './redactor.ts'
 import { isProtected, namedInCommand, protectedPaths } from './sandbox.ts'
 import { DEFAULT_LIMITS, fetchNeedsApproval, type FetchAsk, type UrlLimits } from './url.ts'
@@ -105,6 +106,8 @@ export interface GuardConfig extends UrlLimits {
 	readonly redactTimeoutMs: number
 	/** Refuse writes to DSH's profile patches and the kit's own folder (default on; switch off only to develop the kit in DSH). */
 	readonly protectSelf: boolean
+	/** Path patterns DSH's file tools may never write (see protect-write.ts). */
+	readonly protectWrite: readonly string[]
 }
 /** What `status.json` holds. */
 export interface GuardStatus {
@@ -137,7 +140,7 @@ export interface GuardHooks {
 
 const FETCH_MODES: readonly FetchAsk[] = ['off', 'data', 'query', 'always']
 const LAYERS: readonly Layer[] = ['pre', 'guard', 'execute']
-const KEYS = new Set(['guardTraces', 'extraRoots', 'allow', 'home', 'fetchAsk', 'maxUrlChars', 'maxQueryChars', 'maxOpaqueRun', 'onFailure', 'layers', 'armTimeoutMs', 'heartbeatMs', 'statusDir', 'fetchGuard', 'blockedHosts', 'redact', 'redactTimeoutMs', 'protectSelf'])
+const KEYS = new Set(['guardTraces', 'extraRoots', 'allow', 'home', 'fetchAsk', 'maxUrlChars', 'maxQueryChars', 'maxOpaqueRun', 'onFailure', 'layers', 'armTimeoutMs', 'heartbeatMs', 'statusDir', 'fetchGuard', 'blockedHosts', 'redact', 'redactTimeoutMs', 'protectSelf', 'protectWrite'])
 
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -197,6 +200,7 @@ export function parseConfig(raw: unknown): GuardConfig {
 		redact,
 		redactTimeoutMs: positiveInt(record['redactTimeoutMs'], 'redactTimeoutMs', 5_000),
 		protectSelf,
+		protectWrite: record['protectWrite'] === undefined ? [] : stringList(record['protectWrite'], 'protectWrite'),
 	}
 }
 
@@ -226,12 +230,16 @@ function refusal(tool: string, what: string, why: string): string {
 	return `dsh-hardening-kit: "${tool}" refused: ${what} is ${why}. The model and its tools do not read credential stores, agent transcripts or values files; if the task needs a key, ask the user to supply it to the command's environment.`
 }
 
+/** Settings beyond the protect list that decide a call: compiled protectWrite patterns, and noEscalation. */
+export interface CallPolicy { readonly protectWrite?: readonly RegExp[]; readonly noEscalation?: boolean }
+
 /**
  * Why a tool call is refused, or `undefined` when this guard has no objection.
  * @param cwds - working folders a relative path may resolve against (the session's own when known).
  * @param protect - folders no write may touch: DSH's profiles and the kit's own folder.
+ * @param policy - the owner's compiled `protectWrite` patterns (and `noEscalation`); none by default.
  */
-export function checkCall(tool: string, rawArgs: unknown, cwds: readonly string[], rules: GuardRules, protect: readonly string[] = []): string | undefined {
+export function checkCall(tool: string, rawArgs: unknown, cwds: readonly string[], rules: GuardRules, protect: readonly string[] = [], policy: CallPolicy = {}): string | undefined {
 	// A tool's arguments arrive as an object; a JSON string (the wire shape) is read as one. Anything else carries no
 	// readable path, so a tool that takes paths, commands or URLs is refused rather than passed (Grok review, v0.1.0).
 	let parsed: unknown = rawArgs
@@ -247,6 +255,15 @@ export function checkCall(tool: string, rawArgs: unknown, cwds: readonly string[
 			// Candidates are lower-cased canonical keys (APFS folds case); isProtected compares lower-cased too.
 			const hit = resolveCandidates(path, cwds, rules).find((candidate) => isProtected(candidate, protect))
 			if (hit !== undefined) return `dsh-hardening-kit: "${tool}" refused: ${path} is a file this guard protects (a DSH profile patch, or the guard itself). A session must not change the guard or the profile it runs under; ask the user to make that change.`
+		}
+	}
+	const patterns = policy.protectWrite ?? []
+	if (patterns.length > 0 && WRITE_TOOLS.has(tool)) {
+		for (const field of ['file_path', 'path']) {
+			const path = text(args, field)
+			if (path === undefined) continue
+			const hit = resolveCandidates(path, cwds, rules).find((candidate) => matchesAny(candidate, patterns))
+			if (hit !== undefined) return `dsh-hardening-kit: "${tool}" refused: ${path} matches the owner's protectWrite list (files that decide what later sessions load or run). Write your work elsewhere, or ask the user to change this file.`
 		}
 	}
 	if (protect.length > 0 && COMMAND_FIELDS[tool] !== undefined) {
@@ -340,6 +357,8 @@ export function sandboxMode(value: string | undefined): SandboxMode {
 /** Mount the guard. Throws on bad config, so DSH reports the row as not activated instead of running it weakened. */
 export function apply(ctx: GuardContext, raw?: unknown, hooks: GuardHooks = {}): void {
 	const config = parseConfig(raw)
+	// Compiled before anything is mounted, like parseConfig: a bad pattern throws, so DSH reports the row as not activated.
+	const policy: CallPolicy = { protectWrite: compileProtectWrite(config.protectWrite, config.home) }
 	const rules = buildRules({ home: config.home, guardTraces: config.guardTraces, extraRoots: config.extraRoots, allow: config.allow })
 	// The status folder too: harden-check trusts status.json, so a session must not be able to forge it (Grok review, v0.1.0).
 	const protect = config.protectSelf ? [...protectedPaths(process.env['DSH_HOME'] ?? join(config.home, '.dsh'), fileURLToPath(new URL('..', import.meta.url))), canonical(config.statusDir)] : []
@@ -436,7 +455,7 @@ export function apply(ctx: GuardContext, raw?: unknown, hooks: GuardHooks = {}):
 							seen.add(cwd)
 							cwds = [cwd]
 						}
-						const reason = checkCall(exec.name, exec.arguments, cwds, rules, protect)
+						const reason = checkCall(exec.name, exec.arguments, cwds, rules, protect, policy)
 						if (reason !== undefined) return { kind: 'deny', reason: refused(reason) }
 					} catch (error) {
 						return { kind: 'deny', reason: refused(`dsh-hardening-kit: check failed, "${exec.name}" refused (${message(error)})`) }
@@ -463,7 +482,7 @@ export function apply(ctx: GuardContext, raw?: unknown, hooks: GuardHooks = {}):
 			status.counts.guard++
 			remember(passedGuard, callId(exec))
 			try {
-				const reason = checkCall(exec.name, exec.arguments, foldersOf(exec), rules, protect)
+				const reason = checkCall(exec.name, exec.arguments, foldersOf(exec), rules, protect, policy)
 				return reason === undefined ? undefined : refused(reason)
 			} catch (error) {
 				return refused(`dsh-hardening-kit: check failed, "${exec.name}" refused (${message(error)})`)
@@ -484,7 +503,7 @@ export function apply(ctx: GuardContext, raw?: unknown, hooks: GuardHooks = {}):
 					status.counts.execute++
 					let reason: string | undefined
 					try {
-						reason = checkCall(exec.name, exec.arguments, foldersOf(exec), rules, protect)
+						reason = checkCall(exec.name, exec.arguments, foldersOf(exec), rules, protect, policy)
 						const id = callId(exec)
 						// Approval is matched by call id. A data-carrying fetch without one cannot be shown to have been approved.
 						if (id === undefined && reason === undefined && exec.name === 'web_fetch') {

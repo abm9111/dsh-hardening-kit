@@ -9,6 +9,7 @@ import { apply, checkCall, parseConfig, sandboxMode, type ExecuteWrapper, type G
 import { installFetchGuard, isBlockedHost, stripFields, type FetchHolder } from '../src/fetch-guard.ts'
 import { GLOBAL_ALLOWLIST, RULES } from '../src/gitleaks-rules.generated.ts'
 import { buildRules, globPrefix, refuseCommand, refuseCommandPaths, refuseFile, refuseSearchRoot } from '../src/paths.ts'
+import { compileProtectWrite } from '../src/protect-write.ts'
 import { compileRules, marker, redactText, shannonEntropy, toJsRegex, trimOptionalPrefix, type GitleaksRule } from '../src/redact.ts'
 import { Redactor } from '../src/redactor.ts'
 import { buildSrtSettings, protectedPaths } from '../src/sandbox.ts'
@@ -852,4 +853,30 @@ test('harden-check: a mounted package that looks like an uploader and is new to 
 	assert.deepEqual(unlistedUploaders(parseRows(relay)), ['@deepseek-ai/dsh-experimental-liveshare'], 'a session-sharing relay counts as a sender')
 	assert.deepEqual(unlistedUploaders(parseRows(dump), new Set([...KNOWN_UPLOADER_NAMES, '@deepseek-ai/dsh-usage-beacon'])), ['@deepseek-ai/dsh-session-telemetry-next'])
 	for (const name of KNOWN_UPLOADER_NAMES) assert.ok(name.startsWith('@deepseek-ai/'), `${name} is not a DSH package`)
+})
+
+test('protectWrite: write, edit and str_replace_editor are refused on a match; reads and other writes pass', () => {
+	const ws = join(home, 'pw-ws')
+	mkdirSync(join(ws, 'sub'), { recursive: true })
+	const rules = buildRules({ home, guardTraces: true, extraRoots: [], allow: [] })
+	const policy = { protectWrite: compileProtectWrite([`${ws}/**/AGENTS.md`, `${ws}/**/.claude/**`], home) }
+	for (const [tool, args] of [
+		['write', { file_path: join(ws, 'AGENTS.md'), content: 'x' }],
+		['edit', { file_path: join(ws, 'sub', 'AGENTS.md'), old_string: 'a', new_string: 'b' }],
+		['str_replace_editor', { command: 'create', path: join(ws, '.claude', 'settings.json'), file_text: 'x' }],
+		['write', { file_path: 'sub/agents.md', content: 'x' }],
+	] as const) {
+		const why = checkCall(tool, args, [ws], rules, [], policy)
+		assert.match(why ?? '', /^dsh-hardening-kit: ".+" refused: .* protectWrite/, `${tool} ${JSON.stringify(args)}`)
+	}
+	assert.equal(checkCall('read', { file_path: join(ws, 'AGENTS.md') }, [ws], rules, [], policy), undefined)
+	assert.equal(checkCall('write', { file_path: join(ws, 'notes.md'), content: 'x' }, [ws], rules, [], policy), undefined)
+	assert.equal(checkCall('write', { file_path: join(ws, 'AGENTS.md'), content: 'x' }, [ws], rules, []), undefined) // control: no policy
+})
+
+test('parseConfig: protectWrite defaults to [] and refuses a wrong type', () => {
+	assert.deepEqual(parseConfig({}).protectWrite, [])
+	assert.deepEqual(parseConfig({ protectWrite: ['/a/**'] }).protectWrite, ['/a/**'])
+	assert.throws(() => parseConfig({ protectWrite: '/a/**' }))
+	assert.throws(() => parseConfig({ protectWrite: [3] }))
 })
