@@ -114,10 +114,12 @@ export function canonical(path: string): string {
  * The one comparison form of a path or a name. The default macOS volume treats names that differ in letter case, in
  * normalisation (NFC and NFD spellings) or in compatibility letters (`\u017f` is `s`, `\u00df` is `ss`) as one name, and
  * `toLowerCase()` alone sees none of the last two. Every path compared in this kit, on the rule side and on the call
- * side, goes through here, so each spelling meets the rule its plain spelling meets.
+ * side, goes through here, so each spelling meets the rule its plain spelling meets. Folding twice gives what folding
+ * once gives: the capital sharp s (`\u1e9e`) is lower-cased to `\u00df` first, so the upper-casing step turns it into
+ * `SS` and not into itself.
  */
 export function fold(text: string): string {
-	return text.normalize('NFD').toUpperCase().toLowerCase()
+	return text.normalize('NFD').toLowerCase().toUpperCase().toLowerCase()
 }
 
 /** Comparison key of a canonical path: the real location, folded. */

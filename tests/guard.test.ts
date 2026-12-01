@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join, relative } from 'node:path'
+import { dirname, join, relative } from 'node:path'
 import { after, test } from 'node:test'
 import { readFileSync } from 'node:fs'
 import { setTimeout as sleep } from 'node:timers/promises'
@@ -1007,6 +1007,51 @@ test('fold: protectWrite matches a pattern under every spelling the volume treat
 	assert.match(checkCall('edit', { file_path: join(ws, `AGENT${LONG_S}.md`), old_string: 'a', new_string: 'b' }, [ws], rules, [], policy) ?? '', /protectWrite/)
 	assert.match(checkCall('str_replace_editor', { command: 'create', path: join(ws, `${LONG_S}kills`, 'n.md'), file_text: 'x' }, [ws], rules, [], policy) ?? '', /protectWrite/)
 	for (const name of ['AGENTS.md.txt', 'xskills/a', 'notes.md', 'cafe-x/a', `${LONG_S}kill/a`]) assert.equal(verdict(join(ws, name)), undefined, name)
+})
+
+// A second fold must change nothing: a name that is folded once on one side and twice on the other would meet a rule on
+// one side only. U+1E9E (capital sharp s) used to fold to `\u{df}`, which a second fold turned into `ss`.
+const CAPITAL_SHARP_S = '\u{1e9e}'
+
+test('fold: folding twice gives the same result as folding once, for letters that change under case mapping', async () => {
+	const { fold } = await import('../src/paths.ts')
+	const samples = [CAPITAL_SHARP_S, SHARP_S, LONG_S, '\u{fb01}', '\u{fb06}', '\u{149}', '\u{130}', '\u{131}', '\u{212a}', E_NFD, E_NFC, `Stra${CAPITAL_SHARP_S}e`, `.pa${CAPITAL_SHARP_S}word-store`, 'x\u{130}y', '\u{1f0}', '\u{390}']
+	for (const sample of samples) assert.equal(fold(fold(sample)), fold(sample), JSON.stringify(sample))
+	// The capital and the small sharp s are the same name as `ss`, which is how the volume reads them.
+	assert.equal(fold(CAPITAL_SHARP_S), 'ss')
+	assert.equal(fold(`Stra${CAPITAL_SHARP_S}e`), fold(`Stra${SHARP_S}e`))
+	assert.equal(fold(`Stra${CAPITAL_SHARP_S}e`), 'strasse')
+})
+
+test('fold: a store whose name holds ss is refused when the name is spelled with the capital sharp s', () => {
+	for (const rel of [`.pa${CAPITAL_SHARP_S}word-store/x.gpg`, `.pa${SHARP_S}word-store/x.gpg`, `.zsh_se${CAPITAL_SHARP_S}ions/s`, `.dsh/se${CAPITAL_SHARP_S}ions/a`, `Library/Application Support/Proton Pa${CAPITAL_SHARP_S}/db`, `.pa${LONG_S}${LONG_S}word-store/x.gpg`]) {
+		const path = join(home, rel)
+		assert.match(checkCall('read', { file_path: path }, [work], rules) ?? '', /credential store/, `read ${rel}`)
+		assert.match(checkCall('edit', { file_path: path, old_string: 'a', new_string: 'b' }, [work], rules) ?? '', /credential store/, `edit ${rel}`)
+		assert.notEqual(checkCall('grep', { pattern: 'K', path: dirname(path) }, [work], rules), undefined, `grep ${rel}`)
+	}
+	assert.notEqual(checkCall('bash', { command: `cat ~/.pa${CAPITAL_SHARP_S}word-store/x.gpg` }, [work], rules), undefined, 'command text')
+	// A home folder whose own name holds ss, spelled with the capital sharp s, still leads to the same stores.
+	const jessica = join(home, 'Users', 'jessica')
+	mkdirSync(join(jessica, '.ssh'), { recursive: true })
+	const jessicaRules = buildRules({ home: jessica })
+	for (const spelled of [`je${CAPITAL_SHARP_S}ica`, `je${SHARP_S}ica`, 'jessica', 'JESSICA']) {
+		assert.match(checkCall('read', { file_path: join(home, 'Users', spelled, '.ssh', 'id_x') }, [join(jessica, 'ws')], jessicaRules) ?? '', /credential store/, spelled)
+	}
+	// Controls: look-alikes stay readable.
+	for (const rel of [`.pa${CAPITAL_SHARP_S}word-store-old/x`, `x.pa${CAPITAL_SHARP_S}word-store/x`, `.zsh_se${CAPITAL_SHARP_S}ion/s`]) {
+		assert.equal(checkCall('read', { file_path: join(home, rel) }, [work], rules), undefined, rel)
+	}
+	// protectWrite names with ss meet the capital sharp s too, whichever side holds it.
+	const ws = join(home, 'ss-ws')
+	mkdirSync(join(ws, 'classes'), { recursive: true })
+	for (const pattern of [`${ws}/classes/**`, `${ws}/cla${CAPITAL_SHARP_S}es/**`, `${ws}/cla${SHARP_S}es/**`]) {
+		const policy = { protectWrite: compileProtectWrite([pattern], home) }
+		for (const rel of ['classes/AGENTS.md', `cla${CAPITAL_SHARP_S}es/AGENTS.md`, `cla${SHARP_S}es/AGENTS.md`, 'CLASSES/x']) {
+			assert.match(checkCall('write', { file_path: join(ws, rel), content: 'x' }, [ws], rules, [], policy) ?? '', /protectWrite/, `${pattern} <- ${rel}`)
+		}
+		assert.equal(checkCall('write', { file_path: join(ws, 'classes-old', 'a.md'), content: 'x' }, [ws], rules, [], policy), undefined, `control ${pattern}`)
+	}
 })
 
 // DSH hands a path that holds `..` to the kernel unchanged, and the kernel follows a link before it applies `..`:
