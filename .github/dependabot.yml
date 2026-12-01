@@ -1,13 +1,18 @@
 # Weekly update PRs. Every PR runs the upstream workflow (real DSH on three channels, macOS and Linux) before merge.
+# cooldown: a version is proposed only once it is 7 days old, the same age a 7-day npm min-release-age demands, so a
+# merged bump can always be installed where that rule applies. Security updates are not held back by it.
 version: 2
 updates:
   - package-ecosystem: npm
     directory: /
     schedule: { interval: weekly }
+    cooldown: { default-days: 7 }
     open-pull-requests-limit: 5
   - package-ecosystem: npm
     directory: /ci/srt
     schedule: { interval: weekly }
+    cooldown: { default-days: 7 }
   - package-ecosystem: github-actions
     directory: /
     schedule: { interval: weekly }
+    cooldown: { default-days: 7 }

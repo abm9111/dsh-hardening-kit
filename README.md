@@ -268,7 +268,7 @@ The integration suite starts a fake OpenAI-compatible server on loopback, a real
 scripted model that asks for a planted key. Nothing leaves the machine and your real home is not touched.
 
 Updates: Dependabot opens weekly PRs for the npm dependencies, the CI copy of sandbox-runtime (`ci/srt`) and the
-pinned GitHub Actions; each PR runs the real-DSH suite. When `gitleaks-rules` goes red, regenerate with
+pinned GitHub Actions, for versions at least 7 days old (security updates excepted); each PR runs the real-DSH suite. When `gitleaks-rules` goes red, regenerate with
 `python3 -I scripts/gen-gitleaks-rules.py <gitleaks.toml> <commit>` for the commit the run prints, review the diff,
 and update the commit in `THIRD_PARTY_NOTICES.md`.
 
