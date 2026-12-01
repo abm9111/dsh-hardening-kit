@@ -13,7 +13,7 @@ Fail-closed hardening for [DeepSeek Harness](https://github.com/deepseek-ai/deep
 - **`examples/privacy.patch.yml`**, profile rows that turn DSH's uploads and telemetry off and start new sessions in
   `workspace-write`.
 
-Status: v0.1.4, tested on DSH 0.2.1-rc.5 and 0.2.2-rc.5 (macOS, Linux). Not published to npm; install from a checkout.
+Status: v0.2.0, tested on DSH 0.2.1-rc.5 and 0.2.2-rc.5 (macOS, Linux). Not published to npm; install from a checkout.
 
 ## Why
 
@@ -63,6 +63,7 @@ planted key; with it, the same script is refused three ways and an ordinary read
 6. Refuses writes to its own folder, its status file and DSH's profile patches (`$DSH_HOME/cordis.patch.yml` and each profile's
    `cordis.patch.yml`, which decide what plugins load), and commands that name them, so a session cannot switch the
    guard off or rewrite it for the next start. DSH rewrites each profile's `cordis.yml` itself, so that stays writable.
+   `protectWrite` (see Config) extends the file-tool half of this refusal to the path patterns you list.
 
 Rules 1 to 3 are enforced on three DSH hooks, each fail closed and each proven alone against a real DSH: a prepended
 `tools/pre-execute` listener (it can ask), the monotonic `tools.guard()`, and a `tools/execute` wrapper that checks
@@ -87,7 +88,8 @@ A plugin that silently fails to load protects nothing, and DSH ships several pre
 | gitleaks adds or changes key formats | `.github/workflows/gitleaks-rules.yml`: weekly, regenerates the rules from gitleaks' latest config | red build until the rules are regenerated and reviewed |
 
 Hard failures exit with code 78 (`onFailure: exit`, the default). The running plugin writes a heartbeat to
-`<DSH home>/hardening-kit/status.json` (state, layers, self-test, degraded, counts).
+`<DSH home>/hardening-kit/status.json` (state, layers, self-test, degraded, counts, the number of `protectWrite`
+patterns, `noEscalation`).
 
 ## OS sandbox (optional, recommended)
 
@@ -217,6 +219,13 @@ home); each became a unit test and a rule-2 check. A model run is a sample, not 
   `did not activate`). Use the launcher, or run `harden-check` after every start.
 - `dsh-guarded` cannot stop a one-shot headless task from starting; its preflight covers a missing, disabled or broken
   plugin file before the task runs.
+- `protectWrite` covers DSH's file tools only: `write`, `edit` and `str_replace_editor`. Commands (`bash`, `pwsh`,
+  `terminal_open`, `terminal_send`) and other tools are not matched against it, so a command can still write a listed
+  path. `dsh-guarded --sandbox` does not read the list either: its write fence is DSH's home, temp folders and your
+  `--allow-write` folders, so a listed file inside one of those stays writable to commands. Pair the list with a
+  sandbox runner that denies the same paths.
+- `noEscalation` refuses the request field: a tool call that carries `sandbox_permissions`. It does not change DSH's
+  own approval dialog.
 
 ## Config (all optional)
 
@@ -234,8 +243,22 @@ home); each became a unit test and a rule-2 check. A model run is a sample, not 
 | `blockedHosts` | `['deepseeksvc.com']` | Hosts (and their subdomains) the fetch guard refuses: DSH's telemetry collector |
 | `redact` / `redactTimeoutMs` | `true` / 5000 | Redact secrets in tool results; how long one result's scan may take before it is withheld |
 | `protectSelf` | `true` | Refuse writes to the kit's folder and DSH's profile patches; switch off only to develop the kit inside DSH |
+| `protectWrite` | `[]` | Path patterns (`**`, `*`, `?`; absolute or `~/`) that the file tools `write`, `edit` and `str_replace_editor` may never write, matched in any letter case. Use it for files that decide what later sessions load: instruction files, skills, agent settings (`~/code/**/AGENTS.md`). Commands are not covered (see Limits): pair it with a sandbox runner that denies the same paths |
+| `noEscalation` | `false` | Refuse every tool call that carries `sandbox_permissions` (a request for a wider sandbox for that one call), so the model cannot ask for one. DSH's own approval dialog is not changed |
 
-An unknown key or a wrong type stops the mount.
+An unknown key, a wrong type, or a `protectWrite` pattern that is not a normal absolute or `~/` path stops the mount.
+
+`protectWrite` patterns: `**` matches any number of folders, none included, and as the last part it covers a folder and
+everything under it; `*` matches any characters inside one name and `?` one character. Write normal paths: no `//`,
+`/./`, `/../` or trailing `/`, and at least one folder before the first wildcard. The part before the first wildcard
+is resolved through links, so a pattern names where files really are.
+
+`harden-check` proves both settings on its throwaway DSH, with the row's own `protectWrite` and `noEscalation` (its
+canary also lists one pattern, `AGENTS.md` anywhere in its own workspace). Next to the planted-key reads, the scripted
+model writes to `AGENTS.md` and to one in a subfolder, which must both be refused with the files unchanged, writes an
+ordinary file, which must land, and, when `noEscalation` is on, makes a `bash` call that carries
+`sandbox_permissions`, which must be refused. It does not write to each of your own patterns. The check reports WARN,
+not PASS, when `noEscalation` is on and the headless profile has no `bash` tool: the escalation refusal was not tested.
 
 ## Related projects
 
