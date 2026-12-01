@@ -66,7 +66,7 @@ Each line is a documented limit in README "Limits". Record it; never trade a gua
 - Started without `dsh-guarded`, a plugin that fails to import leaves DSH running unguarded.
 - `dsh-guarded` cannot stop a one-shot headless task from starting; its preflight runs before the task.
 - `downloadRoute` is a text tripwire, not a network control: a command built at run time, a script's own text, a command
-  that is only piped into a shell, another machine's shell and a tool the list does not name are not seen, and it reads
+  that is only piped into a shell, another machine's shell, an alias, a program told to run a string it builds, and a tool the list does not name are not seen, and it reads
   only the first 64 KiB. Its tests list each caught and each missed spelling; a newly caught one is a test and a README edit.
 
 ## Finishing

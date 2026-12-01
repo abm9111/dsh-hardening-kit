@@ -519,6 +519,109 @@ test('text inside the arguments of an unrelated command, a comment or a here-doc
 	])
 })
 
+test('--help and -h pass for every listed tool, but only as a help request (fix round 1, F2)', () => {
+	allowed([
+		'git clone --help', 'git clone -h', 'git fetch --help', 'git fetch -h', 'git pull --help', 'git pull -h', 'git -C repo pull --help', 'git submodule update --help', 'git remote update --help', 'git archive --help',
+		'gh repo clone --help', 'gh repo clone -h', 'gh release download --help', 'gh run download -h', 'gh gist clone --help', 'gh api --help', 'gh -R o/r release download --help',
+		'pip download --help', 'pip download -h', 'pip install --help', 'python3 -m pip download --help', 'uv pip install -h',
+		'npm pack --help', 'npm install -h', 'aria2c --help', 'aria2c -h', 'axel --help', 'axel -h', 'sftp --help', 'sftp -h',
+		'svn checkout --help', 'svn co -h', 'svn export --help', 'hg clone --help', 'hg pull -h', 'scp --help', 'scp -h', 'rsync --help', 'rsync -h',
+		'python3 -h', 'python3 --help', 'node -h', 'node --help', 'ruby -h', 'ruby --help', 'perl -h', 'perl --help',
+		'curl --help', 'curl -h', 'curl --help all', 'curl -h tls', 'wget --help', 'wget -h',
+		'sudo git pull --help', 'env FOO=1 gh release download -h', 'echo x | xargs git clone --help', 'gh release download --help -R o/r', 'git pull --help origin', 'git fetch -h origin',
+	])
+	// A word that only looks like a help flag, or a help flag next to anything that names a place or takes a value, is not a help request.
+	for (const command of [
+		`curl -o --help ${URL_A}`, `curl --output --help ${URL_A}`, `wget -O --help ${URL_A}`, `wget -o --help ${URL_A}`, `git clone -b --help ${GIT_URL}`, `git clone --help ${GIT_URL}`,
+		`pip install --help ${URL_A}`, 'pip download -d --help requests', 'scp --help host:a .', 'rsync -h host:a .', 'hg pull --help https://example.com/h',
+		'git pull --help; git pull', 'git pull --help && git fetch origin', 'git pull -h | cat; git pull',
+	]) assert.notEqual(ask(command), undefined, `a help flag let this through: ${command}`)
+})
+
+test('under xargs with a replacement string, a fetching git subcommand is refused whatever its placeholder is (fix round 1, F5)', () => {
+	refusedWith([
+		['echo u | xargs -I{} git clone {}', 'git clone'],
+		['echo u | xargs -I % git clone %', 'git clone'],
+		['echo u | xargs -i git clone {}', 'git clone'],
+		['echo u | xargs -iX git clone X', 'git clone'],
+		['echo u | xargs --replace git clone {}', 'git clone'],
+		['echo u | xargs --replace=@ git clone @', 'git clone'],
+		['echo u | xargs -J % git clone %', 'git clone'],
+		['echo u | xargs -I{} git clone ./{}', 'git clone'],
+		['echo u | xargs -I{} git clone --depth 1 {} dest', 'git clone'],
+		['echo u | xargs -n1 -I{} git clone ../{} dest', 'git clone'],
+		['echo u | xargs -I{} sudo git clone {}', 'git clone'],
+		['echo u | xargs -I{} git -C /tmp clone {}', 'git clone'],
+		['echo u | xargs -I{} git submodule add {} vendor/x', 'git submodule'],
+		['echo u | xargs -I{} git fetch ./{}', 'git fetch'],
+		['echo u | xargs -I{} git pull ../{}', 'git pull'],
+		['echo u | xargs -I{} git -C {} pull', 'git pull'],
+		// An xargs option whose value is the next word must not be read as the command it runs.
+		['xargs --delimiter , git clone', 'git clone'],
+		['xargs --arg-file urls.txt git clone', 'git clone'],
+		['xargs --max-lines 1 --process-slot-var SLOT wget', 'wget'],
+		['xargs -d , git clone', 'git clone'],
+	])
+	allowed([
+		'echo u | xargs -I{} git -C {} status',
+		'echo u | xargs -I{} git -C {} log -1',
+		'find . -name .git | xargs -I{} git -C {} diff --stat',
+		'echo u | xargs -I{} git clone --help',
+		'echo u | xargs -I{} cp {} /tmp',
+		'echo u | xargs -I{} echo git clone {}',
+		'echo u | xargs git clone ./local',
+		'git clone ./local dest',
+		'sudo -i git status',
+	])
+})
+
+test('curl and wget accept unique prefixes of long options; a prefix of a file-writing one is refused (fix round 1, F6)', () => {
+	refusedWith([
+		[`curl --out a.tgz ${URL_A}`, 'curl'],
+		[`curl --outp a.tgz ${URL_A}`, 'curl'],
+		[`curl --outpu=a.tgz ${URL_A}`, 'curl'],
+		[`curl --o a.tgz ${URL_A}`, 'curl'],
+		[`curl --output-d /tmp -O ${URL_A}`, 'curl'],
+		[`curl --output-dir /tmp ${URL_A}`, 'curl'],
+		[`curl --remote ${URL_A}`, 'curl'],
+		[`curl --remote-n ${URL_A}`, 'curl'],
+		[`curl --remote-name-a ${URL_A}`, 'curl'],
+		[`curl --remote-header ${URL_A}`, 'curl'],
+		[`curl --remote-header-name ${URL_A}`, 'curl'],
+		[`curl --re ${URL_A}`, 'curl'],
+		[`curl --conf curl.conf ${URL_A}`, 'curl'],
+		[`curl --con=curl.conf ${URL_A}`, 'curl'],
+		[`curl --c curl.conf ${URL_A}`, 'curl'],
+		[`wget --input=urls.txt`, 'wget'],
+		[`wget --in=urls.txt`, 'wget'],
+		[`wget --input-f=urls.txt`, 'wget'],
+		[`wget -qO- --directory-prefix=/tmp ${URL_A}`, 'wget'],
+		[`wget -qO- --directory-pre=/tmp ${URL_A}`, 'wget'],
+		[`wget -qO- --dir=/tmp ${URL_A}`, 'wget'],
+		[`wget -qO- --d=/tmp ${URL_A}`, 'wget'],
+		[`wget --output-doc=a.tgz --spider ${URL_A}`, 'wget'],
+		[`wget --spider --output-d=a.tgz ${URL_A}`, 'wget'],
+		[`wget --spider --out=a.tgz ${URL_A}`, 'wget'],
+	])
+	allowed([
+		// The full name of the one option with a device target keeps its precise reading; every other spelling of it is refused above.
+		`curl -s ${URL_A} --output /dev/null -w '%{http_code}'`,
+		`curl -s ${URL_A} --output=-`,
+		`wget ${URL_A} --output-document=- --quiet`,
+		`wget --spider ${URL_A}`,
+		// Options that are not prefixes of those, and the bare `--` that ends the options.
+		`curl -s --head ${URL_A}`,
+		`curl -s --header 'A: b' ${URL_A}`,
+		`curl -s --request GET ${URL_A}`,
+		`curl -s --retry 3 --max-time 5 ${URL_A} | head`,
+		`curl -s --url ${URL_A}`,
+		`curl -s -- ${URL_A}`,
+		`curl -s --silent --show-error --location ${URL_A} | jq .`,
+		`wget -qO- --header 'A: b' --timeout=5 ${URL_A} | head`,
+		`wget -qO- --user-agent x ${URL_A}`,
+	])
+})
+
 test('what the tripwire catches and what it does not: the dodges, stated one by one', () => {
 	// Caught: every spelling the reader normalises (see the prefixes test): quotes, escapes, full paths, letter case, a variable
 	// or a lookup that names the tool, a prefix, a nested shell, a list, a pipeline, a here-document that a shell reads.
@@ -546,7 +649,45 @@ test('what the tripwire catches and what it does not: the dodges, stated one by 
 		'docker pull alpine',
 		'$TOOL -O ' + URL_A,
 		'nc host 80 > out',
+		'socat - TCP:host:80 > out',
 		'exec 3<>/dev/tcp/host/80; cat <&3 > out',
+		// F7: more forms the rule does not see. Each is pinned so that catching one becomes a test and a README edit.
+		// A git alias, or a program that is told to run curl from a string it builds or reads:
+		'git -c alias.get=clone get ' + GIT_URL,
+		"env -S 'curl -O " + URL_A + "'",
+		'bash <(echo "curl -O ' + URL_A + '")',
+		'eval "$(echo \'curl -O ' + URL_A + '\')"',
+		'sh -c "$(cat install.sh)"',
+		'source ./install.sh',
+		'. ./install.sh',
+		'python3 -c "import os; os.system(\'curl -O ' + URL_A + '\')"',
+		'node -e "require(\'child_process\').execSync(\'curl -O ' + URL_A + '\')"',
+		"ruby -e 'system(\"curl -O " + URL_A + "\")'",
+		"perl -e 'system(\"curl -O " + URL_A + "\")'",
+		// A spec or a list that lives in a file the rule does not read:
+		'pip install -r requirements.txt',
+		'npm ci',
+		'cargo build',
+		'make fetch',
+		// Package tools and clients the list does not name:
+		'pnpm add git+' + GIT_URL,
+		'yarn add github:o/r',
+		'uv add git+' + GIT_URL,
+		'uv tool install git+' + GIT_URL,
+		'pipx install git+' + GIT_URL,
+		'cargo install --git ' + GIT_URL,
+		'go install example.com/x@latest',
+		'gem install x',
+		'brew install wget',
+		'git lfs pull',
+		'git subtree pull --prefix=x ' + GIT_URL + ' main',
+		'gh pr checkout 12',
+		'gh repo sync',
+		'gh extension install o/r',
+		'rclone copy remote:path .',
+		'gsutil cp gs://bucket/key .',
+		// curl reads ~/.curlrc, which can name a file to write; a plain `curl` is read as what it says
+		'curl -s ' + URL_A,
 		'Invoke-WebRequest https://example.com -OutFile a',
 		'echo Y3VybCAtTyBodHRwczovL2V4YW1wbGUuY29t | base64 -d | sh',
 	]
@@ -701,6 +842,27 @@ test('the credential rule still speaks first, and the download rule sits beside 
 	// The path rules read the same text the same way as before.
 	assert.equal(refuseCommandPaths('curl -s https://example.com/a > a.txt', [work], rules), undefined)
 	assert.notEqual(refuseCommandPaths('cat ~/.secrets/x < /dev/null', [work], rules), undefined)
+})
+
+test('a pipeline of tens of thousands of segments is judged in linear time (fix round 1, F1)', () => {
+	// The judge once copied the pipeline's index list for every command: 30000 segments took 16 s, past the 750 ms deadline
+	// the reader itself keeps. Each shape (kept under the 64 KiB the reader takes) must finish in a fraction of that, with the verdict it always had.
+	const shapes: ReadonlyArray<readonly [command: string, refused: boolean]> = [
+		['a|'.repeat(30_000) + 'b', false],
+		['curl x|'.repeat(8000) + 'cat', false],
+		['curl x|' + 'cat|'.repeat(15_000) + 'sh', true],
+		['a|'.repeat(28_000) + '(b|c)|'.repeat(1000) + 'd', false],
+	]
+	for (const [command, refused] of shapes) {
+		const started = Date.now()
+		const hit = refuseDownload(command, route, rules, [work])
+		const took = Date.now() - started
+		assert.ok(took < 200, `${command.slice(0, 24)}... took ${took} ms`)
+		assert.equal(hit !== undefined, refused, command.slice(0, 24))
+	}
+	const started = Date.now()
+	ask('a|'.repeat(30_000) + 'b')
+	assert.ok(Date.now() - started < 750, `the whole call took ${Date.now() - started} ms, past the path rules' own deadline`)
 })
 
 test('hostile command text is read quickly, and a command that cannot be read is refused', () => {

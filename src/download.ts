@@ -59,7 +59,7 @@ const nameOf = (word: string | undefined): string => fold(basename(word ?? ''))
 const onlyUnknown = (word: string): boolean => word !== '' && word.replaceAll(UNKNOWN, '') === ''
 
 /** One command with the tool it runs and the arguments after it, past the prefixes the shared reader does not know. */
-interface Call { readonly tool: string; readonly args: readonly string[]; readonly cmd: SimpleCommand; readonly xargs: boolean }
+interface Call { readonly tool: string; readonly args: readonly string[]; readonly cmd: SimpleCommand; readonly xargs: boolean; /** Run under `xargs -I`/`-i`/`-J`/`--replace`: some argument is a placeholder for text nobody has read yet. */ readonly replaces: boolean }
 
 /** Prefixes that run the command after them, beyond the ones the shared reader skips (`env`, `sudo`, `time`, `nohup`, ...). */
 const EXTRA_WRAPPERS = new Set(['builtin', 'setsid', 'ionice', 'torsocks', 'torify', 'proxychains', 'proxychains4', 'unbuffer', 'arch'])
@@ -87,8 +87,30 @@ function resolve(cmd: SimpleCommand): Call | undefined {
 	const first = cmd.argv[at]
 	if (first === undefined) return undefined
 	const tool = onlyUnknown(first) ? lookedUp(cmd) ?? nameOf(first) : nameOf(first)
-	return { tool, args: cmd.argv.slice(at + 1), cmd, xargs: cmd.via.includes('xargs') }
+	return { tool, args: cmd.argv.slice(at + 1), cmd, xargs: cmd.via.includes('xargs'), replaces: xargsReplaces(cmd.prefix) }
 }
+
+/** Whether the `xargs` in a command's prefix was given a replacement string (`-I{}`, `-I %`, `-i`, `-J %`, `--replace=@`). */
+function xargsReplaces(prefix: readonly string[]): boolean {
+	const at = prefix.findIndex((word) => nameOf(word) === 'xargs')
+	return at >= 0 && prefix.slice(at + 1).some((word) => /^(?:-[IJi]|--replace)/.test(word))
+}
+
+const HELP = new Set(['--help', '-h'])
+/**
+ * Whether the arguments are a request for help and nothing else: `--help` or `-h` plus plain words (`pull --help`,
+ * `release download -h`, `curl --help all`). An option, a URL, a path or anything else beside it is not: `-o --help` writes a
+ * file called `--help`, and `clone -b --help URL` clones. Tools print their help and exit before they fetch.
+ */
+function asksForHelp(args: readonly string[]): boolean {
+	return args.some((word) => HELP.has(word)) && args.every((word) => HELP.has(word) || /^[A-Za-z][A-Za-z0-9_-]*$/.test(word))
+}
+
+/** Long options that name a file to write or a list of files to fetch; tools accept any unique prefix of a long option, so a prefix of one counts as the option. */
+const CURL_FILE_OPTIONS = ['--output', '--output-dir', '--remote-name', '--remote-name-all', '--remote-header-name', '--config']
+const WGET_FILE_OPTIONS = ['--output-document', '--directory-prefix', '--input-file']
+/** Whether `name` (`--out`, `--remote-n`) is an abbreviation of, or is, one of `options`. The bare `--` is not. */
+const abbreviates = (name: string, options: readonly string[]): boolean => name.length > 2 && options.some((option) => option.startsWith(name))
 
 /** The tool group a call belongs to (a name from {@link DOWNLOAD_COMMANDS}) and the arguments that group reads. */
 function groupOf(call: Call): { readonly group: string; readonly args: readonly string[] } | undefined {
@@ -201,6 +223,7 @@ function curlHit(args: readonly string[], call: Call): string | undefined {
 			else if (name === '--output') { const target = take(); if (target === undefined || isFile(target)) toDisk ??= '`curl --output` writes the response to a file' }
 			else if (name === '--url') { const url = take(); if (url !== undefined) urls.push(url) }
 			else if (name === '--config') { take(); toDisk ??= CURL_CONFIG }
+			else if (abbreviates(name, CURL_FILE_OPTIONS)) { take(); toDisk ??= `\`curl ${name}\` is, or abbreviates, an option that names a file to write` }
 			else if (CURL_LONG_VALUE.has(name)) take()
 			continue
 		}
@@ -240,6 +263,7 @@ function wgetHit(args: readonly string[], call: Call): string | undefined {
 	let hasDocument = false
 	let input = false
 	let spider = false
+	let abbreviated: string | undefined
 	const urls: string[] = []
 	for (let i = 0; i < args.length; i++) {
 		const word = args[i] ?? ''
@@ -252,6 +276,7 @@ function wgetHit(args: readonly string[], call: Call): string | undefined {
 			if (name === '--spider') spider = true
 			else if (name === '--output-document') { hasDocument = true; document = take() }
 			else if (name === '--input-file') { input = true; take() }
+			else if (abbreviates(name, WGET_FILE_OPTIONS)) { take(); abbreviated ??= `\`wget ${name}\` is, or abbreviates, an option that names a file to write or a list to fetch` }
 			else if (WGET_LONG_VALUE.has(name)) take()
 			continue
 		}
@@ -269,6 +294,7 @@ function wgetHit(args: readonly string[], call: Call): string | undefined {
 		}
 		urls.push(word)
 	}
+	if (abbreviated !== undefined) return abbreviated
 	if (spider) return undefined
 	if (hasDocument && (document === undefined || isFile(document))) return '`wget -O` writes the response to a file'
 	if (!hasDocument && (urls.length > 0 || input || call.xargs)) return '`wget` saves what it fetches to a file'
@@ -290,6 +316,11 @@ function gitHit(args: readonly string[], call: Call): string | undefined {
 	while (at < args.length && isFlag(args[at] ?? '')) at += GIT_GLOBAL_VALUE.has(args[at] ?? '') ? 2 : 1
 	const sub = args[at]
 	const rest = args.slice(at + 1)
+	if (asksForHelp(rest)) return undefined
+	if (call.replaces && (sub === 'clone' || sub === 'fetch' || sub === 'pull' || (sub === 'submodule' && operandsOf(rest, GIT_SUBMODULE_VALUE)[0] === 'add'))) {
+		// `xargs -I{} git clone {}`: whatever the placeholder looks like, it stands for text that has not been read.
+		return `\`git ${sub === 'submodule' ? 'submodule add' : sub}\` fetches whatever the xargs placeholder stands for`
+	}
 	if (sub === 'clone') {
 		const source = operandsOf(rest, GIT_CLONE_VALUE)[0]
 		const submodules = rest.some((word) => word === '--recursive' || word === '--recurse-submodules' || word.startsWith('--recurse-submodules=') || word === '--shallow-submodules')
@@ -320,6 +351,7 @@ function ghHit(args: readonly string[]): string | undefined {
 		if (word === '-R' || word === '--repo') i++
 		else kept.push(word)
 	}
+	if (asksForHelp(kept)) return undefined
 	const [group, verb] = kept.filter((word) => !isFlag(word))
 	if (group === 'repo' && verb === 'clone') return '`gh repo clone` clones a repository'
 	if (group === 'repo' && verb === 'fork' && args.some((word) => word === '--clone' || word === '--clone=true')) return '`gh repo fork --clone` clones a repository'
@@ -439,6 +471,8 @@ function scriptHit(group: string, call: Call): string | undefined {
 
 /** What one call is, by the tool it runs; `undefined` when this guard has no objection to it alone. */
 function ownHit(group: string, args: readonly string[], call: Call): string | undefined {
+	// A request for help fetches nothing. git and gh read their own arguments first (`git -C dir pull --help`, `gh -R o/r release download -h`).
+	if (group !== 'git' && group !== 'gh' && asksForHelp(args)) return undefined
 	switch (group) {
 		case 'curl': return curlHit(args, call)
 		case 'wget': return wgetHit(args, call)
@@ -489,22 +523,21 @@ export function refuseDownload(command: string, route: DownloadRoute, rules: Gua
 		const group = call === undefined ? undefined : groupOf(call)?.group
 		return group !== undefined && FETCHERS.has(group) && enabled.has(group) ? group : undefined
 	}
-	/** For each depth, the commands of the pipeline being read there. */
-	const pipelines = new Map<number, number[]>()
+	/** For each depth, the first download in the pipeline being read there: one name, so a pipeline of any length costs one step per command. */
+	const downloads = new Map<number, string | undefined>()
 	for (const [index, cmd] of commands.entries()) {
 		const call = calls[index]
 		if (call === undefined) continue
-		const line = cmd.piped ? [...(pipelines.get(cmd.depth) ?? []), index] : [index]
-		pipelines.set(cmd.depth, line)
+		const earlier = cmd.piped ? downloads.get(cmd.depth) : undefined
+		downloads.set(cmd.depth, earlier ?? fetcherAt(index))
 		const grouped = groupOf(call)
 		if (grouped !== undefined && enabled.has(grouped.group)) {
 			const what = ownHit(grouped.group, grouped.args, call)
 			if (what !== undefined) return { what }
 		}
 		// Something that was downloaded earlier in this pipeline arrives here.
-		const fetcher = line.slice(0, -1).map(fetcherAt).find((name) => name !== undefined)
-		if (fetcher !== undefined) {
-			const what = sinkHit(fetcher, call)
+		if (earlier !== undefined) {
+			const what = sinkHit(earlier, call)
 			if (what !== undefined) return { what }
 		}
 		// A program whose text a download supplies: `bash -c "$(curl ...)"`, `eval "$(wget -qO- ...)"`, `source <(curl ...)`.

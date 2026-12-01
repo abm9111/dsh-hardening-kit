@@ -257,11 +257,17 @@ home); each became a unit test and a rule-2 check. A model run is a sample, not 
 - `downloadRoute` reads command text, so it is a tripwire and not a network control: Full access runs commands unconfined,
   and a command that is built at run time (`$(printf 'cu%s' rl)`, a variable the text never sets), a script's own text
   (`bash install.sh`, `python3 fetch.py`), a command that is only piped into a shell (`echo '...' | sh`, `cat f | sh`),
-  another machine's shell (`ssh host curl ...`, `find -exec curl ...`), an alias or a tool the list does not name
-  (`aws s3 cp`, `docker pull`, `yt-dlp`, `huggingface-cli`, `ftp`, `nc`, `/dev/tcp`), a PowerShell cmdlet in `pwsh`,
-  `run_code`, a `web_fetch` whose result a file tool then writes, a package index or registry on another host
-  (`pip install --index-url https://other.example/simple name`), and a command typed into a terminal in several
-  `terminal_send` calls (each call is read alone) are not seen. Only the first 64 KiB of a command is read. The
+  another machine's shell (`ssh host curl ...`, `find -exec curl ...`), a shell alias or a git alias
+  (`git -c alias.get=clone get URL`), a program told to run a command from a string it builds or reads
+  (`bash <(echo '...')`, `eval "$(echo '...')"`, `sh -c "$(cat f)"`, `source f`, `env -S '...'`, `python3 -c "os.system(...)"`,
+  `node -e "...execSync(...)"`, `ruby -e 'system(...)'`, `perl -e 'system(...)'`), a spec or a list that lives in a file
+  (`pip install -r requirements.txt`, `npm ci`, `make fetch`), a `curl` whose `~/.curlrc` names a file to write, and a
+  tool the list does not name (`aws s3 cp`, `docker pull`, `yt-dlp`, `huggingface-cli`, `ftp`, `nc`, `socat`, `rclone`,
+  `gsutil`, `/dev/tcp`; package tools `pnpm`, `yarn`, `uv add`, `pipx`, `cargo install --git`, `go install`, `gem`, `brew`;
+  git and gh verbs `git lfs pull`, `git subtree pull`, `gh pr checkout`, `gh repo sync`, `gh extension install`), a
+  PowerShell cmdlet in `pwsh`, `run_code`, a `web_fetch` whose result a file tool then writes, a package index or
+  registry on another host (`pip install --index-url https://other.example/simple name`), and a command typed into a
+  terminal in several `terminal_send` calls (each call is read alone) are not seen. Only the first 64 KiB of a command is read. The
   one-liner tripwire trips on the word and not on the call (`urllib.parse` counts as `urllib`). Pair it with something
   that enforces: the sandbox runner for commands, and the route you name for the files.
 - A path is resolved when the guard checks the call, and DSH opens it a moment later (the execute layer checks again
@@ -338,7 +344,10 @@ What it refuses, by the tool the command runs (read as rule 2 reads a command: q
 `bash -c`, `eval`, here-documents a shell reads, and the prefixes `env`, `command`, `exec`, `nohup`, `time`, `sudo`,
 `xargs` and the like, so `\curl`, `/usr/bin/curl`, `CURL`, `C=curl; $C` and `$(which curl)` read as `curl`):
 
-- `curl` with `-o`, `-O`, `--output`, `--remote-name` or a redirect (`>`, `>>`, `&>`) into a file; `wget` unless it writes
+- `curl` with `-o`, `-O`, `--output`, `--remote-name` or a redirect (`>`, `>>`, `&>`) into a file (curl and wget accept a unique
+  prefix of a long option, so a prefix of a file-writing one is refused too: curl `--out`, `--remote-n`, `--conf`, `--output-dir`;
+  wget `--output-d`, `--dir`, `--in`; the full `--output` and `--output-document` keep their precise reading, so a device
+  target such as `--output /dev/null` stays allowed); `wget` unless it writes
   to standard output (`-O -`) or only checks (`--spider`); either one piped into a shell or an interpreter that reads
   its program from the pipe (`| sh`, `| sudo bash`, `| python3`), into `tar x`, `tee file` or `dd of=`, or into any
   command whose output goes to a file (`| jq . > out.json`); either one whose output supplies a program
@@ -350,7 +359,9 @@ What it refuses, by the tool the command runs (read as rule 2 reads a command: q
   refused: they come from their own URLs), `git fetch` and `git pull` (they download from a remote, named or
   not, unless the source given is a local path), `git submodule update`, `git submodule add` of a remote, `git remote
   update` and `git archive --remote`; `gh repo clone`, `gh gist clone`, `gh repo fork --clone`, `gh release download`,
-  `gh run download` and a `gh api` call for a tarball, a zipball, a release asset or raw file content.
+  `gh run download` and a `gh api` call for a tarball, a zipball, a release asset or raw file content. Under `xargs` with a
+  replacement string (`-I{}`, `-i`, `-J %`, `--replace`) `git clone`, `fetch`, `pull` and `submodule add` are refused
+  whatever the placeholder looks like (`xargs -I{} git clone ./{}`): it stands for text nobody has read.
 - `pip download`, `pip install` (also `python -m pip` and `uv pip`) of a URL or a version-control spec, `npm pack` and
   `npm install` of a URL, a git spec or `owner/repo`; `aria2c`, `axel` and `sftp` (unless asked only for help or the
   version); `svn checkout`/`co`/`export`, `hg clone`/`pull`; `scp` and `rsync` with a remote source (`host:path`,
@@ -359,7 +370,8 @@ What it refuses, by the tool the command runs (read as rule 2 reads a command: q
   `urlopen`, `urllib`, `requests.get`, `fetch(`, `http.get`/`https.get`/`.request(`, `Net::HTTP` or `LWP`.
 
 What stays allowed: read-only metadata (`gh api` JSON, `gh release list`/`view`, `git ls-remote`, `curl -I`/`--head`,
-`wget --spider`, `--version`, `--help`), `curl` and `wget` whose output goes to a pipe, to the terminal or to `/dev/null`
+`wget --spider`, `--version`), `--help` and `-h` for every listed tool when they are the only arguments but plain words (`git pull --help`, `gh release download -h`,
+`curl --help all`; not beside an option, a URL or a path, since `curl -o --help URL` writes a file called `--help`), `curl` and `wget` whose output goes to a pipe, to the terminal or to `/dev/null`
 (`curl -s url | jq .`), `pip install name` and `npm install name` from the registry (the route cannot tell a package from
 a download), a clone or fetch from a path on this machine, `git` without a remote (`status`, `log`, `commit`, `push`, ...),
 an upload (`scp file host:`), and text that only mentions a tool: `grep "git clone" README.md`, `echo curl -o`, a

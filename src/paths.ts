@@ -395,13 +395,15 @@ interface ReadState { readonly until: number; readonly seen: Set<string>; readon
 class TooLarge extends Error {}
 
 /** A command being collected for `readCommands`; the same shape as `SimpleCommand`, still being filled in. */
-interface MutableCommand { argv: string[]; via: string[]; redirects: Redirect[]; piped: boolean; depth: number; inside: MutableCommand[]; stdin: string[]; readsScript: boolean }
+interface MutableCommand { argv: string[]; via: string[]; prefix: string[]; redirects: Redirect[]; piped: boolean; depth: number; inside: MutableCommand[]; stdin: string[]; readsScript: boolean }
 /** Where `readCommands` collects. Set only for that reader: the path rules read with no sink and behave as they always did. */
 interface Sink { readonly out: MutableCommand[] }
 /** A here-document whose body starts on the line after the one that opened it. */
 interface HereDoc { readonly delim: string; readonly strip: boolean; readonly quoted: boolean; cmd?: MutableCommand }
 /** What the reader knows about one segment besides its words, while a sink is collecting. */
 interface Shape { readonly redirects: Redirect[]; readonly piped: boolean; readonly inside: MutableCommand[]; readonly docs: HereDoc[] }
+/** xargs options (GNU spelling) whose value is the next word. */
+const XARGS_LONG_VALUE = new Set(['--arg-file', '--delimiter', '--max-args', '--max-chars', '--max-lines', '--max-procs', '--process-slot-var'])
 /** Shells that run a program read from their standard input. */
 const STDIN_SHELLS = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh', 'fish'])
 
@@ -629,16 +631,20 @@ function readSegment(words: readonly string[], state: ReadState, depth: number, 
 	let pattern = -1
 	const via: string[] = []
 	let readsScript = false
+	const first = at
 	for (;;) {
 		// With a sink the tool name is compared the way the volume compares names (`CURL` runs curl).
 		const name = state.sink === undefined ? basename(words[at] ?? '') : fold(basename(words[at] ?? ''))
-		const takes = WRAPPERS[name]
+		const base = WRAPPERS[name]
+		// With a sink, xargs is read as the BSD one too (`-J replstr`) and its long options that take a separate value are skipped.
+		const takes = base !== undefined && name === 'xargs' && state.sink !== undefined ? `${base}J` : base
 		if (takes !== undefined) {
 			via.push(name)
 			at++
 			while (at < words.length) {
 				const word = words[at] ?? ''
 				if (/^-[A-Za-z]$/.test(word) && takes.includes(word[1] ?? '')) at += 2
+				else if (state.sink !== undefined && name === 'xargs' && XARGS_LONG_VALUE.has(word)) at += 2
 				else if (word.startsWith('-') || /^\d+(?:\.\d+)?[smhd]?$/.test(word) || /^[A-Za-z_]\w*=/.test(word)) at++
 				else break
 			}
@@ -670,7 +676,7 @@ function readSegment(words: readonly string[], state: ReadState, depth: number, 
 	if (state.sink !== undefined && shape !== undefined) {
 		const argv = words.slice(at)
 		if (argv.length > 0) {
-			const command: MutableCommand = { argv, via, redirects: shape.redirects, piped: shape.piped, depth, inside: shape.inside, stdin: [], readsScript }
+			const command: MutableCommand = { argv, via, prefix: words.slice(first, at), redirects: shape.redirects, piped: shape.piped, depth, inside: shape.inside, stdin: [], readsScript }
 			state.sink.out.push(command)
 			for (const doc of shape.docs) doc.cmd = command
 			if (readsScript) for (const redirect of shape.redirects) if (redirect.op === '<<<') readCommand(redirect.target, state, depth + 1)
@@ -856,6 +862,8 @@ export interface SimpleCommand {
 	readonly argv: readonly string[]
 	/** The prefixes that were skipped to reach the command, in order (`sudo`, `env`, `xargs`, ...). */
 	readonly via: readonly string[]
+	/** The words of those prefixes with their options and values (`xargs`, `-I`, `{}`, `sudo`), for a rule that needs to know how a wrapper was called. */
+	readonly prefix: readonly string[]
 	readonly redirects: readonly Redirect[]
 	/** Its input is the output of the command before it (`a | b`, `a |& b`; not `||`). */
 	readonly piped: boolean
