@@ -259,15 +259,21 @@ home); each became a unit test and a rule-2 check. A model run is a sample, not 
   (`bash install.sh`, `python3 fetch.py`), a command that is only piped into a shell (`echo '...' | sh`, `cat f | sh`),
   another machine's shell (`ssh host curl ...`, `find -exec curl ...`), a shell alias or a git alias
   (`git -c alias.get=clone get URL`), a program told to run a command from a string it builds or reads
-  (`bash <(echo '...')`, `eval "$(echo '...')"`, `sh -c "$(cat f)"`, `source f`, `env -S '...'`, `python3 -c "os.system(...)"`,
-  `node -e "...execSync(...)"`, `ruby -e 'system(...)'`, `perl -e 'system(...)'`), a spec or a list that lives in a file
+  (`bash <(echo '...')`, `eval "$(echo '...')"`, `sh -c "$(cat f)"`, `source f`, `python3 -c "os.system(...)"`,
+  `node -e "...execSync(...)"`, `ruby -e 'system(...)'`, `perl -e 'system(...)'`), a Python one-liner that reaches out with
+  something the tripwire words do not name (`httpx`, `socket`, `subprocess`), raw file content from the API host asked for
+  with the `Accept: application/vnd.github.raw` header (`curl -H ... https://api.github.com/repos/o/r/contents/f`: the
+  API's JSON hosts are allowed by design; only `gh api` is read for that header), a spec or a list that lives in a file
   (`pip install -r requirements.txt`, `npm ci`, `make fetch`), a `curl` whose `~/.curlrc` names a file to write, and a
   tool the list does not name (`aws s3 cp`, `docker pull`, `yt-dlp`, `huggingface-cli`, `ftp`, `nc`, `socat`, `rclone`,
-  `gsutil`, `/dev/tcp`; package tools `pnpm`, `yarn`, `uv add`, `pipx`, `cargo install --git`, `go install`, `gem`, `brew`;
+  `gsutil`, `/dev/tcp`; package tools `pnpm` (`pnpm dlx`, `pnpm add`), `yarn` (`yarn dlx`, `yarn add`), `uv add`,
+  `uv run --with git+...`, `npx -c '...'`, `cargo install --git`, `go install`, `gem`, `brew`;
   git and gh verbs `git lfs pull`, `git subtree pull`, `gh pr checkout`, `gh repo sync`, `gh extension install`), a
   PowerShell cmdlet in `pwsh`, `run_code`, a `web_fetch` whose result a file tool then writes, a package index or
   registry on another host (`pip install --index-url https://other.example/simple name`), and a command typed into a
-  terminal in several `terminal_send` calls (each call is read alone) are not seen. Only the first 64 KiB of a command is read. The
+  terminal in several `terminal_send` calls (each call is read alone) are not seen. The text filters allowed after a
+  downloader are read by their words, so `sed` with a replacement that holds `w ` or a lone `e` (`s/a/e /`) is refused as the
+  command it resembles, and an `xargs` that has no command of its own (`curl ... | xargs`) is not seen. Only the first 64 KiB of a command is read. The
   one-liner tripwire trips on the word and not on the call (`urllib.parse` counts as `urllib`). Pair it with something
   that enforces: the sandbox runner for commands, and the route you name for the files.
 - A path is resolved when the guard checks the call, and DSH opens it a moment later (the execute layer checks again
@@ -341,16 +347,23 @@ With the key absent nothing changes: the rule is off, and a config with an unkno
 `commands` list or a name that is not on the list stops the mount like any other bad key.
 
 What it refuses, by the tool the command runs (read as rule 2 reads a command: quotes, escapes, variables, `$(...)`,
-`bash -c`, `eval`, here-documents a shell reads, and the prefixes `env`, `command`, `exec`, `nohup`, `time`, `sudo`,
-`xargs` and the like, so `\curl`, `/usr/bin/curl`, `CURL`, `C=curl; $C` and `$(which curl)` read as `curl`):
+`bash -c`, `eval` (all its words, options included), `watch`, `env -S '...'`, here-documents a shell reads, and the prefixes
+`env`, `command`, `exec`, `nohup`, `time`, `sudo`, `xargs`, `setsid`, `ionice`, `chronic`, `taskset` (with its mask or
+`-c` list), `script -q <file>` and the like, so `\curl`, `/usr/bin/curl`, `CURL`, `C=curl; $C` and `$(which curl)` read as
+`curl`):
 
 - `curl` with `-o`, `-O`, `--output`, `--remote-name` or a redirect (`>`, `>>`, `&>`) into a file (curl and wget accept a unique
   prefix of a long option, so a prefix of a file-writing one is refused too: curl `--out`, `--remote-n`, `--conf`, `--output-dir`;
   wget `--output-d`, `--dir`, `--in`; the full `--output` and `--output-document` keep their precise reading, so a device
   target such as `--output /dev/null` stays allowed); `wget` unless it writes
-  to standard output (`-O -`) or only checks (`--spider`); either one piped into a shell or an interpreter that reads
-  its program from the pipe (`| sh`, `| sudo bash`, `| python3`), into `tar x`, `tee file` or `dd of=`, or into any
-  command whose output goes to a file (`| jq . > out.json`); either one whose output supplies a program
+  to standard output (`-O -`) or only checks (`--spider`); either one piped into anything but a text-only filter: after
+  a downloader a pipeline may hold only `jq`, `head`, `tail`, `grep`, `rg`, `wc`, `less`, `more`, `cat`, `sort`, `uniq`,
+  `cut`, `tr`, `sed` (no `-i`, `-f`, `w` or `e`), `awk` (no `system`, `getline`, program file or redirection), a
+  `python3`/`node`/`ruby` one-liner given with `-c`/`-e` that opens no file, runs nothing and reaches out nowhere (the
+  strict reading of read-only), and `python3 -m json.tool`; anything else is refused, whether it is a shell
+  (`| sh`, `| sudo bash`, `| busybox sh`), an unpacker (`| tar x`, `| unzip -`, `| cpio -i`), a writer (`| tee f`,
+  `| sponge f`, `| dd of=f`, `| install /dev/stdin f`), `xargs`, a group (`| (cd /tmp && sh)`, `| { cat; }`), a loop or an
+  unknown command, or one of the allowed filters with its output sent to a file (`| jq . > out.json`); either one whose output supplies a program
   (`bash -c "$(curl ...)"`, `eval "$(wget -qO- ...)"`, `source <(curl ...)`); `curl -K`/`--config` (its options come from a
   file this rule cannot read); and any `curl` or `wget` to `github.com`, `gist.github.com`, `codeload.github.com` or a
   `githubusercontent.com` host, or to a tarball, zipball or release-asset path on `api.github.com`, whatever it does with
@@ -363,7 +376,10 @@ What it refuses, by the tool the command runs (read as rule 2 reads a command: q
   replacement string (`-I{}`, `-i`, `-J %`, `--replace`) `git clone`, `fetch`, `pull` and `submodule add` are refused
   whatever the placeholder looks like (`xargs -I{} git clone ./{}`): it stands for text nobody has read.
 - `pip download`, `pip install` (also `python -m pip` and `uv pip`) of a URL or a version-control spec, `npm pack` and
-  `npm install` of a URL, a git spec or `owner/repo`; `aria2c`, `axel` and `sftp` (unless asked only for help or the
+  `npm install` of a URL, a git spec or `owner/repo`; the launchers that fetch and run (`npx` and `bunx` given a URL,
+  `github:`, `git+` or `owner/repo`, also through `--package`/`-p`; `uvx`, `uv tool run` and `uv tool install` given such a
+  spec or `--from`/`--with`; `pipx install`, `run` (also `--spec`), `inject` and `upgrade` given a URL or `git+` spec; they
+  are read as part of `npm` and `pip` in `commands`); `aria2c`, `axel` and `sftp` (unless asked only for help or the
   version); `svn checkout`/`co`/`export`, `hg clone`/`pull`; `scp` and `rsync` with a remote source (`host:path`,
   `user@host:path`, `rsync://`).
 - `python -c`, `node -e`, `ruby -e` and `perl -e` (also a program read from standard input) whose text contains
@@ -371,7 +387,7 @@ What it refuses, by the tool the command runs (read as rule 2 reads a command: q
 
 What stays allowed: read-only metadata (`gh api` JSON, `gh release list`/`view`, `git ls-remote`, `curl -I`/`--head`,
 `wget --spider`, `--version`), `--help` and `-h` for every listed tool when they are the only arguments but plain words (`git pull --help`, `gh release download -h`,
-`curl --help all`; not beside an option, a URL or a path, since `curl -o --help URL` writes a file called `--help`), `curl` and `wget` whose output goes to a pipe, to the terminal or to `/dev/null`
+`curl --help all`; not beside an option, a URL or a path, since `curl -o --help URL` writes a file called `--help`), `curl` and `wget` whose output goes to a pipe that holds only text filters (see above), to the terminal or to `/dev/null`
 (`curl -s url | jq .`), `pip install name` and `npm install name` from the registry (the route cannot tell a package from
 a download), a clone or fetch from a path on this machine, `git` without a remote (`status`, `log`, `commit`, `push`, ...),
 an upload (`scp file host:`), and text that only mentions a tool: `grep "git clone" README.md`, `echo curl -o`, a

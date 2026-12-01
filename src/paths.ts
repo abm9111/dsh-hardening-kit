@@ -395,15 +395,18 @@ interface ReadState { readonly until: number; readonly seen: Set<string>; readon
 class TooLarge extends Error {}
 
 /** A command being collected for `readCommands`; the same shape as `SimpleCommand`, still being filled in. */
-interface MutableCommand { argv: string[]; via: string[]; prefix: string[]; redirects: Redirect[]; piped: boolean; depth: number; inside: MutableCommand[]; stdin: string[]; readsScript: boolean }
+interface MutableCommand { argv: string[]; via: string[]; prefix: string[]; redirects: Redirect[]; piped: boolean; grouped: boolean; depth: number; inside: MutableCommand[]; stdin: string[]; readsScript: boolean }
 /** Where `readCommands` collects. Set only for that reader: the path rules read with no sink and behave as they always did. */
 interface Sink { readonly out: MutableCommand[] }
 /** A here-document whose body starts on the line after the one that opened it. */
 interface HereDoc { readonly delim: string; readonly strip: boolean; readonly quoted: boolean; cmd?: MutableCommand }
 /** What the reader knows about one segment besides its words, while a sink is collecting. */
-interface Shape { readonly redirects: Redirect[]; readonly piped: boolean; readonly inside: MutableCommand[]; readonly docs: HereDoc[] }
-/** xargs options (GNU spelling) whose value is the next word. */
-const XARGS_LONG_VALUE = new Set(['--arg-file', '--delimiter', '--max-args', '--max-chars', '--max-lines', '--max-procs', '--process-slot-var'])
+interface Shape { readonly redirects: Redirect[]; readonly piped: boolean; readonly grouped: boolean; readonly inside: MutableCommand[]; readonly docs: HereDoc[] }
+/** Long options of xargs (GNU spelling) and taskset whose value is the next word; read only with a sink. */
+const WRAPPER_LONG_VALUE = new Set(['--arg-file', '--delimiter', '--max-args', '--max-chars', '--max-lines', '--max-procs', '--process-slot-var', '--cpu-list'])
+/** More prefixes that run the command after them, looked through only with a sink (the path rules read as they always did); the letters are the one-letter options that take a value. */
+const SINK_WRAPPERS: Readonly<Record<string, string>> = { builtin: '', setsid: '', ionice: 'cnp', torsocks: '', torify: '', proxychains: '', proxychains4: '', unbuffer: '', arch: '', chronic: '', taskset: 'c' }
+const shellQuote = (word: string): string => `'${word.replace(/'/g, "'\\''")}'`
 /** Shells that run a program read from their standard input. */
 const STDIN_SHELLS = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh', 'fish'])
 
@@ -423,6 +426,7 @@ function readCommand(text: string, state: ReadState, depth: number): string | un
 	let lastEnd = ''
 	const frame: MutableCommand[] = []
 	let opened: HereDoc[] = []
+	let groupOpen = false
 	const owed: HereDoc[] = []
 	const pushWord = (): void => {
 		if (started) {
@@ -440,7 +444,8 @@ function readCommand(text: string, state: ReadState, depth: number): string | un
 	const endSegment = (): string | undefined => {
 		pushWord()
 		const segment = words
-		const shape: Shape | undefined = sink === undefined ? undefined : { redirects, piped: lastEnd === '|', inside: frame.splice(0), docs: opened }
+		const shape: Shape | undefined = sink === undefined ? undefined : { redirects, piped: lastEnd === '|', grouped: groupOpen, inside: frame.splice(0), docs: opened }
+		if (words.length > 0) groupOpen = false
 		owed.push(...opened)
 		words = []
 		redirects = []
@@ -500,6 +505,8 @@ function readCommand(text: string, state: ReadState, depth: number): string | un
 			if (sink !== undefined) {
 				if (c === '\n' && owed.length > 0) i = readHereDocs(text, i + 1, owed, state, depth)
 				// A newline or an opening bracket right after a pipe or `&&` goes on with the list; anything else ends the pipeline.
+				// A bracket that opens right after a pipe opens a group the pipe feeds.
+				if (empty && c === '(' && lastEnd === '|') groupOpen = true
 				if (!(empty && (c === '\n' || c === '(') && (lastEnd === '|' || lastEnd === '||' || lastEnd === '&&'))) lastEnd = end
 			}
 			continue
@@ -635,25 +642,52 @@ function readSegment(words: readonly string[], state: ReadState, depth: number, 
 	for (;;) {
 		// With a sink the tool name is compared the way the volume compares names (`CURL` runs curl).
 		const name = state.sink === undefined ? basename(words[at] ?? '') : fold(basename(words[at] ?? ''))
-		const base = WRAPPERS[name]
-		// With a sink, xargs is read as the BSD one too (`-J replstr`) and its long options that take a separate value are skipped.
+		const base = WRAPPERS[name] ?? (state.sink === undefined ? undefined : SINK_WRAPPERS[name])
+		// With a sink, xargs is read as the BSD one too (`-J replstr`), and the long options of xargs and taskset that take a separate value are skipped.
 		const takes = base !== undefined && name === 'xargs' && state.sink !== undefined ? `${base}J` : base
 		if (takes !== undefined) {
 			via.push(name)
 			at++
+			let cpuList = false
 			while (at < words.length) {
 				const word = words[at] ?? ''
-				if (/^-[A-Za-z]$/.test(word) && takes.includes(word[1] ?? '')) at += 2
-				else if (state.sink !== undefined && name === 'xargs' && XARGS_LONG_VALUE.has(word)) at += 2
-				else if (word.startsWith('-') || /^\d+(?:\.\d+)?[smhd]?$/.test(word) || /^[A-Za-z_]\w*=/.test(word)) at++
+				if (state.sink !== undefined && name === 'env' && /^(?:-S.|--split-string=|-S$|--split-string$)/.test(word)) {
+					// `env -S 'curl -O u'`: the string is a command line that env splits itself, and the words after it are more arguments.
+					const attached = word.startsWith('--split-string=') ? word.slice('--split-string='.length) : /^-S./.test(word) ? word.slice(2) : undefined
+					const line = [attached ?? words[at + 1] ?? '', ...words.slice(at + (attached === undefined ? 2 : 1)).map(shellQuote)].join(' ')
+					readCommand(line, state, depth + 1)
+					at = words.length
+					break
+				}
+				if (/^-[A-Za-z]$/.test(word) && takes.includes(word[1] ?? '')) { cpuList ||= word === '-c'; at += 2 }
+				else if (state.sink !== undefined && WRAPPER_LONG_VALUE.has(word)) { cpuList ||= word === '--cpu-list'; at += 2 }
+				else if (word.startsWith('-') || (name !== 'taskset' && (/^\d+(?:\.\d+)?[smhd]?$/.test(word) || /^[A-Za-z_]\w*=/.test(word)))) { cpuList ||= word.startsWith('--cpu-list='); at++ }
 				else break
 			}
+			// taskset takes a CPU mask before the command unless it was given a list with -c.
+			if (state.sink !== undefined && name === 'taskset' && !cpuList) at++
 			continue
 		}
 		if (SHELLS.has(name) || name === 'eval' || name === 'watch') {
 			const flag = words.slice(at + 1).findIndex((word) => /^-[A-Za-z]*c[A-Za-z]*$/.test(word))
 			const plain = words.slice(at + 1).filter((word, i, all) => !word.startsWith('-') && !/^-[nd]$/.test(all[i - 1] ?? ''))
-			const script = name === 'eval' || name === 'watch' ? plain.join(' ') : flag < 0 ? undefined : words.slice(at + flag + 2).find((word) => !word.startsWith('-'))
+			let script = name === 'eval' || name === 'watch' ? plain.join(' ') : flag < 0 ? undefined : words.slice(at + flag + 2).find((word) => !word.startsWith('-'))
+			if (state.sink !== undefined) {
+				// With a sink the text is read as the shell reads it: eval joins every word (options of the command included), watch joins what follows its own options.
+				const rest = words.slice(at + 1)
+				if (name === 'eval') script = (rest[0] === '--' ? rest.slice(1) : rest).join(' ')
+				else if (name === 'watch') {
+					let k = 0
+					while (k < rest.length && (rest[k] ?? '').startsWith('-') && rest[k] !== '-') k += rest[k] === '-n' || rest[k] === '--interval' ? 2 : 1
+					script = rest.slice(k).join(' ')
+				} else if (name === 'script' && flag < 0) {
+					// BSD script: options, the typescript file, then the command as separate words.
+					let k = 0
+					while (k < rest.length && (rest[k] ?? '').startsWith('-')) k += rest[k] === '-t' || rest[k] === '-F' ? 2 : 1
+					const command = rest.slice(k + 1)
+					script = command.length === 0 ? undefined : command.length === 1 ? command[0] : command.map(shellQuote).join(' ')
+				}
+			}
 			// A shell with no `-c` and no script file reads its program from standard input (`bash`, `bash -s`, `bash -`).
 			readsScript = STDIN_SHELLS.has(name) && flag < 0 && (plain.length === 0 || plain[0] === '-' || words.slice(at + 1).includes('-s'))
 			if (script !== undefined) {
@@ -676,7 +710,7 @@ function readSegment(words: readonly string[], state: ReadState, depth: number, 
 	if (state.sink !== undefined && shape !== undefined) {
 		const argv = words.slice(at)
 		if (argv.length > 0) {
-			const command: MutableCommand = { argv, via, prefix: words.slice(first, at), redirects: shape.redirects, piped: shape.piped, depth, inside: shape.inside, stdin: [], readsScript }
+			const command: MutableCommand = { argv, via, prefix: words.slice(first, at), redirects: shape.redirects, piped: shape.piped, grouped: shape.grouped || words[0] === '{', depth, inside: shape.inside, stdin: [], readsScript }
 			state.sink.out.push(command)
 			for (const doc of shape.docs) doc.cmd = command
 			if (readsScript) for (const redirect of shape.redirects) if (redirect.op === '<<<') readCommand(redirect.target, state, depth + 1)
@@ -867,6 +901,8 @@ export interface SimpleCommand {
 	readonly redirects: readonly Redirect[]
 	/** Its input is the output of the command before it (`a | b`, `a |& b`; not `||`). */
 	readonly piped: boolean
+	/** It opens a group, `( ... )` or `{ ... }`, so it is the first word of a whole list that the pipe feeds (`a | (b; c)`, `a | { b; }`). */
+	readonly grouped: boolean
 	/** How many levels of `$(...)`, `bash -c` or here-document the command sits inside (0 for the text the call carries). */
 	readonly depth: number
 	/** The commands read inside `$(...)`, backquotes and `<(...)` in this command's words. */

@@ -61,8 +61,6 @@ const onlyUnknown = (word: string): boolean => word !== '' && word.replaceAll(UN
 /** One command with the tool it runs and the arguments after it, past the prefixes the shared reader does not know. */
 interface Call { readonly tool: string; readonly args: readonly string[]; readonly cmd: SimpleCommand; readonly xargs: boolean; /** Run under `xargs -I`/`-i`/`-J`/`--replace`: some argument is a placeholder for text nobody has read yet. */ readonly replaces: boolean }
 
-/** Prefixes that run the command after them, beyond the ones the shared reader skips (`env`, `sudo`, `time`, `nohup`, ...). */
-const EXTRA_WRAPPERS = new Set(['builtin', 'setsid', 'ionice', 'torsocks', 'torify', 'proxychains', 'proxychains4', 'unbuffer', 'arch'])
 /** Lookups that print where a tool lives: `$(which curl) -O ...` runs curl. */
 const LOOKUPS = new Set(['which', 'type', 'whence', 'whereis'])
 
@@ -79,15 +77,11 @@ function lookedUp(cmd: SimpleCommand): string | undefined {
 }
 
 function resolve(cmd: SimpleCommand): Call | undefined {
-	let at = 0
-	while (EXTRA_WRAPPERS.has(nameOf(cmd.argv[at]))) {
-		at++
-		while (at < cmd.argv.length && (isFlag(cmd.argv[at] ?? '') || /^\d+$/.test(cmd.argv[at] ?? ''))) at++
-	}
-	const first = cmd.argv[at]
+	// The reader has already looked through the prefixes (`env`, `sudo`, `time`, `nohup`, `setsid`, `taskset`, `chronic`, ...).
+	const first = cmd.argv[0]
 	if (first === undefined) return undefined
 	const tool = onlyUnknown(first) ? lookedUp(cmd) ?? nameOf(first) : nameOf(first)
-	return { tool, args: cmd.argv.slice(at + 1), cmd, xargs: cmd.via.includes('xargs'), replaces: xargsReplaces(cmd.prefix) }
+	return { tool, args: cmd.argv.slice(1), cmd, xargs: cmd.via.includes('xargs'), replaces: xargsReplaces(cmd.prefix) }
 }
 
 /** Whether the `xargs` in a command's prefix was given a replacement string (`-I{}`, `-I %`, `-i`, `-J %`, `--replace=@`). */
@@ -113,9 +107,13 @@ const WGET_FILE_OPTIONS = ['--output-document', '--directory-prefix', '--input-f
 const abbreviates = (name: string, options: readonly string[]): boolean => name.length > 2 && options.some((option) => option.startsWith(name))
 
 /** The tool group a call belongs to (a name from {@link DOWNLOAD_COMMANDS}) and the arguments that group reads. */
-function groupOf(call: Call): { readonly group: string; readonly args: readonly string[] } | undefined {
+function groupOf(call: Call): { readonly group: string; readonly args: readonly string[]; readonly launcher?: string } | undefined {
 	const { tool, args } = call
 	if (['curl', 'wget', 'git', 'gh', 'npm', 'aria2c', 'axel', 'svn', 'hg', 'scp', 'rsync', 'sftp', 'ruby', 'perl'].includes(tool)) return { group: tool, args }
+	// Launchers that fetch a package and run it: read with the tool they belong to (`npx` and `bunx` with npm; `pipx`, `uvx` and `uv tool` with pip).
+	if (tool === 'npx' || tool === 'bunx') return { group: 'npm', args, launcher: tool }
+	if (tool === 'pipx' || tool === 'uvx') return { group: 'pip', args, launcher: tool }
+	if (tool === 'uv' && args[0] === 'tool' && (args[1] === 'run' || args[1] === 'install')) return { group: 'pip', args: args.slice(2), launcher: `uv tool ${args[1]}` }
 	if (/^pip[0-9.]*$/.test(tool)) return { group: 'pip', args }
 	if (tool === 'uv' && args[0] === 'pip') return { group: 'pip', args: args.slice(1) }
 	if (/^python[0-9.]*$/.test(tool)) {
@@ -124,6 +122,16 @@ function groupOf(call: Call): { readonly group: string; readonly args: readonly 
 	}
 	if (tool === 'node' || tool === 'nodejs') return { group: 'node', args }
 	return undefined
+}
+
+/** The words before the first operand (the options of a launcher) and that operand (the package or tool it launches); what follows is the launched tool's own. */
+function headAndFirst(args: readonly string[], valued: ReadonlySet<string>): { readonly head: readonly string[]; readonly first: string | undefined } {
+	for (let i = 0; i < args.length; i++) {
+		const word = args[i] ?? ''
+		if (word === '--') return { head: args.slice(0, i), first: args[i + 1] }
+		if (isFlag(word)) { if (valued.has(word)) i++ } else return { head: args.slice(0, i), first: word }
+	}
+	return { head: args, first: undefined }
 }
 
 /** The operands of a command: its words that are not options, skipping the value of an option that takes one. */
@@ -368,6 +376,48 @@ function ghHit(args: readonly string[]): string | undefined {
 // ---------------------------------------------------------------------------------------------------------------------
 // Package tools, other downloaders, copies
 
+const NPX_VALUE = new Set(['--registry', '--cache', '--userconfig', '-c', '--call', '--node-arg', '--shell', '--loglevel'])
+const PIPX_VALUE = new Set(['--python', '--suffix', '--pip-args', '--index-url', '-i', '--verbose'])
+const UV_SPEC_OPTIONS = new Set(['--from', '--with', '--with-editable', '-w'])
+const UV_VALUE = new Set(['--with-requirements', '--python', '-p', '--index-url', '--extra-index-url', '--index', '-i', '--env-file', '--directory', '--project', '--config-file', '--constraint', '-c', '--override', '--build-constraint', '--refresh-package', '--reinstall-package', '--upgrade-package', '-P', '--python-platform', '--resolution', '--prerelease', '--exclude-newer', '--keyring-provider', '--link-mode', '--cache-dir', '--color'])
+
+/** The values a spec-carrying option has in `args`: `--from X`, `--from=X`. */
+function specValues(args: readonly string[], options: ReadonlySet<string>): string[] {
+	const out: string[] = []
+	for (let i = 0; i < args.length; i++) {
+		const word = args[i] ?? ''
+		const eq = word.indexOf('=')
+		if (options.has(word)) { const value = args[++i]; if (value !== undefined) out.push(value) }
+		else if (word.startsWith('--') && eq > 0 && options.has(word.slice(0, eq))) out.push(word.slice(eq + 1))
+	}
+	return out
+}
+
+/** `npx`, `bunx`, `pipx`, `uvx` and `uv tool run|install` given a URL, a git or host prefix, or `owner/repo`: they fetch it and run it. */
+function launcherHit(launcher: string, args: readonly string[]): string | undefined {
+	const hit = `\`${launcher}\` fetches and runs a package from a URL or a repository, not from the registry`
+	if (launcher === 'npx' || launcher === 'bunx') {
+		const { head, first } = headAndFirst(args, new Set([...NPX_VALUE, '-p', '--package']))
+		const specs = specValues(head, new Set(['-p', '--package']))
+		if (first !== undefined) specs.push(first)
+		return specs.some(isNpmRemote) ? hit : undefined
+	}
+	if (launcher === 'pipx') {
+		const verb = args.findIndex((word) => word === 'install' || word === 'run' || word === 'inject' || word === 'upgrade')
+		if (verb < 0) return undefined
+		const rest = args.slice(verb + 1)
+		// `pipx run` launches its first operand (a name, or a URL to a script) with the rest as its arguments; the other verbs take every operand as a spec.
+		const { head, first } = headAndFirst(rest, new Set([...PIPX_VALUE, '--spec']))
+		const specs = args[verb] === 'run' ? [...specValues(head, new Set(['--spec'])), ...(first === undefined ? [] : [first])] : [...specValues(rest, new Set(['--spec'])), ...operandsOf(rest, new Set([...PIPX_VALUE, '--spec']))]
+		return specs.some(isUrlSpec) ? hit : undefined
+	}
+	// uvx, uv tool run, uv tool install: the tool is the first operand (what follows it is its own arguments).
+	const { head, first } = headAndFirst(args, new Set([...UV_VALUE, ...UV_SPEC_OPTIONS]))
+	const specs = specValues(head, UV_SPEC_OPTIONS)
+	if (first !== undefined) specs.push(first)
+	return specs.some(isUrlSpec) ? hit : undefined
+}
+
 const PIP_VALUE = new Set(['-r', '--requirement', '-c', '--constraint', '-i', '--index-url', '--extra-index-url', '-f', '--find-links', '-t', '--target', '--prefix', '--root', '--python', '--platform', '--abi', '--implementation', '--python-version', '--src', '--cache-dir', '--proxy', '--cert', '--client-cert', '--timeout', '--retries', '--log', '--trusted-host', '--exists-action', '--upgrade-strategy', '--config-settings', '-C', '--only-binary', '--no-binary', '--progress-bar', '--root-user-action', '-d', '--dest'])
 const isUrlSpec = (word: string): boolean => word.includes('://') || /^(?:git|hg|svn|bzr)\+/.test(word)
 
@@ -420,16 +470,16 @@ const RSYNC_VALUE = new Set(['-e', '--rsh', '-f', '--filter', '--exclude', '--in
 // ---------------------------------------------------------------------------------------------------------------------
 // Programs that read code (a text tripwire)
 
-interface Interpreter { readonly shell: boolean; /** The option that carries the program as an argument. */ readonly code: RegExp }
+interface Interpreter { readonly name: string; readonly shell: boolean; /** The option that carries the program as an argument. */ readonly code: RegExp }
 
 function interpreterOf(tool: string): Interpreter | undefined {
-	if (['sh', 'bash', 'zsh', 'dash', 'ksh', 'fish', 'csh', 'tcsh'].includes(tool)) return { shell: true, code: /^-[A-Za-z]*c$/ }
-	if (/^python[0-9.]*$/.test(tool)) return { shell: false, code: /^-[A-Za-z]*c/ }
-	if (tool === 'node' || tool === 'nodejs') return { shell: false, code: /^(?:-[A-Za-z]*[ep]|--eval(?:=|$)|--print(?:=|$))/ }
-	if (tool === 'ruby') return { shell: false, code: /^-[A-Za-z]*e/ }
-	if (tool === 'perl') return { shell: false, code: /^-[A-Za-z]*[eE]/ }
-	if (tool === 'php') return { shell: false, code: /^-r/ }
-	if (tool === 'lua' || tool === 'osascript') return { shell: false, code: /^-e/ }
+	if (['sh', 'bash', 'zsh', 'dash', 'ksh', 'fish', 'csh', 'tcsh'].includes(tool)) return { name: 'shell', shell: true, code: /^-[A-Za-z]*c$/ }
+	if (/^python[0-9.]*$/.test(tool)) return { name: 'python', shell: false, code: /^-[A-Za-z]*c/ }
+	if (tool === 'node' || tool === 'nodejs') return { name: 'node', shell: false, code: /^(?:-[A-Za-z]*[ep]|--eval(?:=|$)|--print(?:=|$))/ }
+	if (tool === 'ruby') return { name: 'ruby', shell: false, code: /^-[A-Za-z]*e/ }
+	if (tool === 'perl') return { name: 'perl', shell: false, code: /^-[A-Za-z]*[eE]/ }
+	if (tool === 'php') return { name: 'php', shell: false, code: /^-r/ }
+	if (tool === 'lua' || tool === 'osascript') return { name: tool, shell: false, code: /^-e/ }
 	return undefined
 }
 
@@ -470,9 +520,10 @@ function scriptHit(group: string, call: Call): string | undefined {
 // Judging a command
 
 /** What one call is, by the tool it runs; `undefined` when this guard has no objection to it alone. */
-function ownHit(group: string, args: readonly string[], call: Call): string | undefined {
+function ownHit(group: string, args: readonly string[], call: Call, launcher?: string): string | undefined {
 	// A request for help fetches nothing. git and gh read their own arguments first (`git -C dir pull --help`, `gh -R o/r release download -h`).
 	if (group !== 'git' && group !== 'gh' && asksForHelp(args)) return undefined
+	if (launcher !== undefined) return launcherHit(launcher, args)
 	switch (group) {
 		case 'curl': return curlHit(args, call)
 		case 'wget': return wgetHit(args, call)
@@ -493,9 +544,54 @@ function ownHit(group: string, args: readonly string[], call: Call): string | un
 /** Tools whose download the next command in a pipeline would run or save. */
 const FETCHERS = new Set(['curl', 'wget'])
 
-/** What a later command in a pipeline does with a download that is piped into it, or `undefined`. */
+/** The only commands that may read a download from a pipe: filters that print text. Everything else after a downloader is refused. */
+const TEXT_SINKS = new Set(['jq', 'head', 'tail', 'grep', 'rg', 'wc', 'less', 'more', 'cat', 'sort', 'uniq', 'cut', 'tr', 'sed', 'awk'])
+/** Code that writes, runs or reaches out, beyond {@link NETWORK_CODE}: a one-liner that filters a download may not contain it (`sys.stdout.write` is output and is fine). */
+const WRITES_OR_RUNS = /\bopen\s*\(|(?<!stdout\.)\bwrite\w*\s*\(|appendFile|createWriteStream|\bsystem\b|\bexec\w*|\bspawn\w*|popen|subprocess|child_process|shutil|\bsocket\b|\bunlink|\brename|\beval\b|__import__|importlib|File\.|IO\.|Dir\.|FileUtils|Open3|Kernel|\b(?:rm|rmdir|mkdir|chmod|chown|copy\w*|symlink|link|truncate|mv|move)\w*\s*\(|%x[{([]|`/
+
+/** Whether a `sed` script has an `e` command or flag, which runs the line as a command (GNU sed). The letter alone is everywhere in a script, so this reads where a command or a flag can stand and refuses a look-alike (`s/a/e /`). */
+const SED_RUNS = /(?:^|[;{}]\s*)e(?:\s|;|}|$)|\/[gIpimM0-9w]*e[gIpimM0-9w]*(?:\s|;|}|$)|[0-9$]e(?:\s|;|}|$)/
+
+/** Whether a `sed` call writes a file, runs a script file or runs a command: `-i`, `--in-place`, `-f`, a `w` command or flag, an `e` command or flag. */
+function sedWrites(args: readonly string[]): boolean {
+	if (args.some((word) => word.startsWith('--in-place') || word.startsWith('--file') || (/^-[A-Za-z]*[if]/.test(word) && !word.startsWith('--')))) return true
+	const scripts = args.map((word) => word.replace(/^(?:--expression=|-e)/, '')).filter((word) => !isFlag(word))
+	return scripts.some((word) => /(?:^|[/;{}\s0-9$])w\s+\S/.test(word) || SED_RUNS.test(word))
+}
+
+/** Whether an `awk` call runs a command, writes a file or reads a program file. A `>` that is a comparison, not after `print`, is fine. */
+function awkRuns(args: readonly string[]): boolean {
+	if (args.some((word) => /^(?:-[fiE]|--file|--include|--exec)/.test(word))) return true
+	return /\bsystem\s*\(|\bprintf?\b[^;}\n]*(?:>|\|)|\|\s*getline|\|&/.test(args.filter((word) => !isFlag(word)).join(' '))
+}
+
+/** Whether a call is one of the text filters, used so that it cannot write, run or fetch (`sort -o`, `rg --pre`, `sed -i`, `awk system(...)`, a one-liner that opens files). */
+function isTextSink(call: Call): boolean {
+	const { tool, args } = call
+	if (TEXT_SINKS.has(tool)) {
+		if (tool === 'sed') return !sedWrites(args)
+		if (tool === 'awk') return !awkRuns(args)
+		if (tool === 'sort') return !args.some((word) => word.startsWith('--output') || word.startsWith('--compress-program') || (/^-[A-Za-z]*o/.test(word) && !word.startsWith('--')))
+		if (tool === 'uniq') return operandsOf(args, new Set(['-f', '-s', '-w'])).length < 2
+		if (tool === 'rg') return !args.some((word) => word.startsWith('--pre') && !word.startsWith('--pre-glob') || word.startsWith('--hostname-bin'))
+		return true
+	}
+	const kind = interpreterOf(tool)
+	if (kind === undefined) return false
+	// `python3 -m json.tool` with options and no file operands is the usual pretty-printer.
+	if (kind.name === 'python' && args[0] === '-m' && args[1] === 'json.tool') return args.slice(2).every((word) => isFlag(word) || /^\d+$/.test(word))
+	// A one-liner that is given as text and neither writes, runs nor reaches out; the strict reading of "read-only".
+	if (kind.name !== 'python' && kind.name !== 'node' && kind.name !== 'ruby') return false
+	if (!args.some((word) => kind.code.test(word))) return false
+	const text = args.join(' ')
+	return !NETWORK_CODE.test(text) && !WRITES_OR_RUNS.test(text)
+}
+
+/** What a later command in a pipeline does with a download that is piped into it, or `undefined` when it is a text-only filter. */
 function sinkHit(fetcher: string, call: Call): string | undefined {
 	const piped = `\`${fetcher}\` is piped into \`${call.tool}\``
+	if (call.cmd.grouped) return `${piped}, a group of commands that this rule does not follow`
+	if (call.xargs) return `${piped} through xargs, which turns the download into arguments`
 	if (readsProgramFromStdin(call)) return `${piped}, which would run what it downloads`
 	if (['tar', 'bsdtar', 'gtar'].includes(call.tool)) {
 		const first = call.args[0] ?? ''
@@ -505,6 +601,7 @@ function sinkHit(fetcher: string, call: Call): string | undefined {
 	if (call.tool === 'tee' && call.args.some((word) => !isFlag(word))) return `${piped}, which would save it to a file`
 	if (call.tool === 'dd' && call.args.some((word) => word.startsWith('of=') && isFile(word.slice(3)))) return `${piped}, which would save it to a file`
 	if (call.cmd.redirects.some(writesFile)) return `${piped}, whose output is redirected into a file`
+	if (!isTextSink(call)) return `${piped}, which is not one of the text-only filters this rule lets read a download (jq, head, tail, grep, rg, wc, less, more, cat, sort, uniq, cut, tr, sed, awk, or a read-only python, node or ruby one-liner)`
 	return undefined
 }
 
@@ -532,7 +629,7 @@ export function refuseDownload(command: string, route: DownloadRoute, rules: Gua
 		downloads.set(cmd.depth, earlier ?? fetcherAt(index))
 		const grouped = groupOf(call)
 		if (grouped !== undefined && enabled.has(grouped.group)) {
-			const what = ownHit(grouped.group, grouped.args, call)
+			const what = ownHit(grouped.group, grouped.args, call, grouped.launcher)
 			if (what !== undefined) return { what }
 		}
 		// Something that was downloaded earlier in this pipeline arrives here.
