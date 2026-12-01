@@ -108,6 +108,8 @@ export interface GuardConfig extends UrlLimits {
 	readonly protectSelf: boolean
 	/** Path patterns DSH's file tools may never write (see protect-write.ts). */
 	readonly protectWrite: readonly string[]
+	/** Refuse every tool call that asks for wider sandbox permissions (sandbox_permissions). */
+	readonly noEscalation: boolean
 }
 /** What `status.json` holds. */
 export interface GuardStatus {
@@ -140,7 +142,7 @@ export interface GuardHooks {
 
 const FETCH_MODES: readonly FetchAsk[] = ['off', 'data', 'query', 'always']
 const LAYERS: readonly Layer[] = ['pre', 'guard', 'execute']
-const KEYS = new Set(['guardTraces', 'extraRoots', 'allow', 'home', 'fetchAsk', 'maxUrlChars', 'maxQueryChars', 'maxOpaqueRun', 'onFailure', 'layers', 'armTimeoutMs', 'heartbeatMs', 'statusDir', 'fetchGuard', 'blockedHosts', 'redact', 'redactTimeoutMs', 'protectSelf', 'protectWrite'])
+const KEYS = new Set(['guardTraces', 'extraRoots', 'allow', 'home', 'fetchAsk', 'maxUrlChars', 'maxQueryChars', 'maxOpaqueRun', 'onFailure', 'layers', 'armTimeoutMs', 'heartbeatMs', 'statusDir', 'fetchGuard', 'blockedHosts', 'redact', 'redactTimeoutMs', 'protectSelf', 'protectWrite', 'noEscalation'])
 
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -181,6 +183,8 @@ export function parseConfig(raw: unknown): GuardConfig {
 	if (typeof redact !== 'boolean') throw new Error('dsh-hardening-kit: redact must be true or false')
 	const protectSelf = record['protectSelf'] ?? true
 	if (typeof protectSelf !== 'boolean') throw new Error('dsh-hardening-kit: protectSelf must be true or false')
+	const noEscalation = record['noEscalation'] ?? false
+	if (typeof noEscalation !== 'boolean') throw new Error('dsh-hardening-kit: noEscalation must be true or false')
 	return {
 		fetchAsk: fetchAsk as FetchAsk,
 		maxUrlChars: positiveInt(record['maxUrlChars'], 'maxUrlChars', DEFAULT_LIMITS.maxUrlChars),
@@ -201,6 +205,7 @@ export function parseConfig(raw: unknown): GuardConfig {
 		redactTimeoutMs: positiveInt(record['redactTimeoutMs'], 'redactTimeoutMs', 5_000),
 		protectSelf,
 		protectWrite: record['protectWrite'] === undefined ? [] : stringList(record['protectWrite'], 'protectWrite'),
+		noEscalation,
 	}
 }
 
@@ -248,6 +253,9 @@ export function checkCall(tool: string, rawArgs: unknown, cwds: readonly string[
 		return refusal(tool, 'its arguments', 'not an object this guard can read')
 	}
 	const args = isRecord(parsed) ? parsed : {}
+	if (policy.noEscalation === true && args['sandbox_permissions'] !== undefined) {
+		return `dsh-hardening-kit: "${tool}" refused: it asks for sandbox_permissions (a wider sandbox for this call). This profile never widens the sandbox for one call; do the work inside the workspace, or ask the user to run it.`
+	}
 	if (protect.length > 0 && WRITE_TOOLS.has(tool)) {
 		for (const field of ['file_path', 'path']) {
 			const path = text(args, field)
@@ -358,7 +366,7 @@ export function sandboxMode(value: string | undefined): SandboxMode {
 export function apply(ctx: GuardContext, raw?: unknown, hooks: GuardHooks = {}): void {
 	const config = parseConfig(raw)
 	// Compiled before anything is mounted, like parseConfig: a bad pattern throws, so DSH reports the row as not activated.
-	const policy: CallPolicy = { protectWrite: compileProtectWrite(config.protectWrite, config.home) }
+	const policy: CallPolicy = { protectWrite: compileProtectWrite(config.protectWrite, config.home), noEscalation: config.noEscalation }
 	const rules = buildRules({ home: config.home, guardTraces: config.guardTraces, extraRoots: config.extraRoots, allow: config.allow })
 	// The status folder too: harden-check trusts status.json, so a session must not be able to forge it (Grok review, v0.1.0).
 	const protect = config.protectSelf ? [...protectedPaths(process.env['DSH_HOME'] ?? join(config.home, '.dsh'), fileURLToPath(new URL('..', import.meta.url))), canonical(config.statusDir)] : []

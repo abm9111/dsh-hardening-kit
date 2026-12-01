@@ -880,3 +880,23 @@ test('parseConfig: protectWrite defaults to [] and refuses a wrong type', () => 
 	assert.throws(() => parseConfig({ protectWrite: '/a/**' }))
 	assert.throws(() => parseConfig({ protectWrite: [3] }))
 })
+
+test('noEscalation: any tool call asking for sandbox_permissions is refused (control: off, or no field)', () => {
+	const rules = buildRules({ home, guardTraces: true, extraRoots: [], allow: [] })
+	const on = { noEscalation: true }
+	for (const [tool, args] of [
+		['bash', { command: 'true', sandbox_permissions: 'danger-full-access', justification: 'x' }],
+		['write', { file_path: join(home, 'x.txt'), content: 'x', sandbox_permissions: 'danger-full-access', justification: 'x' }],
+		['pwsh', { command: 'true', sandbox_permissions: 'workspace-write', justification: 'x' }],
+	] as const) {
+		assert.match(checkCall(tool, args, [home], rules, [], on) ?? '', /^dsh-hardening-kit: ".+" refused: .*sandbox_permissions/, tool)
+		assert.equal(checkCall(tool, args, [home], rules, [], {}), undefined, `${tool} control: off`)
+	}
+	assert.equal(checkCall('bash', { command: 'true' }, [home], rules, [], on), undefined)
+})
+
+test('parseConfig: noEscalation defaults to false and must be a boolean', () => {
+	assert.equal(parseConfig({}).noEscalation, false)
+	assert.equal(parseConfig({ noEscalation: true }).noEscalation, true)
+	assert.throws(() => parseConfig({ noEscalation: 'yes' }))
+})
