@@ -14,8 +14,8 @@ import { existsSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { runCanary } from '../canary.ts'
-import { defaultPreset, findRows, parseRows, unlistedUploaders, type Row } from '../dump.ts'
+import { runCanary, type CanaryResult } from '../canary.ts'
+import { configFlag, configList, defaultPreset, findRows, parseRows, unlistedUploaders, type Row } from '../dump.ts'
 
 type Level = 'PASS' | 'WARN' | 'FAIL'
 interface Check { readonly id: string; readonly level: Level; readonly detail: string }
@@ -99,8 +99,10 @@ if (!argv.includes('--no-canary')) {
 	if (mounted === undefined) add('canary', 'WARN', 'skipped: the guard is not mounted by file path')
 	else {
 		const path = mounted.name.startsWith('file:') ? fileURLToPath(mounted.name) : mounted.name
-		const result = existsSync(path) ? await runCanary(dsh, path) : { ok: false, detail: `the guard file is missing: ${path}` }
-		add('canary', result.ok ? 'PASS' : 'FAIL', result.detail)
+		// The row's own settings go to the canary, so what it proves is what this profile runs.
+		const settings = { protectWrite: configList(mounted.text, 'protectWrite'), noEscalation: configFlag(mounted.text, 'noEscalation') }
+		const result: CanaryResult = existsSync(path) ? await runCanary(dsh, path, settings) : { ok: false, detail: `the guard file is missing: ${path}` }
+		add('canary', !result.ok ? 'FAIL' : result.warn === true ? 'WARN' : 'PASS', result.detail)
 	}
 }
 

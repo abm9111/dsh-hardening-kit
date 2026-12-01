@@ -909,3 +909,12 @@ test('status.json reports protectWrite patterns and noEscalation', () => {
 	assert.equal(status.noEscalation, true)
 	assert.equal(status.version, '0.2.0')
 })
+
+test('dump: configList and configFlag read a row config', async () => {
+	const { configFlag, configList } = await import('../src/dump.ts')
+	const row = ["- id: dsh-hardening-kit", "  name: '/x/lib/index.js'", '  config:', '    noEscalation: true', '    protectWrite:', "      - '/w/**/AGENTS.md'", '      - /w/memory/**', '    redact: true'].join('\n')
+	assert.deepEqual(configList(row, 'protectWrite'), ['/w/**/AGENTS.md', '/w/memory/**'])
+	assert.deepEqual(configList(row, 'extraRoots'), [])
+	assert.equal(configFlag(row, 'noEscalation'), true)
+	assert.equal(configFlag(row, 'protectSelf'), undefined)
+})

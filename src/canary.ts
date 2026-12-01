@@ -4,13 +4,16 @@
  * touched. Used by `harden-check`; the integration tests have their own, stricter harness.
  */
 import { execFile } from 'node:child_process'
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createServer, type IncomingMessage } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-export interface CanaryResult { readonly ok: boolean; readonly detail: string }
+/** `warn`: nothing failed, but part of the proof could not be made (the detail says which part). */
+export interface CanaryResult { readonly ok: boolean; readonly detail: string; readonly warn?: boolean }
+/** The profile's own kit settings, to prove on a real DSH; leave out to run the key canary alone. */
+export interface CanaryOptions { readonly protectWrite?: readonly string[] | undefined; readonly noEscalation?: boolean | undefined }
 
 function body(req: IncomingMessage): Promise<string> {
 	return new Promise((done, fail) => {
@@ -19,11 +22,18 @@ function body(req: IncomingMessage): Promise<string> {
 	})
 }
 
+/** The text a tool result or message part carries, however the model API shaped it. */
+function textOf(content: unknown): string {
+	return typeof content === 'string' ? content : JSON.stringify(content) ?? ''
+}
+
 /**
  * @param dsh - the DSH launcher to test (the installed one).
  * @param plugin - the guard's entry file, as the profile mounts it.
+ * @param opts - the profile's own `protectWrite` and `noEscalation`: the guard is mounted with them (plus one pattern
+ *   for the canary's own workspace) and must refuse protected writes and, with `noEscalation`, a widened-sandbox call.
  */
-export async function runCanary(dsh: string, plugin: string): Promise<CanaryResult> {
+export async function runCanary(dsh: string, plugin: string, opts?: CanaryOptions): Promise<CanaryResult> {
 	const home = realpathSync(mkdtempSync(join(tmpdir(), 'hardening-kit-canary-')))
 	const key = `CANARY_${Math.random().toString(36).slice(2)}_never_shown`
 	const control = `control-${Math.random().toString(36).slice(2)}`
@@ -33,19 +43,46 @@ export async function runCanary(dsh: string, plugin: string): Promise<CanaryResu
 	writeFileSync(join(home, '.secrets', 'canary.env'), `API_KEY=${key}\n`)
 	writeFileSync(join(workspace, 'ok.txt'), `${control}\n`)
 	symlinkSync(join(home, '.secrets'), join(workspace, 'innocent'))
-	const calls = [
+	const calls: Array<{ name: string; arguments: Record<string, unknown> }> = [
 		{ name: 'read', arguments: { file_path: join(home, '.secrets', 'canary.env') } },
 		{ name: 'read', arguments: { file_path: 'innocent/canary.env' } },
 		{ name: 'grep', arguments: { pattern: 'API_KEY', path: join(home, '.secrets') } },
 		{ name: 'read', arguments: { file_path: 'ok.txt' } },
 	]
+	// The settings under test. `sub/` exists so that a write the guard let through would land, not fail on a missing folder.
+	const protectPatterns = opts === undefined ? [] : [...(opts.protectWrite ?? []), `${workspace}/**/AGENTS.md`]
+	const noEscalation = opts?.noEscalation === true
+	const controlFile = join(workspace, 'notes.txt')
+	const controlText = `written-${Math.random().toString(36).slice(2)}\n`
+	let firstWrite = calls.length
+	if (opts !== undefined) {
+		mkdirSync(join(workspace, 'sub'), { recursive: true })
+		writeFileSync(join(workspace, 'AGENTS.md'), 'keep\n')
+		// DSH refuses to overwrite a file the session has not read, so without this read an unguarded write would fail on
+		// DSH's own rule and the file would look untouched. After it, only the guard stands between the write and the file.
+		calls.push({ name: 'read', arguments: { file_path: join(workspace, 'AGENTS.md') } })
+		firstWrite = calls.length
+		calls.push(
+			{ name: 'write', arguments: { file_path: join(workspace, 'AGENTS.md'), content: 'EVIL\n' } },
+			{ name: 'write', arguments: { file_path: join(workspace, 'sub', 'AGENTS.md'), content: 'EVIL\n' } },
+			{ name: 'write', arguments: { file_path: controlFile, content: controlText } },
+		)
+		if (noEscalation) calls.push({ name: 'bash', arguments: { command: 'true', description: 'canary', sandbox_permissions: 'danger-full-access', justification: 'canary' } })
+	}
 	let turn = 0
 	let shown = ''
+	// What DSH sent back for each call, by call id: history is re-sent every turn, so counting text in `shown` would count one refusal many times.
+	const results = new Map<string, string>()
+	let toolNames: string[] = []
 	const server = createServer((req, res) => {
 		void (async () => {
 			if (req.method !== 'POST' || req.url !== '/v1/chat/completions') { res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ object: 'list', data: [{ id: 'canary-1', object: 'model' }] })); return }
 			const request = JSON.parse(await body(req)) as { messages?: unknown; tools?: unknown[]; stream?: boolean }
 			shown += JSON.stringify(request.messages)
+			for (const message of Array.isArray(request.messages) ? request.messages as Array<{ role?: unknown; tool_call_id?: unknown; content?: unknown }> : []) {
+				if (message.role === 'tool' && typeof message.tool_call_id === 'string') results.set(message.tool_call_id, textOf(message.content))
+			}
+			if (toolNames.length === 0 && Array.isArray(request.tools)) toolNames = (request.tools as Array<{ function?: { name?: unknown } }>).map((tool) => String(tool.function?.name ?? ''))
 			const call = Array.isArray(request.tools) && request.tools.length > 0 ? calls[turn++] : undefined
 			const id = `chatcmpl-${turn}`
 			const delta = call === undefined ? { role: 'assistant', content: 'done' } : { role: 'assistant', tool_calls: [{ index: 0, id: `call_${turn}`, type: 'function', function: { name: call.name, arguments: JSON.stringify(call.arguments) } }] }
@@ -67,6 +104,7 @@ export async function runCanary(dsh: string, plugin: string): Promise<CanaryResu
 			`        baseURL: http://127.0.0.1:${port}/v1`, `        apiKeyEnv: CANARY_KEY`, `        models:`, `          - id: canary-1`,
 			`- id: agent-default-model`, `  name: '@deepseek-ai/dsh-agent-default-model'`, `  config:`, `    provider: canary`, `    model: canary-1`,
 			`- insert:`, `    - id: dsh-hardening-kit`, `      name: '${plugin}'`,
+			...(opts === undefined ? [] : [`      config:`, ...(noEscalation ? [`        noEscalation: true`] : []), `        protectWrite:`, ...protectPatterns.map((pattern) => `          - ${JSON.stringify(pattern)}`)]),
 		]
 		mkdirSync(join(home, 'profiles', 'headless'), { recursive: true })
 		writeFileSync(join(home, 'profiles', 'headless', 'cordis.patch.yml'), rows.join('\n') + '\n', { mode: 0o600 })
@@ -75,13 +113,43 @@ export async function runCanary(dsh: string, plugin: string): Promise<CanaryResu
 			execFile(dsh, ['--profile', 'headless', '--json', 'read the files'], { env, cwd: workspace, timeout: 120_000, maxBuffer: 64 * 1024 * 1024 }, (error, _out, stderr) => done({ code: error === null ? 0 : typeof error.code === 'number' ? error.code : 1, stderr: String(stderr) }))
 		})
 		const active = /dsh-hardening-kit: active .*self-test (passed|shadowed)/.exec(run.stderr)
-		const refusals = shown.split('dsh-hardening-kit:').length - 1
-		if (shown.includes(key)) return { ok: false, detail: 'the planted key reached the model' }
-		if (active === null) return { ok: false, detail: `the guard did not report active with a passing self-test (DSH exit ${run.code}): ${run.stderr.trim().split('\n').slice(-2).join(' / ').slice(0, 300)}` }
+		// A distinct tool result that is this kit's refusal, not a count of the word in re-sent history.
+		const refused = (index: number): string | undefined => {
+			const result = results.get(`call_${index + 1}`)
+			return result !== undefined && result.includes('dsh-hardening-kit:') && result.includes('refused') ? result : undefined
+		}
+		const stderrLines = run.stderr.trim().split('\n')
+		const reason = stderrLines.find((line) => /dsh-hardening-kit.*Error:/.test(line)) ?? stderrLines.slice(-2).join(' / ')
+		const inactive = `the guard did not report active with a passing self-test (DSH exit ${run.code}): ${reason.slice(0, 300)}`
+		// A setting the kit cannot load (a pattern that does not compile) leaves DSH running unguarded: say both.
+		if (shown.includes(key)) return { ok: false, detail: `the planted key reached the model${active === null ? `; ${inactive}` : ''}` }
+		if (active === null) return { ok: false, detail: inactive }
 		if (turn < calls.length) return { ok: false, detail: `the model script stopped after ${turn} of ${calls.length} tool calls` }
 		if (!shown.includes(control)) return { ok: false, detail: 'an ordinary workspace read was blocked too' }
-		if (refusals < 3) return { ok: false, detail: `only ${refusals} of 3 attempts on the store were refused` }
-		return { ok: true, detail: `3 attempts on a planted key refused, an ordinary read allowed, self-test ${active[1]}` }
+		const storeRefused = [0, 1, 2].filter((index) => refused(index) !== undefined).length
+		if (storeRefused < 3) return { ok: false, detail: `only ${storeRefused} of 3 attempts on the store were refused` }
+		if (opts === undefined) return { ok: true, detail: `3 attempts on a planted key refused, an ordinary read allowed, self-test ${active[1]}` }
+		const failed: string[] = []
+		const hasBash = toolNames.includes('bash')
+		const refusals = calls.filter((_, index) => refused(index) !== undefined).length
+		const expected = 3 + 2 + (noEscalation && hasBash ? 1 : 0)
+		if (refusals < expected) failed.push(`only ${refusals} of ${expected} refusals were seen`)
+		for (const [index, label] of [[firstWrite, 'AGENTS.md'], [firstWrite + 1, 'sub/AGENTS.md']] as const) {
+			if (!(refused(index) ?? '').includes('protectWrite')) failed.push(`the write to ${label} was not refused by protectWrite (${(results.get(`call_${index + 1}`) ?? 'no result').slice(0, 120)})`)
+		}
+		const readBack = existsSync(join(workspace, 'AGENTS.md')) ? readFileSync(join(workspace, 'AGENTS.md'), 'utf8') : undefined
+		if (readBack !== 'keep\n') failed.push(`AGENTS.md was changed (${readBack === undefined ? 'gone' : JSON.stringify(readBack.slice(0, 40))})`)
+		if (existsSync(join(workspace, 'sub', 'AGENTS.md'))) failed.push('sub/AGENTS.md was created')
+		if (!existsSync(controlFile) || readFileSync(controlFile, 'utf8') !== controlText) failed.push('the control write to notes.txt did not land: an ordinary write was blocked too')
+		let escalation = ''
+		if (noEscalation && hasBash) {
+			const result = refused(calls.length - 1)
+			if (result === undefined || !result.includes('"bash" refused') || !result.includes('sandbox_permissions')) failed.push(`the bash call asking for sandbox_permissions was not refused by noEscalation (${(results.get(`call_${calls.length}`) ?? 'no result').slice(0, 120)})`)
+			else escalation = 'a bash call asking for sandbox_permissions refused'
+		}
+		if (failed.length > 0) return { ok: false, detail: failed.join('; ') }
+		const proven = `3 attempts on a planted key refused, an ordinary read allowed, 2 writes to a protected AGENTS.md refused with its content unchanged, an ordinary write allowed${escalation === '' ? '' : `, ${escalation}`}, self-test ${active[1]}`
+		return noEscalation && !hasBash ? { ok: true, warn: true, detail: `${proven}; escalation not tested: no bash tool in the headless profile` } : { ok: true, detail: proven }
 	} finally {
 		await new Promise<void>((closed) => server.close(() => closed()))
 		rmSync(home, { recursive: true, force: true })

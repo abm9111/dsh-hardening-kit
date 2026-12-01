@@ -65,6 +65,33 @@ export function findRows(rows: readonly Row[], name: string): Row[] {
 	return rows.filter((row) => row.id === name || row.name === name || row.name.includes(name))
 }
 
+function keyPattern(key: string): RegExp {
+	return new RegExp(`^(\\s*)${key.replace(/[\\^$.*+?()[\]{}|]/g, '\\$&')}:(.*)$`)
+}
+
+/** The block list under `key:` in a row's own lines (the dump writes lists as `- value` lines); `[]` when absent. */
+export function configList(rowText: string, key: string): string[] {
+	const lines = rowText.split('\n')
+	const wanted = keyPattern(key)
+	const at = lines.findIndex((line) => wanted.test(line))
+	if (at < 0) return []
+	const keyIndent = (wanted.exec(lines[at] ?? '')?.[1] ?? '').length
+	const values: string[] = []
+	for (let i = at + 1; i < lines.length; i++) {
+		const line = lines[i] ?? ''
+		if (line.trim() === '' || line.trimStart().startsWith('#')) continue
+		if (indentOf(line) <= keyIndent || !line.trimStart().startsWith('- ')) break
+		values.push(unquote(line.trimStart().slice(2)))
+	}
+	return values
+}
+
+/** A `true` or `false` set on `key:` in a row's own lines; `undefined` when the key is absent or holds anything else. */
+export function configFlag(rowText: string, key: string): boolean | undefined {
+	const value = rowText.split('\n').map((line) => keyPattern(key).exec(line)?.[2]?.trim()).find((found) => found !== undefined)
+	return value === 'true' ? true : value === 'false' ? false : undefined
+}
+
 /** The permission preset new sessions start in, when the dump states one. */
 export function defaultPreset(dump: string): string | undefined {
 	const match = /^\s*defaultPreset:\s*(\S+)\s*$/m.exec(dump)
