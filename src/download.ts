@@ -447,6 +447,8 @@ const UV_VALUE = new Set(['--with-requirements', '--python', '-p', '--index-url'
 /** uv's global options that take a value, which can stand before the subcommand: `uv --directory /tmp tool install ...`. */
 const UV_GLOBAL_VALUE = new Set(['--directory', '--project', '--config-file', '--cache-dir', '--color', '--python-preference', '--allow-insecure-host'])
 const UV_RUN_VALUE = new Set([...UV_VALUE, ...UV_GLOBAL_VALUE, '--package', '--module', '-m', '--script', '--gui-script', '--extra', '--group', '--only-group', '--no-group'])
+const UV_RUN_SCRIPT_OPTIONS = new Set(['--script', '--gui-script'])
+const UV_RUN_TARGET_OPTIONS = new Set(['--script', '--gui-script', '--module', '-m'])
 const UV_ADD_SPEC_OPTIONS = new Set(['-e', '--editable', '--git'])
 const UV_ADD_VALUE = new Set([...UV_VALUE, ...UV_GLOBAL_VALUE, '--group', '--extra', '--optional', '--bounds', '--branch', '--tag', '--rev', '--subdirectory', '--script', '--package', '-r', '--requirements'])
 
@@ -484,8 +486,11 @@ function launcherHit(label: string, kind: string, args: readonly string[]): stri
 		return specs.some(isUrlSpec) ? hit : undefined
 	}
 	if (kind === 'uv run') {
-		const { head } = headAndFirst(args, new Set([...UV_RUN_VALUE, ...UV_SPEC_OPTIONS]))
-		return specValues(head, UV_SPEC_OPTIONS).some(isUrlSpec) ? hit : undefined
+		const { head, first } = headAndFirst(args, new Set([...UV_RUN_VALUE, ...UV_SPEC_OPTIONS]))
+		const specs = specValues(head, new Set([...UV_SPEC_OPTIONS, ...UV_RUN_SCRIPT_OPTIONS]))
+		const hasTarget = head.some((word) => UV_RUN_TARGET_OPTIONS.has(word) || word.startsWith('--script=') || word.startsWith('--gui-script=') || word.startsWith('--module='))
+		if (!hasTarget && first !== undefined) specs.push(first)
+		return specs.some(isUrlSpec) ? hit : undefined
 	}
 	if (kind === 'uv add') {
 		const specs = [...specValues(args, UV_ADD_SPEC_OPTIONS), ...operandsOf(args, new Set([...UV_ADD_VALUE, ...UV_ADD_SPEC_OPTIONS]))]
