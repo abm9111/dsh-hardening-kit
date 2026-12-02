@@ -1302,7 +1302,10 @@ test('firmlink: a path spelled through the Data volume prefix meets the rules of
 		assert.notEqual(checkCall('grep', { pattern: 'K', path: `${prefix}${join(home, '.secrets')}` }, [ws], rules), undefined, `grep ${prefix}`)
 		assert.notEqual(checkCall('bash', { command: `cat ${prefix}${join(home, '.secrets', 'api.env')}` }, [ws], rules), undefined, `bash ${prefix}`)
 		// ".." after a link, through the prefix: the kernel's own resolution keeps the prefix, the comparison must not.
-		assert.match(checkCall('write', { file_path: `${prefix}${ws}/h/../config`, content: 'x' }, [ws], rules, [], policy) ?? '', /protectWrite/, `dotdot ${prefix}`)
+		// macOS only: elsewhere the prefix folder does not exist, so the kernel cannot open the spelling at all.
+		if (process.platform === 'darwin') {
+			assert.match(checkCall('write', { file_path: `${prefix}${ws}/h/../config`, content: 'x' }, [ws], rules, [], policy) ?? '', /protectWrite/, `dotdot ${prefix}`)
+		}
 		// Controls: an ordinary file through the prefix is allowed, and so is a look-alike folder name.
 		assert.equal(checkCall('write', { file_path: `${prefix}${join(ws, 'notes.md')}`, content: 'x' }, [ws], rules, [], policy), undefined, `control ${prefix}`)
 		assert.equal(checkCall('read', { file_path: `${prefix}${join(work, 'src', 'a.ts')}` }, [work], rules), undefined, `control read ${prefix}`)
