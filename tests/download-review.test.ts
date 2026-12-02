@@ -475,3 +475,73 @@ test('what the review found that the route still reads by its words: pinned, as 
 	// A `)` inside a here-document that sits inside $(...) ends it early: the command after it is not seen.
 	assert.equal(ask(`echo "$(cat <<EOF\n)\nEOF\ncurl -O ${A})"`), undefined, 'now read, so update the README')
 })
+
+test('review findings 1-4: curl trace/header/stderr files, git flags/insteadOf/all-operands, uv run/add and sed W', () => {
+	refusedWith([
+		// Finding 1: curl trace, dump-header and stderr file writes (and unique prefixes)
+		['curl --trace-ascii out.txt https://example.com/a.tgz', 'curl'],
+		['curl --trace=out.txt https://example.com/a.tgz', 'curl'],
+		['curl --trace-a out.txt https://example.com/a.tgz', 'curl'],
+		['curl --dump-header hdr.txt https://example.com/a.tgz', 'curl'],
+		['curl --dump-h hdr.txt https://example.com/a.tgz', 'curl'],
+		['curl -D hdr.txt https://example.com/a.tgz', 'curl'],
+		['curl -sDhdr.txt https://example.com/a.tgz', 'curl'],
+		['curl --stderr err.txt https://example.com/a.tgz', 'curl'],
+		['curl --std err.txt https://example.com/a.tgz', 'curl'],
+		// Finding 2: git valued flags, all-operands remote check and url.*.insteadOf overrides
+		['git pull --cleanup verbatim/x origin main', 'git pull'],
+		['git fetch --recurse-submodules-default on-demand/x origin main', 'git fetch'],
+		['git pull -F msg/file origin main', 'git pull'],
+		['git pull -m foo/bar origin main', 'git pull'],
+		['git clone --config-env foo/bar=1 https://example.com/o/r.git', 'git clone'],
+		['git fetch ./local https://example.com/o/r.git', 'git fetch'],
+		['git -c url.https://example.com/.insteadOf=local/ clone local/o/r', 'git clone'],
+		['git clone -c url.https://example.com/.insteadOf=local/ local/o/r', 'git clone'],
+		['git --config-env=url.https://example.com/.insteadOf=VAR clone local/o/r', 'git clone'],
+		['git -c url.https://example.com/.insteadOf=local/ fetch local/o/r', 'git fetch'],
+		['git -c url.https://example.com/.insteadOf=local/ pull local/o/r', 'git pull'],
+		['git -c url.https://example.com/.insteadOf=local/ submodule add local/o/r vendor/r', 'git submodule'],
+		['git -curl.https://example.com/.insteadOf=local/ clone local/o/r', 'git clone'],
+		// Finding 3: uv run and uv add
+		['uv run --with git+https://example.com/o/r.git python -c 1', 'uv run'],
+		['uv run -w https://example.com/pkg.whl pytest', 'uv run'],
+		['uv run --with-editable=git+https://example.com/o/r.git tool', 'uv run'],
+		['uv --directory /tmp run --with git+https://example.com/o/r.git tool', 'uv run'],
+		['uv add git+https://example.com/o/r.git', 'uv add'],
+		['uv add https://example.com/pkg-1.0.tar.gz', 'uv add'],
+		['uv add -e git+https://example.com/o/r.git', 'uv add'],
+		['uv add --editable=git+https://example.com/o/r.git', 'uv add'],
+		['uv add --git https://example.com/o/r.git mypkg', 'uv add'],
+		['uv -q add git+https://example.com/o/r.git', 'uv add'],
+		// Finding 4: GNU sed uppercase W command
+		["curl -s https://example.com/a.tgz | sed -n '1,999W out.sh'", 'sed'],
+		["curl -s https://example.com/a.tgz | sed 'W out.sh'", 'sed'],
+		["curl -s https://example.com/a.tgz | sed -e '1p;W out.sh'", 'sed'],
+	])
+	allowed([
+		// Positive controls for Finding 1
+		'curl -s -D - https://example.com/a.tgz',
+		'curl -s --dump-header - https://example.com/a.tgz',
+		'curl -s --dump-header /dev/null https://example.com/a.tgz',
+		'curl -s --trace - https://example.com/a.tgz',
+		'curl -s --stderr - https://example.com/a.tgz',
+		'curl -s --trace-time https://example.com/a.tgz',
+		// Positive controls for Finding 2
+		'git clone ./local dest',
+		'git -c core.autocrlf=false clone ./local dest',
+		'git pull ./local main',
+		'git fetch bundles/offline.bundle',
+		'git pull --cleanup verbatim ./local main',
+		// Positive controls for Finding 3
+		'uv run --with pytest pytest',
+		'uv run -w ruff ruff check',
+		'uv run --with-editable ./local-pkg pytest',
+		'uv run python script.py https://example.com/doc',
+		'uv add requests',
+		'uv add --dev pytest',
+		'uv add -e ./local-pkg',
+		'uv add --group dev ruff',
+		// Positive control for Finding 4
+		"curl -s https://example.com/a.tgz | sed 's/Hello World/Hi/'",
+	])
+})

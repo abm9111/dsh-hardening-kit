@@ -938,7 +938,6 @@ test('what the tripwire catches and what it does not: the dodges, stated one by 
 		// Package tools and clients the list does not name:
 		'pnpm add git+' + GIT_URL,
 		'yarn add github:o/r',
-		'uv add git+' + GIT_URL,
 		'cargo install --git ' + GIT_URL,
 		'go install example.com/x@latest',
 		'gem install x',
@@ -960,7 +959,6 @@ test('what the tripwire catches and what it does not: the dodges, stated one by 
 		'pnpm dlx github:o/r',
 		'yarn dlx github:o/r',
 		"npx -c 'curl -O " + URL_A + "'",
-		'uv run --with git+' + GIT_URL + ' tool',
 		// curl reads ~/.curlrc, which can name a file to write; a plain `curl` is read as what it says
 		'curl -s ' + URL_A,
 		'Invoke-WebRequest https://example.com -OutFile a',

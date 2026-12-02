@@ -266,13 +266,12 @@ home); each became a unit test and a rule-2 check. A model run is a sample, not 
   API's JSON hosts are allowed by design; only `gh api` is read for that header), a spec or a list that lives in a file
   (`pip install -r requirements.txt`, `npm ci`, `make fetch`), a `curl` whose `~/.curlrc` names a file to write, and a
   tool the list does not name (`aws s3 cp`, `docker pull`, `yt-dlp`, `huggingface-cli`, `ftp`, `nc`, `socat`, `rclone`,
-  `gsutil`, `/dev/tcp`; package tools `pnpm` (`pnpm dlx`, `pnpm add`), `yarn` (`yarn dlx`, `yarn add`), `uv add`,
-  `uv run --with git+...`, `npx -c '...'`, `cargo install --git`, `go install`, `gem`, `brew`;
+  `gsutil`, `/dev/tcp`; package tools `pnpm` (`pnpm dlx`, `pnpm add`), `yarn` (`yarn dlx`, `yarn add`), `npx -c '...'`, `cargo install --git`, `go install`, `gem`, `brew`;
   git and gh verbs `git lfs pull`, `git subtree pull`, `gh pr checkout`, `gh repo sync`, `gh extension install`), a
   PowerShell cmdlet in `pwsh`, `run_code`, a `web_fetch` whose result a file tool then writes, a package index or
   registry on another host (`pip install --index-url https://other.example/simple name`), and a command typed into a
   terminal in several `terminal_send` calls (each call is read alone) are not seen. The text filters allowed after a
-  downloader are read by their words, so `sed` with a replacement that holds `w ` or a lone `e` (`s/a/e /`) is refused as the
+  downloader are read by their words, so `sed` with a replacement that holds `w ` or `W ` or a lone `e` (`s/a/e /`) is refused as the
   command it resembles, and an `xargs` that has no command of its own (`curl ... | xargs`) is not seen. Only the first 64 KiB of a command is read. The
   one-liner tripwire trips on the word and not on the call (`urllib.parse` counts as `urllib`). Pair it with something
   that enforces: the sandbox runner for commands, and the route you name for the files.
@@ -366,13 +365,13 @@ shell's quoting: a `)` inside quotes, after a backslash, in a comment or ending 
 `-c` list), `script -q <file>` and the like, so `\curl`, `/usr/bin/curl`, `CURL`, `C=curl; $C` and `$(which curl)` read as
 `curl`):
 
-- `curl` with `-o`, `-O`, `--output`, `--remote-name` or a redirect (`>`, `>>`, `&>`) into a file (curl and wget accept a unique
-  prefix of a long option, so a prefix of a file-writing one is refused too: curl `--out`, `--remote-n`, `--conf`, `--output-dir`;
-  wget `--output-d`, `--dir`, `--in`; the full `--output` and `--output-document` keep their precise reading, so a device
-  target such as `--output /dev/null` stays allowed); `wget` unless it writes
+- `curl` with `-o`, `-O`, `-D`, `--output`, `--remote-name`, `--dump-header`, `--trace`, `--trace-ascii`, `--stderr` or a redirect (`>`, `>>`, `&>`) into a file (curl and wget accept a unique
+  prefix of a long option, so a prefix of a file-writing one is refused too: curl `--out`, `--remote-n`, `--conf`, `--output-dir`, `--dump-h`, `--trace-a`, `--std`;
+  wget `--output-d`, `--dir`, `--in`; the full `--output`, `--dump-header`, `--trace`, `--trace-ascii`, `--stderr` and `--output-document` keep their precise reading, so a device
+  target such as `--output /dev/null` or `-D -` stays allowed); `wget` unless it writes
   to standard output (`-O -`) or only checks (`--spider`); either one piped into anything but a text-only filter: after
   a downloader a pipeline may hold only `jq`, `head`, `tail`, `grep`, `rg`, `wc`, `less`, `more`, `cat`, `sort`, `uniq`,
-  `cut`, `tr`, `sed` (no `-i`, `-f`, `w` or `e`), `awk` (no `system`, `getline`, program file or redirection), a
+  `cut`, `tr`, `sed` (no `-i`, `-f`, `w`, `W` or `e`), `awk` (no `system`, `getline`, program file or redirection), a
   `python3`/`node`/`ruby` one-liner given with `-c`/`-e` that opens no file, runs nothing and reaches out nowhere (the
   strict reading of read-only), and `python3 -m json.tool`; anything else is refused, whether it is a shell
   (`| sh`, `| sudo bash`, `| busybox sh`), an unpacker (`| tar x`, `| unzip -`, `| cpio -i`), a writer (`| tee f`,
@@ -391,7 +390,7 @@ shell's quoting: a `)` inside quotes, after a backslash, in a comment or ending 
 - `git clone` of anything but a place on this machine (a local clone that also takes submodules, `--recurse-submodules`, is
   refused: they come from their own URLs), `git fetch` and `git pull` (they download from a remote, named or
   not, unless the source given is a local path), `git submodule update`, `git submodule add` of a remote, `git remote
-  update` and `git archive --remote`; `gh repo clone`, `gh gist clone`, `gh repo fork --clone`, `gh release download`,
+  update`, `git archive --remote`, and any `clone`/`fetch`/`pull`/`submodule add` carrying a `url.*.insteadOf` or `url.*.pushInsteadOf` config override; `gh repo clone`, `gh gist clone`, `gh repo fork --clone`, `gh release download`,
   `gh run download` and a `gh api` call for a tarball, a zipball, a release asset or raw file content. Under `xargs` with a
   replacement string (`-I{}`, `-i`, `-J %`, `--replace`) `git clone`, `fetch`, `pull` and `submodule add` are refused
   whatever the placeholder looks like (`xargs -I{} git clone ./{}`): it stands for text nobody has read.
@@ -400,7 +399,7 @@ shell's quoting: a `)` inside quotes, after a backslash, in a comment or ending 
   spec, `owner/repo` or a named one (`pkg@github:o/r`, `pkg@git@host:o/r.git`), `npm create`/`init` of such a spec; the
   launchers that fetch and run (`npx`, `bunx` and `npm exec`/`x` given a URL, `github:`, `git+` or `owner/repo`, also
   through `--package`/`-p`; `uvx`, `uv tool run` and `uv tool install` given such a spec or `--from`/`--with` (after the
-  package for `install`); `pipx install`, `run` (also `--spec`), `inject` and `upgrade` given a URL or `git+` spec; they
+  package for `install`); `uv run` (`--from`/`--with`/`--with-editable`/`-w`), `uv add` (a URL, `git+`, `--editable`/`-e` or `--git`), `pipx install`, `run` (also `--spec`), `inject` and `upgrade` given a URL or `git+` spec; they
   are read as part of `npm` and `pip` in `commands`); `file://` specs are paths on this machine and pass; `aria2c`,
   `axel` and `sftp` (unless asked only for help or the version); `svn checkout`/`co`/`export`/`update`/`switch`,
   `hg clone`/`pull`; `scp` and `rsync` with a remote source (`host:path`, `user@host:path`, `rsync://`) and a destination

@@ -101,7 +101,7 @@ function asksForHelp(args: readonly string[]): boolean {
 }
 
 /** Long options that name a file to write or a list of files to fetch; tools accept any unique prefix of a long option, so a prefix of one counts as the option. */
-const CURL_FILE_OPTIONS = ['--output', '--output-dir', '--remote-name', '--remote-name-all', '--remote-header-name', '--config']
+const CURL_FILE_OPTIONS = ['--output', '--output-dir', '--remote-name', '--remote-name-all', '--remote-header-name', '--config', '--dump-header', '--trace', '--trace-ascii', '--stderr']
 const WGET_FILE_OPTIONS = ['--output-document', '--directory-prefix', '--input-file']
 /** Whether `name` (`--out`, `--remote-n`) is an abbreviation of, or is, one of `options`. The bare `--` is not. */
 const abbreviates = (name: string, options: readonly string[]): boolean => name.length > 2 && options.some((option) => option.startsWith(name))
@@ -118,6 +118,7 @@ function groupOf(call: Call): { readonly group: string; readonly args: readonly 
 		// uv's global options can come first: `uv -q pip install ...`, `uv --directory /tmp tool install ...`.
 		const { verb, rest } = splitVerb(args, UV_GLOBAL_VALUE)
 		if (verb === 'pip') return { group: 'pip', args: rest }
+		if (verb === 'run' || verb === 'add') return { group: 'pip', args: rest, launcher: `uv ${verb}` }
 		if (verb === 'tool') {
 			const inner = splitVerb(rest, UV_GLOBAL_VALUE)
 			if (inner.verb === 'run' || inner.verb === 'install') return { group: 'pip', args: inner.rest, launcher: `uv tool ${inner.verb}` }
@@ -227,7 +228,7 @@ const CURL_SHORT_VALUE = 'AbcCdDeEFHKmoPQrtTuUwxXyYz'
 const CURL_LONG_VALUE = new Set([
 	'--header', '--data', '--data-raw', '--data-binary', '--data-urlencode', '--data-ascii', '--json', '--user', '--user-agent', '--request', '--proxy', '--proxy-user', '--cookie', '--cookie-jar', '--referer',
 	'--max-time', '--connect-timeout', '--retry', '--retry-delay', '--retry-max-time', '--write-out', '--output-dir', '--form', '--form-string', '--upload-file', '--range', '--resolve', '--connect-to', '--cacert',
-	'--cert', '--key', '--capath', '--interface', '--limit-rate', '--max-filesize', '--dump-header', '--config', '--trace', '--trace-ascii', '--time-cond', '--continue-at', '--ftp-port', '--quote',
+	'--cert', '--key', '--capath', '--interface', '--limit-rate', '--max-filesize', '--config', '--time-cond', '--continue-at', '--ftp-port', '--quote',
 	'--proxy-header', '--oauth2-bearer', '--aws-sigv4', '--url-query', '--max-redirs', '--speed-limit', '--speed-time', '--keepalive-time', '--local-port', '--noproxy', '--proto', '--proto-redir', '--request-target',
 ])
 
@@ -248,6 +249,7 @@ function curlHit(args: readonly string[], call: Call): string | undefined {
 			if (name === '--head') head = true
 			else if (name === '--remote-name' || name === '--remote-name-all') toDisk ??= `\`curl ${name}\` writes the response to a file named after the URL`
 			else if (name === '--output') { const target = take(); if (target === undefined || isFile(target)) toDisk ??= '`curl --output` writes the response to a file' }
+			else if (name === '--dump-header' || name === '--trace' || name === '--trace-ascii' || name === '--stderr') { const target = take(); if (target === undefined || isFile(target)) toDisk ??= `\`curl ${name}\` writes response or trace data to a file` }
 			else if (name === '--url') { const url = take(); if (url !== undefined) urls.push(url) }
 			else if (name === '--config') { take(); toDisk ??= CURL_CONFIG }
 			else if (abbreviates(name, CURL_FILE_OPTIONS)) { take(); toDisk ??= `\`curl ${name}\` is, or abbreviates, an option that names a file to write` }
@@ -263,6 +265,7 @@ function curlHit(args: readonly string[], call: Call): string | undefined {
 					const rest = word.slice(k + 1)
 					const value = rest !== '' ? rest : args[++i]
 					if (letter === 'o' && (value === undefined || isFile(value))) toDisk ??= '`curl -o` writes the response to a file'
+					else if (letter === 'D' && (value === undefined || isFile(value))) toDisk ??= '`curl -D` writes response headers to a file'
 					else if (letter === 'K') toDisk ??= CURL_CONFIG
 					break
 				}
@@ -334,9 +337,24 @@ function wgetHit(args: readonly string[], call: Call): string | undefined {
 // git, gh
 
 const GIT_GLOBAL_VALUE = new Set(['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--super-prefix', '--config-env', '--attr-source'])
-const GIT_CLONE_VALUE = new Set(['-b', '--branch', '-o', '--origin', '--depth', '-j', '--jobs', '--reference', '--reference-if-able', '--template', '--separate-git-dir', '--filter', '--shallow-since', '--shallow-exclude', '-u', '--upload-pack', '-c', '--config', '--bundle-uri', '--ref-format', '--revision', '--server-option'])
-const GIT_FETCH_VALUE = new Set(['--depth', '--deepen', '-j', '--jobs', '--upload-pack', '--shallow-since', '--shallow-exclude', '-o', '--server-option', '--filter', '--refmap', '--negotiation-tip', '-s', '--strategy', '-X', '--strategy-option'])
+const GIT_CLONE_VALUE = new Set(['-b', '--branch', '-o', '--origin', '--depth', '-j', '--jobs', '--reference', '--reference-if-able', '--template', '--separate-git-dir', '--filter', '--shallow-since', '--shallow-exclude', '-u', '--upload-pack', '-c', '--config', '--config-env', '--bundle-uri', '--ref-format', '--revision', '--server-option'])
+const GIT_FETCH_VALUE = new Set(['--depth', '--deepen', '-j', '--jobs', '--upload-pack', '--shallow-since', '--shallow-exclude', '-o', '--server-option', '--filter', '--refmap', '--negotiation-tip', '-s', '--strategy', '-X', '--strategy-option', '--cleanup', '--recurse-submodules-default', '-F', '--file', '-m', '--message', '--into-name'])
 const GIT_SUBMODULE_VALUE = new Set(['-b', '--branch', '--name', '--reference', '--depth', '--jobs', '-j'])
+
+/** Whether a `-c`, `--config` or `--config-env` setting overrides git's URL rewriting (`url.*.insteadOf` / `pushInsteadOf`), which turns a local-looking argument into a remote fetch. */
+function gitConfigRewritesUrl(args: readonly string[]): boolean {
+	for (let i = 0; i < args.length; i++) {
+		const word = args[i] ?? ''
+		if (word === '--') break
+		let value: string | undefined
+		if (word === '-c' || word === '--config' || word === '--config-env') value = args[++i]
+		else if (word.startsWith('--config=')) value = word.slice('--config='.length)
+		else if (word.startsWith('--config-env=')) value = word.slice('--config-env='.length)
+		else if (word.startsWith('-c') && word.length > 2) value = word.slice(2)
+		if (value !== undefined && /^url\..*\.(?:push)?insteadof(?:=|$)/i.test(value)) return true
+	}
+	return false
+}
 
 function gitHit(args: readonly string[], call: Call): string | undefined {
 	let at = 0
@@ -349,14 +367,18 @@ function gitHit(args: readonly string[], call: Call): string | undefined {
 		return `\`git ${sub === 'submodule' ? 'submodule add' : sub}\` fetches whatever the xargs placeholder stands for`
 	}
 	if (sub === 'clone') {
-		const source = operandsOf(rest, GIT_CLONE_VALUE)[0]
+		if (gitConfigRewritesUrl(args)) return '`git clone` uses a `url.*.insteadOf` config override that can redirect a local path to a remote'
+		const operands = operandsOf(rest, GIT_CLONE_VALUE)
 		const submodules = rest.some((word) => word === '--recursive' || word === '--recurse-submodules' || word.startsWith('--recurse-submodules=') || word === '--shallow-submodules')
-		if (source === undefined) return call.xargs ? '`git clone` clones the repositories it is given' : undefined
+		if (operands.length === 0) return call.xargs ? '`git clone` clones the repositories it is given' : undefined
 		// A clone from a place on this machine downloads nothing, unless it also fetches submodules from their own URLs.
-		return isRemoteSpec(source) || submodules ? '`git clone` copies a repository from another place' : undefined
+		return operands.some(isRemoteSpec) || submodules ? '`git clone` copies a repository from another place' : undefined
 	}
 	if (sub === 'fetch' || sub === 'pull') {
-		const source = operandsOf(rest, GIT_FETCH_VALUE)[0]
+		if (gitConfigRewritesUrl(args)) return `\`git ${sub}\` uses a \`url.*.insteadOf\` config override that can redirect a local path to a remote`
+		const operands = operandsOf(rest, GIT_FETCH_VALUE)
+		const source = operands[0]
+		if (operands.some(isRemoteSpec)) return `\`git ${sub}\` downloads from a remote`
 		// With no source, or a remote's name, the remote is wherever its URL points: that is a download. A path (with a slash and no host) is not.
 		return source !== undefined && (isLocalPath(source) || (source.includes('/') && !isRemoteSpec(source))) ? undefined : `\`git ${sub}\` downloads from a remote`
 	}
@@ -366,7 +388,7 @@ function gitHit(args: readonly string[], call: Call): string | undefined {
 		const [verb, source] = operandsOf(rest, GIT_SUBMODULE_VALUE)
 		// `--no-fetch` (`-N`) is the option that says not to.
 		if (verb === 'update') return rest.some((word) => word === '--no-fetch' || (/^-[A-Za-z]+$/.test(word) && word.includes('N'))) ? undefined : '`git submodule update` downloads submodules from their recorded URLs'
-		if (verb === 'add' && source !== undefined && isRemoteSpec(source)) return '`git submodule add` clones a repository from another place'
+		if (verb === 'add' && (gitConfigRewritesUrl(args) || (source !== undefined && isRemoteSpec(source)))) return '`git submodule add` clones a repository from another place'
 	}
 	return undefined
 }
@@ -424,6 +446,9 @@ const UV_SPEC_OPTIONS = new Set(['--from', '--with', '--with-editable', '-w'])
 const UV_VALUE = new Set(['--with-requirements', '--python', '-p', '--index-url', '--extra-index-url', '--index', '-i', '--env-file', '--constraint', '-c', '--override', '--build-constraint', '--refresh-package', '--reinstall-package', '--upgrade-package', '-P', '--python-platform', '--resolution', '--prerelease', '--exclude-newer', '--keyring-provider', '--link-mode'])
 /** uv's global options that take a value, which can stand before the subcommand: `uv --directory /tmp tool install ...`. */
 const UV_GLOBAL_VALUE = new Set(['--directory', '--project', '--config-file', '--cache-dir', '--color', '--python-preference', '--allow-insecure-host'])
+const UV_RUN_VALUE = new Set([...UV_VALUE, ...UV_GLOBAL_VALUE, '--package', '--module', '-m', '--script', '--gui-script', '--extra', '--group', '--only-group', '--no-group'])
+const UV_ADD_SPEC_OPTIONS = new Set(['-e', '--editable', '--git'])
+const UV_ADD_VALUE = new Set([...UV_VALUE, ...UV_GLOBAL_VALUE, '--group', '--extra', '--optional', '--bounds', '--branch', '--tag', '--rev', '--subdirectory', '--script', '--package', '-r', '--requirements'])
 
 /** The values a spec-carrying option has in `args`: `--from X`, `--from=X`. */
 function specValues(args: readonly string[], options: ReadonlySet<string>): string[] {
@@ -456,6 +481,14 @@ function launcherHit(label: string, kind: string, args: readonly string[]): stri
 		// `pipx run` launches its first operand (a name, or a URL to a script) with the rest as its arguments; the other verbs take every operand as a spec.
 		const { head, first } = headAndFirst(rest, new Set([...PIPX_VALUE, '--spec']))
 		const specs = verb === 'run' ? [...specValues(head, new Set(['--spec'])), ...(first === undefined ? [] : [first])] : [...specValues(rest, new Set(['--spec'])), ...operandsOf(rest, new Set([...PIPX_VALUE, '--spec']))]
+		return specs.some(isUrlSpec) ? hit : undefined
+	}
+	if (kind === 'uv run') {
+		const { head } = headAndFirst(args, new Set([...UV_RUN_VALUE, ...UV_SPEC_OPTIONS]))
+		return specValues(head, UV_SPEC_OPTIONS).some(isUrlSpec) ? hit : undefined
+	}
+	if (kind === 'uv add') {
+		const specs = [...specValues(args, UV_ADD_SPEC_OPTIONS), ...operandsOf(args, new Set([...UV_ADD_VALUE, ...UV_ADD_SPEC_OPTIONS]))]
 		return specs.some(isUrlSpec) ? hit : undefined
 	}
 	// uvx, uv tool run, uv tool install: the tool is the first operand.
@@ -678,11 +711,11 @@ const RUBY_RUNS = /`|%x[{([]/
 /** Whether a `sed` script has an `e` command or flag, which runs the line as a command (GNU sed). The letter alone is everywhere in a script, so this reads where a command or a flag can stand and refuses a look-alike (`s/a/e /`). */
 const SED_RUNS = /(?:^|[;{}]\s*)e(?:\s|;|}|$)|\/[gIpimM0-9w]*e[gIpimM0-9w]*(?:\s|;|}|$)|[0-9$]e(?:\s|;|}|$)/
 
-/** Whether a `sed` call writes a file, runs a script file or runs a command: `-i`, `--in-place`, `-f`, a `w` command or flag, an `e` command or flag. */
+/** Whether a `sed` call writes a file, runs a script file or runs a command: `-i`, `--in-place`, `-f`, a `w`/`W` command or flag, an `e` command or flag. */
 function sedWrites(args: readonly string[]): boolean {
 	if (args.some((word) => word.startsWith('--in-place') || word.startsWith('--file') || (/^-[A-Za-z]*[if]/.test(word) && !word.startsWith('--')))) return true
 	const scripts = args.map((word) => word.replace(/^(?:--expression=|-e)/, '')).filter((word) => !isFlag(word))
-	return scripts.some((word) => /(?:^|[/;{}\s0-9$])w\s+\S/.test(word) || SED_RUNS.test(word))
+	return scripts.some((word) => /(?:^|[/;{}\s0-9$])[wW]\s+\S/.test(word) || SED_RUNS.test(word))
 }
 
 /** Whether an `awk` call runs a command, writes a file or reads a program file. A `>` that is a comparison, not after `print`, is fine. */
