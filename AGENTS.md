@@ -47,7 +47,7 @@ A test value that looks like a real credential is a leak: build it from parts, a
 Each line is a documented limit in README "Limits". Record it; never trade a guarantee away to remove it.
 
 - Without `--sandbox`, commands are unconfined: rules 2 and 6 read command text only, so a path built at run time or
-  by a script is not seen, only the first 64 KiB is read (a command unread within 750 ms is refused), and a command
+  by a script is not seen, only the first 64 KiB is read (a command unread within 750 ms, or one that expands past about 1 MiB, is refused), and a command
   can send data out.
 - An unset variable reads as home, so an ordinary `grep -r TODO $SRC` (or a `$(...)` output) can be refused.
 - The OS sandbox does not keep commands away from `.env` files: only the plugin's file-tool rule covers them. On

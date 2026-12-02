@@ -214,7 +214,7 @@ home); each became a unit test and a rule-2 check. A model run is a sample, not 
 
 - Without `--sandbox`, commands are not confined: rules 2 and 6 read the command text, so a path built any other way
   at run time (`cd` into a folder and then a relative name, an encoded name, a script) is not seen, only the first
-  64 KiB of a command is read (a command that cannot be read within 750 ms is refused), and a command can send data
+  64 KiB of a command is read (a command that cannot be read within 750 ms, or that expands past about 1 MiB of text in all, is refused), and a command can send data
   out. Reading an unset variable as home can refuse an ordinary command such as `grep -r TODO $SRC` when `SRC` comes
   from the environment (or even `echo "$f $g"`), or `grep -r TODO $(git rev-parse --show-toplevel)` (the output of `$(...)` is unknown and read
   as home the same way). The older literal check reads the whole text, comments included. With it, the
@@ -276,6 +276,19 @@ home); each became a unit test and a rule-2 check. A model run is a sample, not 
   command it resembles, and an `xargs` that has no command of its own (`curl ... | xargs`) is not seen. Only the first 64 KiB of a command is read. The
   one-liner tripwire trips on the word and not on the call (`urllib.parse` counts as `urllib`). Pair it with something
   that enforces: the sandbox runner for commands, and the route you name for the files.
+- More that `downloadRoute` reads by its words and so misses or over-reads (each is pinned by a test, so a change shows up as a red
+  one): a download held in a variable and written later (`x=$(curl u); echo "$x" > f`); `requests.post`, `requests.Session()`,
+  `http.client`, `httpx`, `socket`, `subprocess` and a destructured `const { get } = require('node:https')` in a one-liner (the
+  tripwire names `requests.get`, `urlopen`, `urllib`, `http.get`, `Net::HTTP`, `LWP` and a bare `fetch(`); a python or node
+  one-liner that saves or unpacks what it reads from a pipe (`zipfile.ZipFile(...).extractall`, `fs.cpSync('/dev/stdin', ...)`:
+  only code that opens, writes, runs or reaches out by name is refused after a downloader); `xargs -I{} scp {} .` and
+  `xargs -I{} rsync -av {} dest` (`scp` and `rsync` do not read the placeholder); an unknown value followed by a slash is read as
+  a path (`"$(echo host:)/src"` is not seen as a host); `awk` with a `>` or `|` anywhere after `print` in the same statement,
+  even in a string or a comparison in parentheses (`print ($1 > 0 ? "a" : "b")`), is refused as a redirection; a prefix assignment
+  that holds a download (`VERSION=$(curl ...) make | tee build.log`) makes the pipe after it a pipe from a download;
+  `diff <(curl a) <(curl b)` is refused (`diff` is not on the text-filter list); a `)` inside a here-document that sits inside
+  `$(...)` ends it early. Each construct that is read (a group, a substitution, a script) costs the text it holds toward a limit of
+  about 1 MiB in all, and a read that takes longer than 750 ms stops: both are refused as too complex to read, for the path rules too.
 - A path is resolved when the guard checks the call, and DSH opens it a moment later (the execute layer checks again
   just before the tool body). A command running in the background can swap a link in between, so the file DSH opens
   may not be the one that was checked: a time-of-check race. Only an OS sandbox that denies the path closes it.
@@ -346,7 +359,8 @@ The refusal names the tool it found, repeats your message and says that the owne
 With the key absent nothing changes: the rule is off, and a config with an unknown sub-key, no `message`, an empty
 `commands` list or a name that is not on the list stops the mount like any other bad key.
 
-What it refuses, by the tool the command runs (read as rule 2 reads a command: quotes, escapes, variables, `$(...)`,
+What it refuses, by the tool the command runs (read as rule 2 reads a command: quotes, escapes, variables, `$(...)` (with the
+shell's quoting: a `)` inside quotes, after a backslash, in a comment or ending a `case` pattern does not close it),
 `bash -c`, `eval` (all its words, options included), `watch`, `env -S '...'`, here-documents a shell reads, and the prefixes
 `env`, `command`, `exec`, `nohup`, `time`, `sudo`, `xargs`, `setsid`, `ionice`, `chronic`, `taskset` (with its mask or
 `-c` list), `script -q <file>` and the like, so `\curl`, `/usr/bin/curl`, `CURL`, `C=curl; $C` and `$(which curl)` read as
@@ -364,7 +378,13 @@ What it refuses, by the tool the command runs (read as rule 2 reads a command: q
   (`| sh`, `| sudo bash`, `| busybox sh`), an unpacker (`| tar x`, `| unzip -`, `| cpio -i`), a writer (`| tee f`,
   `| sponge f`, `| dd of=f`, `| install /dev/stdin f`), `xargs`, a group (`| (cd /tmp && sh)`, `| { cat; }`), a loop or an
   unknown command, or one of the allowed filters with its output sent to a file (`| jq . > out.json`); either one whose output supplies a program
-  (`bash -c "$(curl ...)"`, `eval "$(wget -qO- ...)"`, `source <(curl ...)`); `curl -K`/`--config` (its options come from a
+  (`bash -c "$(curl ...)"`, `eval "$(wget -qO- ...)"`, `source <(curl ...)`, `$(curl ...)` run as a command, and a here-string,
+  here-document or `< <(curl ...)` that feeds a shell or an interpreter that reads its program from its input); a download
+  that something holds is followed out of it: a group, loop or `case` (`(curl u) > f`, `{ curl u; } | sh`,
+  `for ...; do curl u; done > f`), `bash -c`, `eval`, `env -S` or `watch` (`bash -c 'curl u' | tar xz`) and a `$(...)` or backquote
+  (`printf %s "$(curl u)" > f`, `echo "$(curl u)" | tee f`) are refused when they are redirected into a file, piped into
+  anything that is not a text filter, or fed to a command that is not one; a `<(curl u)` given to anything but a text filter
+  (`tar -xzf <(curl u)`, `python3 script.py <(curl u)`) is refused too; `curl -K`/`--config` (its options come from a
   file this rule cannot read); and any `curl` or `wget` to `github.com`, `gist.github.com`, `codeload.github.com` or a
   `githubusercontent.com` host, or to a tarball, zipball or release-asset path on `api.github.com`, whatever it does with
   the output (a `curl -I`/`--head` to them stays allowed; the rest of `api.github.com` is JSON and stays allowed).
@@ -375,15 +395,21 @@ What it refuses, by the tool the command runs (read as rule 2 reads a command: q
   `gh run download` and a `gh api` call for a tarball, a zipball, a release asset or raw file content. Under `xargs` with a
   replacement string (`-I{}`, `-i`, `-J %`, `--replace`) `git clone`, `fetch`, `pull` and `submodule add` are refused
   whatever the placeholder looks like (`xargs -I{} git clone ./{}`): it stands for text nobody has read.
-- `pip download`, `pip install` (also `python -m pip` and `uv pip`) of a URL or a version-control spec, `npm pack` and
-  `npm install` of a URL, a git spec or `owner/repo`; the launchers that fetch and run (`npx` and `bunx` given a URL,
-  `github:`, `git+` or `owner/repo`, also through `--package`/`-p`; `uvx`, `uv tool run` and `uv tool install` given such a
-  spec or `--from`/`--with`; `pipx install`, `run` (also `--spec`), `inject` and `upgrade` given a URL or `git+` spec; they
-  are read as part of `npm` and `pip` in `commands`); `aria2c`, `axel` and `sftp` (unless asked only for help or the
-  version); `svn checkout`/`co`/`export`, `hg clone`/`pull`; `scp` and `rsync` with a remote source (`host:path`,
-  `user@host:path`, `rsync://`).
+- `pip download` and `pip wheel`, `pip install` (also `python -m pip`, `python -Im pip`, `python -mpip` and `uv pip`, with
+  pip's and uv's options before the verb) of a URL or a version-control spec, `npm pack` and `npm install` of a URL, a git
+  spec, `owner/repo` or a named one (`pkg@github:o/r`, `pkg@git@host:o/r.git`), `npm create`/`init` of such a spec; the
+  launchers that fetch and run (`npx`, `bunx` and `npm exec`/`x` given a URL, `github:`, `git+` or `owner/repo`, also
+  through `--package`/`-p`; `uvx`, `uv tool run` and `uv tool install` given such a spec or `--from`/`--with` (after the
+  package for `install`); `pipx install`, `run` (also `--spec`), `inject` and `upgrade` given a URL or `git+` spec; they
+  are read as part of `npm` and `pip` in `commands`); `file://` specs are paths on this machine and pass; `aria2c`,
+  `axel` and `sftp` (unless asked only for help or the version); `svn checkout`/`co`/`export`/`update`/`switch`,
+  `hg clone`/`pull`; `scp` and `rsync` with a remote source (`host:path`, `user@host:path`, `rsync://`) and a destination
+  on this machine (an upload to another host fetches nothing, and passes).
 - `python -c`, `node -e`, `ruby -e` and `perl -e` (also a program read from standard input) whose text contains
-  `urlopen`, `urllib`, `requests.get`, `fetch(`, `http.get`/`https.get`/`.request(`, `Net::HTTP` or `LWP`.
+  `urlopen`, `urllib`, `requests.get`, a bare `fetch(` (in `node`; `ENV.fetch(` and `.fetch(` are lookups),
+  `http.get`/`https.get`/`.request(`, `Net::HTTP` or `LWP`. The options are read as the interpreter reads them: a `-c`, `-p`
+  or `-e` after the script or the module (`python3 -m pytest -c pyproject.toml`, `node server.js -p 3000`,
+  `ruby bin/rspec -e "..."`) belongs to that program, and `python3 -W ignore script.py` runs a script.
 
 What stays allowed: read-only metadata (`gh api` JSON, `gh release list`/`view`, `git ls-remote`, `curl -I`/`--head`,
 `wget --spider`, `--version`), `--help` and `-h` for every listed tool when they are the only arguments but plain words (`git pull --help`, `gh release download -h`,

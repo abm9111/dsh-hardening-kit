@@ -182,7 +182,7 @@ test('gh clone, release download, run download, gist clone and api downloads are
 		['gh api repos/o/r/zipball', 'gh api'],
 		["gh api repos/o/r/releases/assets/123 -H 'Accept: application/octet-stream'", 'gh api'],
 		['gh api -H "Accept: application/vnd.github.raw" repos/o/r/contents/README.md', 'gh api'],
-		['gh api repos/o/r/releases/assets/123 > a.bin', 'gh api'],
+		["gh api repos/o/r/releases/assets/123 -H 'Accept: application/octet-stream' > a.bin", 'gh api'],
 	])
 })
 
@@ -216,7 +216,6 @@ test('pip download, pip and npm installs from a URL or a repository, aria2c, axe
 		['scp host:/etc/hosts .', 'scp'],
 		['scp user@host:/path/a.tgz /tmp/', 'scp'],
 		['scp -P 2222 -i key user@host:a .', 'scp'],
-		['scp -r host:dir host2:dir2', 'scp'],
 		['rsync -av host:/src/ ./dest/', 'rsync'],
 		['rsync -avz -e ssh user@host:/src ./dest', 'rsync'],
 		['rsync rsync://host/module/ ./dest/', 'rsync'],
@@ -327,6 +326,9 @@ test('metadata, plain reads and ordinary work stay allowed with the route on', (
 		'gh api repos/o/r',
 		"gh api repos/o/r/releases --jq '.[].tag_name'",
 		'gh api repos/o/r/releases/123/assets --jq ".[].name"',
+		'gh api repos/o/r/releases/assets/123 --jq .size',
+		'gh api -X DELETE repos/o/r/releases/assets/123',
+		'scp -r host:dir host2:dir2',
 		"gh api repos/o/r/releases/latest --jq '.assets[].name'",
 		'gh release list -R o/r',
 		'gh release view v1 -R o/r',
@@ -998,7 +1000,8 @@ test('commands: the list chooses which tools are read, and every default name is
 test('config: absent is off, a mapping needs a message, an unknown sub-key or a bad list stops the mount', () => {
 	assert.equal(parseConfig(undefined).downloadRoute, undefined)
 	assert.equal(parseConfig({}).downloadRoute, undefined)
-	assert.equal(parseConfig({ downloadRoute: null }).downloadRoute, undefined)
+	assert.throws(() => parseConfig({ downloadRoute: null }), /has no value/)
+	assert.throws(() => parseDownloadRoute(null), /must be a mapping/)
 	assert.deepEqual(parseConfig({ downloadRoute: { message: MESSAGE } }).downloadRoute, { message: MESSAGE, commands: DOWNLOAD_COMMANDS })
 	assert.deepEqual(parseConfig({ downloadRoute: { message: MESSAGE, commands: ['curl', 'wget'] } }).downloadRoute, { message: MESSAGE, commands: ['curl', 'wget'] })
 	assert.deepEqual(parseConfig({ downloadRoute: { message: MESSAGE, commands: ['curl', 'curl'] } }).downloadRoute?.commands, ['curl'])
@@ -1148,8 +1151,8 @@ test('hostile command text is read quickly, and a command that cannot be read is
 	const deep = nest(6)
 	// Rule 2 refuses text it cannot read whether or not the route is on; the route's own reader fails closed the same way.
 	assert.match(ask(deep) ?? '', /too (?:large|deeply)|nested/)
-	assert.match(refuseDownload(deep, route, rules, [work])?.what ?? '', /too large or nested too deeply/)
-	assert.match(refuseDownload(`bash <<EOF\n${nest(4)}\nEOF`, route, rules, [work])?.what ?? '', /too large or nested too deeply/, 'a here-document that a shell reads is nested one level deeper')
+	assert.match(refuseDownload(deep, route, rules, [work])?.what ?? '', /too complex to read/)
+	assert.match(refuseDownload(`bash <<EOF\n${nest(4)}\nEOF`, route, rules, [work])?.what ?? '', /too complex to read/, 'a here-document that a shell reads is nested one level deeper')
 	assert.equal(refuseDownload(`bash <<EOF\n${nest(2)}\nEOF`, route, rules, [work]), undefined)
 	// Only the first 64 KiB is read (the same limit as the path rules): a download after it is not seen.
 	assert.equal(ask(`${'# pad\n'.repeat(12_000)}curl -O ${URL_A}`), undefined)
@@ -1170,8 +1173,8 @@ test('reader: simple commands, prefixes, keywords and the words the shell would 
 	assert.deepEqual(argvs('ls -la; echo hi && true || false'), ['ls -la', 'echo hi', 'true', 'false'])
 	assert.deepEqual(argvs('FOO=1 BAR=2 sudo -u x env A=b nice -n 3 curl -O u'), ['curl -O u'])
 	assert.deepEqual(read('FOO=1 sudo -u x env A=b time curl -O u')[0]?.via, ['sudo', 'env', 'time'])
-	assert.deepEqual(argvs('if true; then ls; fi'), ['true', 'ls'])
-	assert.deepEqual(argvs('for f in a b; do cat $f; done'), ['for f in a b', `cat ${UNKNOWN}`])
+	assert.deepEqual(argvs('if true; then ls; fi'), ['true', 'ls', '{group}'])
+	assert.deepEqual(argvs('for f in a b; do cat $f; done'), ['for f in a b', `cat ${UNKNOWN}`, '{group}'])
 	assert.deepEqual(argvs('echo "a | b; c" \'d && e\''), ['echo a | b; c d && e'])
 	assert.deepEqual(argvs('\\curl "cu"rl c\'ur\'l'), ['curl curl curl'])
 	assert.deepEqual(argvs('D=curl; ${D} x; "$D" y'), ['curl x', 'curl y'])
