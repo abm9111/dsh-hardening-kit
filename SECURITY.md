@@ -10,7 +10,10 @@ and arguments), and what it returned. A planted test value is enough; never send
 
 ## In scope
 
-- A file tool (`read`, `read_image`, `write`, `edit`, `grep`, `glob`) that returns content from a refused path.
+- A file tool (`read`, `read_image`, `write`, `edit`, `str_replace_editor`, `grep`, `glob`) that returns content from a
+  refused path, or any spelling of a path (open prefixes, links, letter case, Unicode forms) that meets a looser rule
+  than its plain spelling.
+- A write that matches a `protectWrite` pattern, or a call `noEscalation` should refuse, that is not refused.
 - A refused call that runs anyway, with all three layers mounted.
 - The guard reporting `active` while a layer does not enforce.
 - `dsh-guarded` starting DSH while the guard is missing, switched off or broken.

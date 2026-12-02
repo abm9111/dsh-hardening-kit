@@ -169,6 +169,8 @@ export function parseConfig(raw: unknown): GuardConfig {
 	const record = raw === undefined || raw === null ? {} : raw
 	if (!isRecord(record)) throw new Error('dsh-hardening-kit: config must be a mapping')
 	for (const field of Object.keys(record)) if (!KEYS.has(field)) throw new Error(`dsh-hardening-kit: unknown config key "${field}"`)
+	// YAML `key:` with nothing after it is null; `??` below would read it as "not set" and quietly use the default.
+	for (const field of Object.keys(record)) if (record[field] === null) throw new Error(`dsh-hardening-kit: config key "${field}" has no value`)
 	const fetchAsk = record['fetchAsk'] ?? DEFAULT_LIMITS.fetchAsk
 	if (typeof fetchAsk !== 'string' || !(FETCH_MODES as readonly string[]).includes(fetchAsk)) throw new Error(`dsh-hardening-kit: fetchAsk must be one of ${FETCH_MODES.join(', ')}`)
 	const guardTraces = record['guardTraces'] ?? true

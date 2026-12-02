@@ -1431,3 +1431,69 @@ test('str_replace_editor: view is a read, so a protected write path does not ref
 	assert.match(checkCall('write', { command: 'view', file_path: target, content: 'x' }, [ws], rules, protect, policy) ?? '', /protectWrite/)
 	assert.match(checkCall('edit', { command: 'view', file_path: target, old_string: 'a', new_string: 'b' }, [ws], rules, protect, policy) ?? '', /protectWrite/)
 })
+
+// macOS also opens `/.nofollow/<absolute path>` and `/.resolve/<n>/<absolute path>` as the plain path (found by the
+// 0.2.0 review, and present in 0.1.4). The guard strips these prefixes before every rule, so each one meets the rule its
+// plain spelling meets; stripping more than the kernel accepts (other cases, repeats) only adds checks.
+test('path prefixes: /.nofollow and /.resolve/<n> in front of a path meet the rules of the plain path', () => {
+	const ws = join(home, 'prefix', 'ws')
+	mkdirSync(ws, { recursive: true })
+	const policy = { protectWrite: compileProtectWrite([`${ws}/**/AGENTS.md`], home) }
+	const protect = protectedPaths(join(home, '.dsh'), kitRoot)
+	const verdict = (tool: string, args: Record<string, unknown>): string | undefined => checkCall(tool, args, [ws], rules, protect, policy)
+	const secret = join(home, '.secrets', 'api.env')
+	const prefixes = ['/.nofollow', '/.resolve/1', '/.resolve/0', '/.resolve/42', '/.NOFOLLOW', '/.Resolve/1', '/.nofollow/.resolve/1', '//.nofollow']
+	for (const prefix of prefixes) {
+		const path = `${prefix}${secret}`
+		const named = JSON.stringify(prefix)
+		for (const tool of ['read', 'read_image']) assert.notEqual(verdict(tool, { file_path: path }), undefined, `${tool} ${named}`)
+		assert.notEqual(verdict('grep', { pattern: 'K', path: `${prefix}${join(home, '.secrets')}` }), undefined, `grep root ${named}`)
+		assert.notEqual(verdict('glob', { pattern: `${prefix}${join(home, '.secrets')}/*.env` }), undefined, `glob ${named}`)
+		assert.notEqual(verdict('bash', { command: `cat ${path}` }), undefined, `bash ${named}`)
+		assert.notEqual(verdict('bash', { command: `D=${prefix}${home}; cat "$D/.secrets/api.env"` }), undefined, `bash variable ${named}`)
+		assert.notEqual(verdict('write', { file_path: `${prefix}${ws}/AGENTS.md`, content: 'x' }), undefined, `protectWrite ${named}`)
+		assert.notEqual(verdict('write', { file_path: `${prefix}${join(home, '.dsh', 'profiles', 'web', 'cordis.patch.yml')}`, content: '[]' }), undefined, `protectSelf ${named}`)
+	}
+	// Controls: an ordinary file under a prefix is still allowed, and look-alike names are ordinary names.
+	writeFileSync(join(ws, 'notes.md'), 'ok\n')
+	for (const path of [`/.nofollow${ws}/notes.md`, `/.resolve/1${ws}/notes.md`, `${ws}/.nofollow/x`, '/.nofollowx/y', '/.resolve/x/y']) {
+		assert.equal(verdict('read', { file_path: path }), undefined, `read ${path}`)
+	}
+})
+
+// YAML `noEscalation:` with nothing after it is null. Read as "not set", it switched the refusal off without a word
+// (0.2.0 review); a key that is present with no value now fails the mount like any other bad value.
+test('config: a known key written with no value fails closed, not as unset', () => {
+	for (const key of ['noEscalation', 'protectWrite', 'protectSelf', 'fetchGuard', 'redact', 'extraRoots']) {
+		assert.throws(() => parseConfig({ [key]: null }), /no value/, `${key}: (null)`)
+	}
+	assert.equal(parseConfig({ noEscalation: true }).noEscalation, true)
+	assert.equal(parseConfig({}).noEscalation, false)
+})
+
+// A link whose target does not exist yet: realpath fails on it, and the old walk then checked the link's own name, so a
+// write through `ws/link -> <protected>/AGENTS.md` created the protected file (0.2.0 review). The walk now follows the
+// link's text to where a write would land.
+test('dangling links: a write through a link to a protected path that does not exist yet is refused', () => {
+	const ws = join(home, 'dangling', 'ws')
+	const guarded = join(home, 'dangling', 'guarded')
+	mkdirSync(ws, { recursive: true })
+	mkdirSync(guarded, { recursive: true })
+	const policy = { protectWrite: compileProtectWrite([`${guarded}/**/AGENTS.md`], home) }
+	const protect = protectedPaths(join(home, '.dsh'), kitRoot)
+	const verdict = (tool: string, args: Record<string, unknown>): string | undefined => checkCall(tool, args, [ws], rules, protect, policy)
+	symlinkSync(join(guarded, 'AGENTS.md'), join(ws, 'to-agents'))
+	symlinkSync(join(ws, 'to-agents'), join(ws, 'chain'))
+	symlinkSync(join(home, '.secrets', 'new.env'), join(ws, 'to-store'))
+	symlinkSync(join(home, '.dsh', 'cordis.patch.yml'), join(ws, 'to-profile'))
+	for (const name of ['to-agents', 'chain']) assert.notEqual(verdict('write', { file_path: name, content: 'x' }), undefined, `write via ${name}`)
+	assert.notEqual(verdict('write', { file_path: 'to-store', content: 'K=v' }), undefined, 'write into a store via a dangling link')
+	assert.notEqual(verdict('write', { file_path: 'to-profile', content: '[]' }), undefined, 'protectSelf via a dangling link')
+	// A loop must not hang or pass: it is checked as written.
+	symlinkSync(join(ws, 'loop-b'), join(ws, 'loop-a'))
+	symlinkSync(join(ws, 'loop-a'), join(ws, 'loop-b'))
+	verdict('write', { file_path: 'loop-a', content: 'x' })
+	// Control: a dangling link to an ordinary new file is still writable.
+	symlinkSync(join(ws, 'new-note.md'), join(ws, 'to-note'))
+	assert.equal(verdict('write', { file_path: 'to-note', content: 'x' }), undefined, 'ordinary dangling link')
+})

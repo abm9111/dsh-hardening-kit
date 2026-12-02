@@ -46,7 +46,9 @@ planted key; with it, the same script is refused three ways and an ordinary read
    `/System/Volumes/Data/<path>` is the same file as `/<path>`. A `/.vol/<device>/<inode>` path (macOS opens a file by
    volume and inode through it, with no folder name on the way) is refused outright, whatever it opens: in every file
    tool, as a search root or glob pattern, as a working folder and as a word of a command. The kit does not follow
-   volume-id paths.
+   volume-id paths. The macOS open prefixes `/.nofollow/<path>` and `/.resolve/<n>/<path>` are stripped before every
+   rule, so they meet the rule of the plain `<path>`; and a write through a link whose target does not exist yet is
+   checked where it would land.
 2. Refuses a command that spells a refused path in its home form (`~/.ssh`, `$HOME/.aws`, the absolute path), or
    whose words resolve into a store. The command is split into words as a shell splits them (quotes and `\ ` keep a
    word together), variables are expanded in order (`D=$HOME; cat "$D/.secrets/api.env"`), a variable not set by then
@@ -175,15 +177,17 @@ redaction, OS sandbox):
 | Kit | DSH | macOS 27 (arm64) | Linux, Debian 12 (arm64, bubblewrap 0.8) |
 |---|---|---|---|
 | 0.2.0 | 0.2.1-rc.5 | 13 passed, 0 failed, 2 skipped (the two OS-sandbox tests: `SRT_BIN` was not set) | not run |
+| 0.2.0 (release, with the review fixes) | 0.2.1-rc.5 | 15/15 (Node 26.13, sandbox-runtime 0.0.83) | not run |
 | 0.2.0 | 0.2.2-rc.5 (latest, next) | not run | not run |
 | 0.1.4 (earlier) | 0.2.1-rc.5 | 15/15 | not run |
 | 0.1.4 (earlier) | 0.2.2-rc.5 (latest, next) | 15/15 | 15/15 |
 | 0.1.4 (earlier) | 0.2.3-alpha.3 (alpha) | not run | not run |
 
-The 0.1.4 rows ran on Node 26 with sandbox-runtime 0.0.83; the 0.2.0 row ran without sandbox-runtime, so the OS
-sandbox was not exercised on 0.2.0. The suite has no scenario for `protectWrite` or `noEscalation`. On 0.2.0 they were
+The 0.1.4 rows ran on Node 26 with sandbox-runtime 0.0.83; the first 0.2.0 run had no sandbox-runtime; the release
+run below it covers the OS sandbox. The suite has no scenario for `protectWrite` or `noEscalation`. On 0.2.0 they were
 shown on a real DSH only by a live canary on DSH 0.2.1-rc.5 with `noEscalation` on: it reported ok (protected writes
-refused with the files unchanged, an ordinary write allowed, a `sandbox_permissions` request refused).
+refused with the files unchanged, an ordinary write allowed, a `sandbox_permissions` request refused). The canary adds
+its own `AGENTS.md` pattern: it proves the mechanism, not each pattern in your own `protectWrite` list.
 
 DSH 0.2.2 renamed the registry call the self-test uses (`guardReason` became `checkGuards`); the kit uses whichever
 the running DSH has. `.github/workflows/upstream.yml` runs the same suite daily on every DSH channel; a new DSH that
@@ -209,7 +213,7 @@ home); each became a unit test and a rule-2 check. A model run is a sample, not 
   at run time (`cd` into a folder and then a relative name, an encoded name, a script) is not seen, only the first
   64 KiB of a command is read (a command that cannot be read within 750 ms is refused), and a command can send data
   out. Reading an unset variable as home can refuse an ordinary command such as `grep -r TODO $SRC` when `SRC` comes
-  from the environment, or `grep -r TODO $(git rev-parse --show-toplevel)` (the output of `$(...)` is unknown and read
+  from the environment (or even `echo "$f $g"`), or `grep -r TODO $(git rev-parse --show-toplevel)` (the output of `$(...)` is unknown and read
   as home the same way). The older literal check reads the whole text, comments included. With it, the
   OS sandbox covers values files (`.env`) only through the plugin's file-tool rule, not for commands, and on Linux the
   pattern that protects profiles made after DSH started does not apply (srt takes literal write paths there).

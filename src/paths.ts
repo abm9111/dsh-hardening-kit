@@ -6,7 +6,7 @@
  * tools. So the paths below are refused to the file tools here. If you also confine commands with an OS sandbox
  * profile (seatbelt, bubblewrap, Landlock), deny the same paths there and keep the two lists in step.
  */
-import { realpathSync } from 'node:fs'
+import { lstatSync, readlinkSync, realpathSync } from 'node:fs'
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path'
 
 /** Credential stores, relative to the home folder: the whole subtree is refused. */
@@ -92,18 +92,51 @@ export function stripFirmlink(path: string): string {
 }
 
 /**
+ * A path without the macOS open prefixes in front of it. The kernel opens `/.nofollow/<path>` and `/.resolve/<n>/<path>`
+ * as `<path>` (the prefix only changes how links are followed), so a rule written for `<path>` must see `<path>`. It
+ * strips any letter case and any number of them, more than the kernel accepts: a stricter check, never a looser one.
+ */
+export function stripOpenPrefixes(absolute: string): string {
+	let path = absolute
+	for (;;) {
+		const next = path.replace(/^\/\.(?:nofollow|resolve\/[0-9]+)(?=\/|$)/i, '')
+		if (next === path) return path
+		path = next === '' ? '/' : next
+	}
+}
+
+/** Where a symbolic link at `path` points, made absolute; `undefined` when `path` is not a link or cannot be read. */
+function danglingLinkTarget(path: string): string | undefined {
+	try {
+		if (!lstatSync(path).isSymbolicLink()) return undefined
+		return resolve(dirname(path), readlinkSync(path))
+	} catch {
+		return undefined
+	}
+}
+
+/**
  * The real location of a path: the deepest existing ancestor resolved through its symlinks, with the missing tail
  * appended. A write target that does not exist yet therefore still resolves through a linked parent folder. The
  * Data volume prefix (see `stripFirmlink`) is dropped.
  */
 export function canonical(path: string): string {
-	const start = resolve(path)
+	const start = stripOpenPrefixes(resolve(path))
 	let current = start
 	const tail: string[] = []
+	let hops = 0
 	for (;;) {
 		try {
-			return stripFirmlink(join(realpathSync(current), ...tail.reverse()))
+			return stripFirmlink(join(realpathSync(current), ...[...tail].reverse()))
 		} catch {
+			// A link whose target is missing: realpath fails on it, but a write through it lands at the target. Follow
+			// the link's own text (40 hops at most, the kernel's limit) and resolve from there.
+			const link = danglingLinkTarget(current)
+			if (link !== undefined && hops < 40) {
+				hops += 1
+				current = stripOpenPrefixes(link)
+				continue
+			}
 			const parent = dirname(current)
 			if (parent === current) return stripFirmlink(start)
 			tail.push(basename(current))
