@@ -8,7 +8,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { apply, checkCall, parseConfig, sandboxMode, type ExecuteWrapper, type GateDecision, type GuardContext, type GuardStatus, type Layer, type PostDecision, type PostExecute, type PreExecute, type ToolExecution, type ToolGuard } from '../src/index.ts'
 import { installFetchGuard, isBlockedHost, stripFields, type FetchHolder } from '../src/fetch-guard.ts'
 import { GLOBAL_ALLOWLIST, RULES } from '../src/gitleaks-rules.generated.ts'
-import { buildRules, globPrefix, refuseCommand, refuseCommandPaths, refuseFile, refuseSearchRoot } from '../src/paths.ts'
+import { buildRules, canonical, globPrefix, refuseCommand, refuseCommandPaths, refuseFile, refuseSearchRoot } from '../src/paths.ts'
 import { compileProtectWrite } from '../src/protect-write.ts'
 import { compileRules, marker, redactText, shannonEntropy, toJsRegex, trimOptionalPrefix, type GitleaksRule } from '../src/redact.ts'
 import { Redactor } from '../src/redactor.ts'
@@ -1489,11 +1489,38 @@ test('dangling links: a write through a link to a protected path that does not e
 	for (const name of ['to-agents', 'chain']) assert.notEqual(verdict('write', { file_path: name, content: 'x' }), undefined, `write via ${name}`)
 	assert.notEqual(verdict('write', { file_path: 'to-store', content: 'K=v' }), undefined, 'write into a store via a dangling link')
 	assert.notEqual(verdict('write', { file_path: 'to-profile', content: '[]' }), undefined, 'protectSelf via a dangling link')
-	// A loop must not hang or pass: it is checked as written.
+	// A loop ends after the hop limit and the walk goes on with the link's own name (the kernel fails the open anyway).
 	symlinkSync(join(ws, 'loop-b'), join(ws, 'loop-a'))
 	symlinkSync(join(ws, 'loop-a'), join(ws, 'loop-b'))
-	verdict('write', { file_path: 'loop-a', content: 'x' })
+	assert.equal(canonical(join(ws, 'loop-a')).startsWith(ws), true, 'a loop resolves inside the folder, without hanging')
 	// Control: a dangling link to an ordinary new file is still writable.
 	symlinkSync(join(ws, 'new-note.md'), join(ws, 'to-note'))
 	assert.equal(verdict('write', { file_path: 'to-note', content: 'x' }), undefined, 'ordinary dangling link')
+})
+
+// Review of the fix above: a dangling link's text is relative to the folder the link really sits in, not to the folder it
+// was spelled through, and a `..` spelling behind an open prefix must still be placed the way the kernel opens it.
+test('dangling links and prefixes: relative link text through a linked folder, and /.resolve with ..', () => {
+	const ws = join(home, 'rel', 'ws')
+	mkdirSync(ws, { recursive: true })
+	mkdirSync(join(home, '.secrets', 'sub'), { recursive: true })
+	symlinkSync(join(home, '.secrets', 'sub'), join(ws, 'sec'))
+	symlinkSync('../newfile', join(home, '.secrets', 'sub', 'dl'))
+	const verdict = (tool: string, args: Record<string, unknown>): string | undefined => checkCall(tool, args, [ws], rules)
+	assert.notEqual(verdict('write', { file_path: join(ws, 'sec', 'dl'), content: 'x' }), undefined, 'write lands in the store')
+	// Control: the same shape outside any store resolves where the kernel writes.
+	const real = join(home, 'rel', 'real')
+	mkdirSync(join(real, 'a', 'b'), { recursive: true })
+	symlinkSync(join(real, 'a', 'b'), join(ws, 'linkdir'))
+	symlinkSync('../c/NEW', join(real, 'a', 'b', 'dl'))
+	assert.equal(canonical(join(ws, 'linkdir', 'dl')), join(real, 'a', 'c', 'NEW'))
+	// /.resolve/<n> in front of a `..` spelling through a link into a store.
+	mkdirSync(join(home, '.secrets', 'inner'), { recursive: true })
+	writeFileSync(join(home, '.secrets', 'top.env'), 'K=planted\n')
+	symlinkSync(join(home, '.secrets', 'inner'), join(ws, 'lk'))
+	for (const prefix of ['/.resolve/0', '/.resolve/4', '/.nofollow', '']) {
+		const path = `${prefix}${ws}/lk/../top.env`
+		assert.notEqual(verdict('read', { file_path: path }), undefined, `read ${path.slice(0, 14)}`)
+		assert.notEqual(verdict('bash', { command: `cat ${path}` }), undefined, `cat ${path.slice(0, 14)}`)
+	}
 })

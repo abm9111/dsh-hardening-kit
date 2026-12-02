@@ -99,17 +99,21 @@ export function stripFirmlink(path: string): string {
 export function stripOpenPrefixes(absolute: string): string {
 	let path = absolute
 	for (;;) {
-		const next = path.replace(/^\/\.(?:nofollow|resolve\/[0-9]+)(?=\/|$)/i, '')
+		const next = path.replace(/^\/+\.(?:nofollow|resolve\/+[0-9]+)(?=\/|$)/i, '')
 		if (next === path) return path
-		path = next === '' ? '/' : next
+		path = next.startsWith('/') ? next : `/${next}`
 	}
 }
 
-/** Where a symbolic link at `path` points, made absolute; `undefined` when `path` is not a link or cannot be read. */
+/**
+ * Where a symbolic link at `path` points, made absolute; `undefined` when `path` is not a link or cannot be read. Link
+ * text is relative to the folder the link really sits in (its own folder resolved through links), as the kernel reads
+ * it: `ws/linked/dl -> ../x` lands beside the real folder, not beside `ws/linked`.
+ */
 function danglingLinkTarget(path: string): string | undefined {
 	try {
 		if (!lstatSync(path).isSymbolicLink()) return undefined
-		return resolve(dirname(path), readlinkSync(path))
+		return resolve(canonical(dirname(path)), readlinkSync(path))
 	} catch {
 		return undefined
 	}
@@ -130,9 +134,10 @@ export function canonical(path: string): string {
 			return stripFirmlink(join(realpathSync(current), ...[...tail].reverse()))
 		} catch {
 			// A link whose target is missing: realpath fails on it, but a write through it lands at the target. Follow
-			// the link's own text (40 hops at most, the kernel's limit) and resolve from there.
+			// the link's own text (32 hops at most, macOS's MAXSYMLINKS; a longer chain fails in the kernel) and resolve
+			// from there.
 			const link = danglingLinkTarget(current)
-			if (link !== undefined && hops < 40) {
+			if (link !== undefined && hops < 32) {
 				hops += 1
 				current = stripOpenPrefixes(link)
 				continue
@@ -273,7 +278,7 @@ export function resolveCandidates(path: string, cwds: readonly string[], rules: 
 		for (const { expanded, spelled } of forms) {
 			for (const cwd of isAbsolute(expanded) ? [''] : cwds) {
 				out.add(key(isAbsolute(expanded) ? expanded : resolve(cwd, expanded)))
-				const raw = isAbsolute(spelled) ? spelled : `${cwd}/${spelled}`
+				const raw = stripOpenPrefixes(isAbsolute(spelled) ? spelled : `${cwd}/${spelled}`)
 				if (HAS_PARENT_SEGMENT.test(raw)) {
 					const physical = physicalKey(raw)
 					if (physical !== undefined) out.add(physical)
