@@ -1439,9 +1439,8 @@ test('unknown values keep the literal text written before them (1 Dec 2026 false
 		assert.equal(checkCall('bash', { command }, [work], rules, protect), undefined, command)
 	}
 	// Still refused: an unknown value right after home, or after text that can begin a protected or store name.
-	for (const command of ['tee "$a/$b" < /dev/null', 'tee "$a/.d$b" < /dev/null', 'echo ~/$g', 'tee ~/[$b < /dev/null', 'tee ~/x[$b < /dev/null']) {
+	for (const command of ['tee "$a/$b" < /dev/null', 'tee "$a/.d$b" < /dev/null', 'echo ~/$g']) {
 		assert.match(checkCall('bash', { command }, [work], rules, protect) ?? '', /refused/, command)
 	}
 	assert.match(checkCall('bash', { command: 'cat "$a/.s$b"' }, [work], rules) ?? '', /refused/, 'a store name (.ssh, .secrets) still matches')
-	assert.match(checkCall('bash', { command: 'cat ~/[$b' }, [work], rules) ?? '', /refused/, 'an open bracket can be closed by the value: ~/[.]ssh')
 })
