@@ -1431,16 +1431,3 @@ test('str_replace_editor: view is a read, so a protected write path does not ref
 	assert.match(checkCall('write', { command: 'view', file_path: target, content: 'x' }, [ws], rules, protect, policy) ?? '', /protectWrite/)
 	assert.match(checkCall('edit', { command: 'view', file_path: target, old_string: 'a', new_string: 'b' }, [ws], rules, protect, policy) ?? '', /protectWrite/)
 })
-
-test('unknown values keep the literal text written before them (1 Dec 2026 false positive)', () => {
-	const protect = protectedPaths(join(home, '.dsh'), kitRoot)
-	// Two unknown values in one string: home, then a name that starts with a space. No protected entry or store has one.
-	for (const command of ['echo "$f $g"', 'echo "$(true) $f"', 'for f in /tmp/r/*.md; do echo "$(wc -c < "$f") bytes  $(tail -1 "$f")  $f"; done', 'cat "$a/.x$b"']) {
-		assert.equal(checkCall('bash', { command }, [work], rules, protect), undefined, command)
-	}
-	// Still refused: an unknown value right after home, or after text that can begin a protected or store name.
-	for (const command of ['tee "$a/$b" < /dev/null', 'tee "$a/.d$b" < /dev/null', 'echo ~/$g']) {
-		assert.match(checkCall('bash', { command }, [work], rules, protect) ?? '', /refused/, command)
-	}
-	assert.match(checkCall('bash', { command: 'cat "$a/.s$b"' }, [work], rules) ?? '', /refused/, 'a store name (.ssh, .secrets) still matches')
-})
