@@ -32,10 +32,10 @@
  */
 import { mkdirSync, renameSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, isAbsolute, join, resolve } from 'node:path'
+import { isAbsolute, join, resolve } from 'node:path'
 import { downloadRefusal, parseDownloadRoute, refuseDownload, type DownloadRoute } from './download.ts'
 import { DEFAULT_BLOCKED_HOSTS, installFetchGuard, type FetchHolder } from './fetch-guard.ts'
-import { installNetfence, parseNetfence, resolveNetfence, type NetfenceConfig, type ResolvedNetfence, type SubprocessServiceLike } from './netfence.ts'
+import { installNetfence, netfenceProtectPaths, parseNetfence, resolveNetfence, type NetfenceConfig, type ResolvedNetfence, type SubprocessServiceLike } from './netfence.ts'
 import { fileURLToPath } from 'node:url'
 import { buildRules, canonical, expandHome, fold, globPrefix, refuseCommand, refuseCommandPaths, refuseFile, refuseSearchRoot, resolveCandidates, type GuardRules } from './paths.ts'
 import { MARKER_PREFIX, type GitleaksRule } from './redact.ts'
@@ -412,7 +412,7 @@ export function apply(ctx: GuardContext, raw?: unknown, hooks: GuardHooks = {}):
 		? [
 				...protectedPaths(process.env['DSH_HOME'] ?? join(config.home, '.dsh'), fileURLToPath(new URL('..', import.meta.url))),
 				canonical(config.statusDir),
-				...(resolvedNetfence === undefined ? [] : [resolvedNetfence.runner, canonical(dirname(resolvedNetfence.runner))]),
+				...(config.netfence !== undefined && resolvedNetfence !== undefined ? netfenceProtectPaths(config.netfence, resolvedNetfence) : []),
 			]
 		: []
 	const status: GuardStatus = {
@@ -466,8 +466,14 @@ export function apply(ctx: GuardContext, raw?: unknown, hooks: GuardHooks = {}):
 
 	let armed = false
 	let netfenceArmed = resolvedNetfence === undefined
+	let netfenceFailed = false
 	let workingDirectory: GuardContext['workingDirectory']
 	let startedBanner = false
+	const gateCommand = (toolName: string): string | undefined => (
+		!netfenceArmed && Object.hasOwn(COMMAND_FIELDS, toolName)
+			? 'dsh-hardening-kit: command refused because the netfence subprocess wrapper is not armed'
+			: undefined
+	)
 	const maybeActivate = (): void => {
 		if (!armed || !netfenceArmed || startedBanner) return
 		startedBanner = true
@@ -483,9 +489,13 @@ export function apply(ctx: GuardContext, raw?: unknown, hooks: GuardHooks = {}):
 		console.error(`dsh-hardening-kit: active (${rules.subpaths.length} folders, ${rules.files.length} files, traces ${config.guardTraces ? 'on' : 'off'}, web_fetch ask "${config.fetchAsk}", layers ${status.layers.join('+')}, self-test ${status.selfTest}, fetch guard ${status.fetchGuard}, netfence ${status.netfence}, redaction ${status.redaction}, sandbox ${status.sandbox}, self-protection ${protect.length > 0 ? 'on' : 'off'}, download route ${config.downloadRoute === undefined ? 'off' : 'on'})`)
 	}
 	const deadline = setTimeout(() => {
-		if (!armed) fail(`the "tools" service did not arrive within ${config.armTimeoutMs} ms, so no tool call is being checked`)
-		else if (!netfenceArmed) { status.netfence = 'unavailable'; fail(`the "subprocess" service did not arrive within ${config.armTimeoutMs} ms, so Full access commands are not network-fenced`) }
-		else if (workingDirectory === undefined) degrade('the workingDirectory service is missing: relative paths are checked only against folders seen so far')
+		if (!armed) {
+			if (!netfenceArmed && !netfenceFailed) status.netfence = 'unavailable'
+			fail(`the "tools" service did not arrive within ${config.armTimeoutMs} ms, so no tool call is being checked`)
+		} else if (!netfenceArmed && !netfenceFailed) {
+			status.netfence = 'unavailable'
+			fail(`the "subprocess" service did not arrive within ${config.armTimeoutMs} ms, so Full access commands are not network-fenced`)
+		} else if (workingDirectory === undefined) degrade('the workingDirectory service is missing: relative paths are checked only against folders seen so far')
 	}, config.armTimeoutMs)
 	deadline.unref()
 
@@ -494,6 +504,7 @@ export function apply(ctx: GuardContext, raw?: unknown, hooks: GuardHooks = {}):
 			const subprocess = inner.subprocess
 			if (subprocess === undefined || typeof subprocess.spawn !== 'function') {
 				status.netfence = 'unavailable'
+				netfenceFailed = true
 				fail('the "subprocess" service arrived without spawn(), so Full access commands are not network-fenced')
 				return
 			}
@@ -508,6 +519,7 @@ export function apply(ctx: GuardContext, raw?: unknown, hooks: GuardHooks = {}):
 				maybeActivate()
 			} catch (error) {
 				status.netfence = 'unavailable'
+				netfenceFailed = true
 				fail(`netfence: could not wrap ctx.subprocess (${message(error)})`)
 			}
 		})
@@ -550,7 +562,7 @@ export function apply(ctx: GuardContext, raw?: unknown, hooks: GuardHooks = {}):
 							seen.add(cwd)
 							cwds = [cwd]
 						}
-						const reason = checkCall(exec.name, exec.arguments, cwds, rules, protect, policy)
+						const reason = gateCommand(exec.name) ?? checkCall(exec.name, exec.arguments, cwds, rules, protect, policy)
 						if (reason !== undefined) return { kind: 'deny', reason: refused(reason) }
 					} catch (error) {
 						return { kind: 'deny', reason: refused(`dsh-hardening-kit: check failed, "${exec.name}" refused (${message(error)})`) }
@@ -577,7 +589,7 @@ export function apply(ctx: GuardContext, raw?: unknown, hooks: GuardHooks = {}):
 			status.counts.guard++
 			remember(passedGuard, callId(exec))
 			try {
-				const reason = checkCall(exec.name, exec.arguments, foldersOf(exec), rules, protect, policy)
+				const reason = gateCommand(exec.name) ?? checkCall(exec.name, exec.arguments, foldersOf(exec), rules, protect, policy)
 				return reason === undefined ? undefined : refused(reason)
 			} catch (error) {
 				return refused(`dsh-hardening-kit: check failed, "${exec.name}" refused (${message(error)})`)
@@ -598,7 +610,7 @@ export function apply(ctx: GuardContext, raw?: unknown, hooks: GuardHooks = {}):
 					status.counts.execute++
 					let reason: string | undefined
 					try {
-						reason = checkCall(exec.name, exec.arguments, foldersOf(exec), rules, protect, policy)
+						reason = gateCommand(exec.name) ?? checkCall(exec.name, exec.arguments, foldersOf(exec), rules, protect, policy)
 						const id = callId(exec)
 						// Approval is matched by call id. A data-carrying fetch without one cannot be shown to have been approved.
 						if (id === undefined && reason === undefined && exec.name === 'web_fetch') {

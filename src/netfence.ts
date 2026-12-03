@@ -7,6 +7,7 @@
  * runners (`skipRunners`, checked by canonical folded path — never by caller env vars).
  */
 import { accessSync, constants, statSync } from 'node:fs'
+import { dirname } from 'node:path'
 import { canonical, fold } from './paths.ts'
 
 export interface NetfenceConfig {
@@ -23,8 +24,8 @@ export interface SubprocessSpawnSpec {
 }
 
 export interface SubprocessServiceLike {
-	spawn(spec: SubprocessSpawnSpec): unknown
-	spawnTerminal?: ((spec: SubprocessSpawnSpec) => Promise<unknown>) | undefined
+	spawn(spec: SubprocessSpawnSpec, ...rest: unknown[]): unknown
+	spawnTerminal?: ((spec: SubprocessSpawnSpec, ...rest: unknown[]) => Promise<unknown>) | undefined
 }
 
 export interface ResolvedNetfence {
@@ -35,7 +36,7 @@ export interface ResolvedNetfence {
 
 const NETFENCE_KEYS = new Set(['runner', 'args', 'skipRunners'])
 const DEFAULT_SKIP_RUNNERS: readonly string[] = ['/usr/bin/sandbox-exec']
-const WRAP_SLOT = Symbol.for('dsh-hardening-kit.netfence.wrapped')
+const WRAPPED_SUBPROCESSES = new WeakMap<SubprocessServiceLike, WrappedState>()
 
 interface WrappedState {
 	readonly restore: () => void
@@ -104,11 +105,26 @@ export function resolveNetfence(config: NetfenceConfig): ResolvedNetfence {
 		throw new Error(`dsh-hardening-kit: netfence.runner "${config.runner}" is not executable (${msg})`)
 	}
 	const skipSet = new Set<string>([fold(realRunner), fold(config.runner)])
-	for (const entry of [...DEFAULT_SKIP_RUNNERS, ...config.skipRunners]) {
+	for (const entry of config.skipRunners) {
 		skipSet.add(fold(entry))
 		skipSet.add(fold(canonical(entry)))
 	}
 	return { runner: realRunner, args: config.args, skipSet }
+}
+
+/** Paths to protect from agent writes/commands so the configured runner, its symlink, and skipRunners stay intact. */
+export function netfenceProtectPaths(config: NetfenceConfig, resolved: ResolvedNetfence): readonly string[] {
+	const out = new Set<string>([
+		resolved.runner,
+		canonical(dirname(resolved.runner)),
+		config.runner,
+		canonical(dirname(config.runner)),
+	])
+	for (const entry of config.skipRunners) {
+		out.add(entry)
+		out.add(canonical(entry))
+	}
+	return [...out]
 }
 
 /** Whether `program` is already an absolute path to one of the known confinement runners. */
@@ -152,32 +168,41 @@ export function installNetfence(
 	if (typeof subprocess.spawn !== 'function') {
 		throw new Error('dsh-hardening-kit: ctx.subprocess has no spawn() method')
 	}
-	const holder = subprocess as unknown as Record<symbol, WrappedState | undefined>
-	const previous = holder[WRAP_SLOT]
+	const previous = WRAPPED_SUBPROCESSES.get(subprocess)
 	if (previous !== undefined) previous.restore()
 
+	const origSpawnDesc = Object.getOwnPropertyDescriptor(subprocess, 'spawn')
+	const origTerminalDesc = Object.getOwnPropertyDescriptor(subprocess, 'spawnTerminal')
 	const origSpawn = subprocess.spawn
 	const hasTerminal = typeof subprocess.spawnTerminal === 'function'
 	const origSpawnTerminal = hasTerminal ? subprocess.spawnTerminal : undefined
 
-	const wrappedSpawn = (spec: SubprocessSpawnSpec): unknown => {
+	const restoreMethod = (key: 'spawn' | 'spawnTerminal', desc: PropertyDescriptor | undefined): void => {
+		if (desc !== undefined) {
+			Object.defineProperty(subprocess, key, desc)
+		} else {
+			Reflect.deleteProperty(subprocess, key)
+		}
+	}
+
+	const wrappedSpawn = (spec: SubprocessSpawnSpec, ...rest: unknown[]): unknown => {
 		const next = wrapSubprocessSpec(spec, resolved)
 		if (next.wrapped) onWrapped()
-		return origSpawn.call(subprocess, next.spec)
+		return origSpawn.call(subprocess, next.spec, ...rest)
 	}
 	subprocess.spawn = wrappedSpawn
 
-	let wrappedTerminal: ((spec: SubprocessSpawnSpec) => Promise<unknown>) | undefined
+	let wrappedTerminal: ((spec: SubprocessSpawnSpec, ...rest: unknown[]) => Promise<unknown>) | undefined
 	if (origSpawnTerminal !== undefined) {
-		wrappedTerminal = (spec: SubprocessSpawnSpec): Promise<unknown> => {
+		wrappedTerminal = (spec: SubprocessSpawnSpec, ...rest: unknown[]): Promise<unknown> => {
 			const next = wrapSubprocessSpec(spec, resolved)
 			if (next.wrapped) onWrapped()
-			return origSpawnTerminal.call(subprocess, next.spec)
+			return origSpawnTerminal.call(subprocess, next.spec, ...rest)
 		}
 		try {
 			subprocess.spawnTerminal = wrappedTerminal
 		} catch (error) {
-			if (subprocess.spawn === wrappedSpawn) subprocess.spawn = origSpawn
+			if (subprocess.spawn === wrappedSpawn) restoreMethod('spawn', origSpawnDesc)
 			throw error
 		}
 	}
@@ -186,12 +211,12 @@ export function installNetfence(
 	const restore = (): void => {
 		if (restored) return
 		restored = true
-		if (subprocess.spawn === wrappedSpawn) subprocess.spawn = origSpawn
+		if (subprocess.spawn === wrappedSpawn) restoreMethod('spawn', origSpawnDesc)
 		if (origSpawnTerminal !== undefined && wrappedTerminal !== undefined && subprocess.spawnTerminal === wrappedTerminal) {
-			subprocess.spawnTerminal = origSpawnTerminal
+			restoreMethod('spawnTerminal', origTerminalDesc)
 		}
-		if (holder[WRAP_SLOT]?.restore === restore) holder[WRAP_SLOT] = undefined
+		if (WRAPPED_SUBPROCESSES.get(subprocess)?.restore === restore) WRAPPED_SUBPROCESSES.delete(subprocess)
 	}
-	holder[WRAP_SLOT] = { restore }
+	WRAPPED_SUBPROCESSES.set(subprocess, { restore })
 	return restore
 }

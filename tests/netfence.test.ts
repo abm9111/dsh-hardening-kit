@@ -401,3 +401,116 @@ test('netfence: protectSelf guards runner & its directory, resolveNetfence rejec
 		rmSync(base, { recursive: true, force: true })
 	}
 })
+
+test('netfence: prototype restore, sealed service, extra args/env, explicit skipRunners, symlink protectSelf, and pre-arm gating', async () => {
+	const base = realpathSync(mkdtempSync(join(tmpdir(), 'netfence-test-')))
+	try {
+		const realDir = join(base, 'real')
+		const linkDir = join(base, 'bin')
+		const skipDir = join(base, 'skip')
+		mkdirSync(realDir)
+		mkdirSync(linkDir)
+		mkdirSync(skipDir)
+		const realRunner = makeFakeRunner(realDir, 'dsh-netfence-runner')
+		const runnerLink = join(linkDir, 'runner-link')
+		symlinkSync(realRunner, runnerLink)
+		const customSkip = makeFakeRunner(skipDir, 'custom-skip')
+
+		// 1. Explicit skipRunners: [] must NOT skip /usr/bin/sandbox-exec
+		const noSkip = resolveNetfence({ runner: realRunner, args: [], skipRunners: [] })
+		assert.equal(noSkip.skipSet.has('/usr/bin/sandbox-exec'), false)
+
+		// 2. Prototype-method class instance: restore() must not shadow prototype, and forwards extra args + env
+		const calls: { spec: SubprocessSpawnSpec; extra: unknown[] }[] = []
+		class ProtoSubprocess implements SubprocessServiceLike {
+			spawn(spec: SubprocessSpawnSpec, ...rest: unknown[]): unknown {
+				calls.push({ spec, extra: rest })
+				return 'ok'
+			}
+			async spawnTerminal(spec: SubprocessSpawnSpec, ...rest: unknown[]): Promise<unknown> {
+				calls.push({ spec, extra: rest })
+				return 'term-ok'
+			}
+		}
+		const protoSub = new ProtoSubprocess()
+		const withSkip = resolveNetfence({ runner: realRunner, args: ['--allow-port', '11244'], skipRunners: [customSkip] })
+		let fencedCount = 0
+		const restoreProto = installNetfence(protoSub, withSkip, () => { fencedCount++ })
+		assert.equal(Object.hasOwn(protoSub, 'spawn'), true)
+		protoSub.spawn({ argv: ['echo'], env: { FOO: 'bar', UNSET: undefined } }, { extra: 42 })
+		assert.deepEqual(calls.at(-1)?.spec.env, { FOO: 'bar', UNSET: undefined })
+		assert.deepEqual(calls.at(-1)?.extra, [{ extra: 42 }])
+		await protoSub.spawnTerminal({ argv: [customSkip, '--', 'bash'] }, 'arg2')
+		assert.equal(fencedCount, 1) // customSkip via spawnTerminal was NOT fenced
+		assert.deepEqual(calls.at(-1)?.extra, ['arg2'])
+		restoreProto()
+		assert.equal(Object.hasOwn(protoSub, 'spawn'), false)
+		assert.equal(Object.hasOwn(protoSub, 'spawnTerminal'), false)
+		assert.equal(protoSub.spawn, ProtoSubprocess.prototype.spawn)
+
+		// 3. Object.seal(subprocess) works cleanly with WeakMap
+		const sealed: SubprocessServiceLike = Object.seal({
+			spawn(spec: SubprocessSpawnSpec) { return spec },
+		})
+		const restoreSealed = installNetfence(sealed, noSkip, () => {})
+		const sealedRes = sealed.spawn({ argv: ['id'] }) as SubprocessSpawnSpec
+		assert.equal(sealedRes.argv[0], realRunner)
+		restoreSealed()
+
+		// 4. Command tools are gated while netfenceArmed === false (pre-subprocess + warn-only arrival failure)
+		//    and symlink runner + skipRunners are protected by protectSelf
+		const statusDir = join(base, 'status')
+		const guards: ((exec: { name: string; arguments: Record<string, unknown> }) => string | undefined)[] = []
+		const failures: string[] = []
+		let deliverSub: ((inner: { subprocess?: SubprocessServiceLike }) => void) | undefined
+		const ctx: GuardContext = {
+			inject(deps, cb) {
+				if (deps.includes('tools')) {
+					cb({
+						inject: ctx.inject,
+						on: ctx.on,
+						tools: {
+							guard(fn) { guards.push(fn as typeof guards[number]) },
+						},
+					})
+				} else if (deps.includes('subprocess')) {
+					deliverSub = cb as typeof deliverSub
+				}
+			},
+			on() {},
+		}
+		apply(
+			ctx,
+			{
+				home: base,
+				statusDir,
+				fetchGuard: false,
+				redact: false,
+				onFailure: 'warn',
+				armTimeoutMs: 60,
+				protectSelf: true,
+				netfence: { runner: runnerLink, skipRunners: [customSkip] },
+			},
+			{ fail: (reason) => { failures.push(reason) } },
+		)
+		const guard = guards[0]
+		assert.ok(guard !== undefined)
+		// Before subprocess arrives, bash is refused while read is allowed
+		assert.match(guard({ name: 'bash', arguments: { command: 'echo hi' } }) ?? '', /netfence subprocess wrapper is not armed/)
+		assert.equal(guard({ name: 'read', arguments: { path: join(base, 'ok.txt') } }), undefined)
+		// Symlink runner and skipRunner are protected by protectSelf
+		assert.match(guard({ name: 'write', arguments: { path: runnerLink } }) ?? '', /dsh-hardening-kit/)
+		assert.match(guard({ name: 'edit', arguments: { path: customSkip } }) ?? '', /dsh-hardening-kit/)
+
+		// Subprocess arrives without spawn(): fails once (deadline must not double-fail) and bash stays gated
+		deliverSub?.({ subprocess: {} as SubprocessServiceLike })
+		await new Promise((r) => setTimeout(r, 90))
+		assert.equal(failures.length, 1)
+		assert.match(failures[0] ?? '', /arrived without spawn\(\)/)
+		assert.match(guard({ name: 'bash', arguments: { command: 'echo hi' } }) ?? '', /netfence subprocess wrapper is not armed/)
+		const st = JSON.parse(readFileSync(join(statusDir, 'status.json'), 'utf8')) as { netfence: string }
+		assert.equal(st.netfence, 'unavailable')
+	} finally {
+		rmSync(base, { recursive: true, force: true })
+	}
+})
