@@ -17,14 +17,14 @@ export interface NetfenceConfig {
 
 export interface SubprocessSpawnSpec {
 	readonly argv: readonly string[]
-	readonly cwd?: string
-	readonly env?: Readonly<Record<string, string | undefined>>
+	readonly cwd?: string | undefined
+	readonly env?: Readonly<Record<string, string | undefined>> | undefined
 	readonly [key: string]: unknown
 }
 
 export interface SubprocessServiceLike {
 	spawn(spec: SubprocessSpawnSpec): unknown
-	spawnTerminal?(spec: SubprocessSpawnSpec): Promise<unknown>
+	spawnTerminal?: ((spec: SubprocessSpawnSpec) => Promise<unknown>) | undefined
 }
 
 export interface ResolvedNetfence {
@@ -103,14 +103,10 @@ export function resolveNetfence(config: NetfenceConfig): ResolvedNetfence {
 		const msg = error instanceof Error ? error.message : String(error)
 		throw new Error(`dsh-hardening-kit: netfence.runner "${config.runner}" is not executable (${msg})`)
 	}
-	const skipSet = new Set<string>([fold(realRunner), fold(canonical(config.runner)), fold(config.runner)])
+	const skipSet = new Set<string>([fold(realRunner), fold(config.runner)])
 	for (const entry of [...DEFAULT_SKIP_RUNNERS, ...config.skipRunners]) {
 		skipSet.add(fold(entry))
-		try {
-			skipSet.add(fold(canonical(entry)))
-		} catch {
-			// Skip canonicalization only if an optional skipRunner does not exist on disk yet.
-		}
+		skipSet.add(fold(canonical(entry)))
 	}
 	return { runner: realRunner, args: config.args, skipSet }
 }
@@ -178,7 +174,12 @@ export function installNetfence(
 			if (next.wrapped) onWrapped()
 			return origSpawnTerminal.call(subprocess, next.spec)
 		}
-		subprocess.spawnTerminal = wrappedTerminal
+		try {
+			subprocess.spawnTerminal = wrappedTerminal
+		} catch (error) {
+			if (subprocess.spawn === wrappedSpawn) subprocess.spawn = origSpawn
+			throw error
+		}
 	}
 
 	let restored = false

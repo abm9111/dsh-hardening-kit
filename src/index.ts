@@ -32,8 +32,7 @@
  */
 import { mkdirSync, renameSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
-import { isAbsolute, resolve } from 'node:path'
+import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { downloadRefusal, parseDownloadRoute, refuseDownload, type DownloadRoute } from './download.ts'
 import { DEFAULT_BLOCKED_HOSTS, installFetchGuard, type FetchHolder } from './fetch-guard.ts'
 import { installNetfence, parseNetfence, resolveNetfence, type NetfenceConfig, type ResolvedNetfence, type SubprocessServiceLike } from './netfence.ts'
@@ -409,7 +408,13 @@ export function apply(ctx: GuardContext, raw?: unknown, hooks: GuardHooks = {}):
 	const resolvedNetfence: ResolvedNetfence | undefined = config.netfence === undefined ? undefined : resolveNetfence(config.netfence)
 	const rules = buildRules({ home: config.home, guardTraces: config.guardTraces, extraRoots: config.extraRoots, allow: config.allow })
 	// The status folder too: harden-check trusts status.json, so a session must not be able to forge it (Grok review, v0.1.0).
-	const protect = config.protectSelf ? [...protectedPaths(process.env['DSH_HOME'] ?? join(config.home, '.dsh'), fileURLToPath(new URL('..', import.meta.url))), canonical(config.statusDir)] : []
+	const protect = config.protectSelf
+		? [
+				...protectedPaths(process.env['DSH_HOME'] ?? join(config.home, '.dsh'), fileURLToPath(new URL('..', import.meta.url))),
+				canonical(config.statusDir),
+				...(resolvedNetfence === undefined ? [] : [resolvedNetfence.runner, canonical(dirname(resolvedNetfence.runner))]),
+			]
+		: []
 	const status: GuardStatus = {
 		name, version: VERSION, pid: process.pid, startedAt: new Date().toISOString(), updatedAt: new Date().toISOString(), state: 'starting',
 		layers: [], selfTest: 'pending', degraded: [], fetchGuard: 'off', netfence: 'off', redaction: 'off', redactRules: 0,

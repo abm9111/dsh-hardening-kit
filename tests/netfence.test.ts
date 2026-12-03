@@ -1,17 +1,20 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createServer as createHttpServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import {
 	apply,
+	installNetfence,
 	parseConfig,
+	resolveNetfence,
 	type GuardContext,
 	type GuardStatus,
 	type SubprocessServiceLike,
 	type SubprocessSpawnSpec,
+	type ToolGuard,
 } from '../src/index.ts'
 
 const REAL_NETFENCE_RUNNER = join(import.meta.dirname, '..', '..', 'dsh-estate-memory', 'deploy', 'dsh-netfence-runner')
@@ -266,6 +269,135 @@ test('netfence e2e: wrapped subprocess actually enforces kernel network block vi
 		assert.equal(readFileSync(markerFile, 'utf8'), 'ok')
 	} finally {
 		srv.close()
+		rmSync(base, { recursive: true, force: true })
+	}
+})
+
+test('netfence: protectSelf guards runner & its directory, resolveNetfence rejects directory, hot-reload avoids double-wrap, and spawnTerminal rollback restores spawn', async () => {
+	const base = realpathSync(mkdtempSync(join(tmpdir(), 'dsh-hk-nfedge-')))
+	const runnersDir = join(base, 'runners')
+	const statusDir = join(base, 'status')
+	mkdirSync(runnersDir, { recursive: true })
+	try {
+		assert.throws(() => resolveNetfence({ runner: runnersDir, args: [], skipRunners: [] }), /not a regular file/)
+
+		const runner = makeFakeRunner(runnersDir, 'dsh-netfence-runner')
+		const siblingPolicy = join(runnersDir, 'dsh-seatbelt-runner.policy')
+		writeFileSync(siblingPolicy, 'protect /tmp\n')
+
+		const { ctx, spawned } = makeFakeContext()
+		const registeredGuards: ToolGuard[] = []
+		let sub: SubprocessServiceLike | undefined
+		const customCtx: GuardContext = {
+			...ctx,
+			inject(services, cb) {
+				if (services.includes('tools')) {
+					cb({
+						...customCtx,
+						tools: {
+							guard(fn: ToolGuard): void {
+								registeredGuards.push(fn)
+							},
+							checkGuards(): undefined {
+								return undefined
+							},
+						},
+					})
+				}
+				if (services.includes('workingDirectory')) {
+					cb({
+						...customCtx,
+						workingDirectory: {
+							async ensure(): Promise<string> {
+								return base
+							},
+						},
+					})
+				}
+				if (services.includes('subprocess')) {
+					const inner: { subprocess?: SubprocessServiceLike | undefined } = {}
+					ctx.inject(['subprocess'], (s) => {
+						inner.subprocess = s.subprocess
+					})
+					if (inner.subprocess !== undefined) {
+						sub = inner.subprocess
+						cb({ ...customCtx, subprocess: inner.subprocess })
+					}
+				}
+			},
+		}
+
+		apply(
+			customCtx,
+			{
+				home: base,
+				statusDir,
+				fetchGuard: false,
+				redact: false,
+				protectSelf: true,
+				netfence: { runner },
+			},
+			{ fail: (reason) => { throw new Error(reason) } },
+		)
+		assert.ok(registeredGuards.length === 1)
+		const guard = registeredGuards[0]
+		assert.ok(guard !== undefined)
+		// Runner and sibling policy in runner's dir must be refused for write/edit when protectSelf is true
+		assert.match(guard({ name: 'write', arguments: { path: runner } }) ?? '', /dsh-hardening-kit/)
+		assert.match(guard({ name: 'edit', arguments: { path: siblingPolicy } }) ?? '', /dsh-hardening-kit/)
+		// Normal workspace file outside runnersDir is allowed
+		assert.equal(guard({ name: 'write', arguments: { path: join(base, 'ok.txt') } }), undefined)
+
+		// Hot reload on same subprocess replaces wrapper rather than double-wrapping, and restore() is idempotent
+		assert.ok(sub !== undefined)
+		const resolved = resolveNetfence({ runner, args: [], skipRunners: [] })
+		let wrapCount = 0
+		const restoreFirst = installNetfence(sub, resolved, () => { wrapCount++ })
+		sub.spawn({ argv: ['echo', 'one'], cwd: undefined, env: undefined })
+		assert.equal(spawned.at(-1)?.argv.filter((a) => a === runner).length, 1)
+		assert.equal(wrapCount, 1)
+		restoreFirst()
+		restoreFirst()
+		sub.spawn({ argv: ['echo', 'unwrapped'] })
+		assert.deepEqual(spawned.at(-1)?.argv, ['echo', 'unwrapped'])
+
+		// Service without spawnTerminal + exactOptionalPropertyTypes undefined field check
+		const noTermSpawned: SubprocessSpawnSpec[] = []
+		const noTermSub: SubprocessServiceLike = {
+			spawn(spec) {
+				noTermSpawned.push(spec)
+				return true
+			},
+			spawnTerminal: undefined,
+		}
+		const restoreNoTerm = installNetfence(noTermSub, resolved, () => {})
+		noTermSub.spawn({ argv: ['echo', 'noterm'] })
+		assert.equal(noTermSpawned.at(-1)?.argv[0], runner)
+		restoreNoTerm()
+
+		// Failed spawnTerminal assignment rolls back subprocess.spawn
+		const rollbackSub: Record<string, unknown> = {
+			spawn(spec: SubprocessSpawnSpec) {
+				return spec
+			},
+		}
+		const origSpawnFn = rollbackSub['spawn']
+		Object.defineProperty(rollbackSub, 'spawnTerminal', {
+			configurable: true,
+			enumerable: true,
+			get() {
+				return async () => true
+			},
+			set() {
+				throw new Error('readonly spawnTerminal')
+			},
+		})
+		assert.throws(
+			() => installNetfence(rollbackSub as unknown as SubprocessServiceLike, resolved, () => {}),
+			/readonly spawnTerminal/,
+		)
+		assert.equal(rollbackSub['spawn'], origSpawnFn)
+	} finally {
 		rmSync(base, { recursive: true, force: true })
 	}
 })
