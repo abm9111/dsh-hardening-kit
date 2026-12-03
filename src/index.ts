@@ -36,6 +36,7 @@ import { join } from 'node:path'
 import { isAbsolute, resolve } from 'node:path'
 import { downloadRefusal, parseDownloadRoute, refuseDownload, type DownloadRoute } from './download.ts'
 import { DEFAULT_BLOCKED_HOSTS, installFetchGuard, type FetchHolder } from './fetch-guard.ts'
+import { installNetfence, parseNetfence, resolveNetfence, type NetfenceConfig, type ResolvedNetfence, type SubprocessServiceLike } from './netfence.ts'
 import { fileURLToPath } from 'node:url'
 import { buildRules, canonical, expandHome, fold, globPrefix, refuseCommand, refuseCommandPaths, refuseFile, refuseSearchRoot, resolveCandidates, type GuardRules } from './paths.ts'
 import { MARKER_PREFIX, type GitleaksRule } from './redact.ts'
@@ -43,6 +44,8 @@ import { compileProtectWrite, matchesAny } from './protect-write.ts'
 import { Redactor } from './redactor.ts'
 import { isProtected, namedInCommand, protectedPaths } from './sandbox.ts'
 import { DEFAULT_LIMITS, fetchNeedsApproval, type FetchAsk, type UrlLimits } from './url.ts'
+
+export { installNetfence, parseNetfence, resolveNetfence, type NetfenceConfig, type ResolvedNetfence, type SubprocessServiceLike, type SubprocessSpawnSpec } from './netfence.ts'
 
 export const name = 'dsh-hardening-kit'
 export const VERSION = '0.2.0'
@@ -76,6 +79,7 @@ export type PostExecute = (exec: ToolExecution, result: ToolResultLike, next: ()
 export interface GuardContext {
 	readonly tools?: { guard(guard: ToolGuard): unknown; guardReason?(exec: ToolExecution): string | undefined; checkGuards?(exec: ToolExecution): { readonly reason: string } | undefined }
 	readonly workingDirectory?: { ensure(agent: object, signal?: AbortSignal): Promise<string>; get?(session: unknown): string | undefined }
+	readonly subprocess?: SubprocessServiceLike
 	inject(services: readonly string[], callback: (ctx: GuardContext) => void): unknown
 	/** Cordis: run `setup` now and its returned cleanup when the plugin is disposed (absent in some test fakes). */
 	effect?(setup: () => () => void, label?: string): unknown
@@ -115,6 +119,8 @@ export interface GuardConfig extends UrlLimits {
 	readonly noEscalation: boolean
 	/** Refuse commands that download a file or a repository straight to disk, and name the scanned route instead (see download.ts). Absent: off. */
 	readonly downloadRoute: DownloadRoute | undefined
+	/** Wrap `ctx.subprocess` spawns with a kernel confinement runner (e.g. `dsh-netfence-runner`) in Full access. Absent: off. */
+	readonly netfence: NetfenceConfig | undefined
 }
 /** What `status.json` holds. */
 export interface GuardStatus {
@@ -128,6 +134,7 @@ export interface GuardStatus {
 	selfTest: 'pending' | 'passed' | 'shadowed' | 'skipped' | 'failed'
 	degraded: string[]
 	fetchGuard: 'on' | 'off' | 'unavailable'
+	netfence: 'on' | 'off' | 'unavailable'
 	redaction: 'on' | 'off' | 'unavailable'
 	redactRules: number
 	/** How many `protectWrite` patterns are in force. */
@@ -139,7 +146,7 @@ export interface GuardStatus {
 	/** `srt` when `dsh-guarded --sandbox` started DSH under sandbox-runtime; `srt-open-loopback` with local binding on. */
 	sandbox: SandboxMode
 	failure?: string
-	readonly counts: { pre: number; guard: number; execute: number; refused: number; asked: number; redacted: number; withheld: number }
+	readonly counts: { pre: number; guard: number; execute: number; refused: number; asked: number; redacted: number; withheld: number; fenced: number }
 }
 /** Test seams. DSH calls `apply(ctx, config)` only. */
 export interface GuardHooks {
@@ -153,7 +160,7 @@ export interface GuardHooks {
 
 const FETCH_MODES: readonly FetchAsk[] = ['off', 'data', 'query', 'always']
 const LAYERS: readonly Layer[] = ['pre', 'guard', 'execute']
-const KEYS = new Set(['guardTraces', 'extraRoots', 'allow', 'home', 'fetchAsk', 'maxUrlChars', 'maxQueryChars', 'maxOpaqueRun', 'onFailure', 'layers', 'armTimeoutMs', 'heartbeatMs', 'statusDir', 'fetchGuard', 'blockedHosts', 'redact', 'redactTimeoutMs', 'protectSelf', 'protectWrite', 'noEscalation', 'downloadRoute'])
+const KEYS = new Set(['guardTraces', 'extraRoots', 'allow', 'home', 'fetchAsk', 'maxUrlChars', 'maxQueryChars', 'maxOpaqueRun', 'onFailure', 'layers', 'armTimeoutMs', 'heartbeatMs', 'statusDir', 'fetchGuard', 'blockedHosts', 'redact', 'redactTimeoutMs', 'protectSelf', 'protectWrite', 'noEscalation', 'downloadRoute', 'netfence'])
 
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -220,6 +227,7 @@ export function parseConfig(raw: unknown): GuardConfig {
 		protectWrite: record['protectWrite'] === undefined ? [] : stringList(record['protectWrite'], 'protectWrite'),
 		noEscalation,
 		downloadRoute: parseDownloadRoute(record['downloadRoute']),
+		netfence: parseNetfence(record['netfence']),
 	}
 }
 
@@ -396,17 +404,18 @@ export function sandboxMode(value: string | undefined): SandboxMode {
 /** Mount the guard. Throws on bad config, so DSH reports the row as not activated instead of running it weakened. */
 export function apply(ctx: GuardContext, raw?: unknown, hooks: GuardHooks = {}): void {
 	const config = parseConfig(raw)
-	// Compiled before anything is mounted, like parseConfig: a bad pattern throws, so DSH reports the row as not activated.
+	// Compiled before anything is mounted, like parseConfig: a bad pattern or missing runner throws, so DSH reports the row as not activated.
 	const policy: CallPolicy = { protectWrite: compileProtectWrite(config.protectWrite, config.home), noEscalation: config.noEscalation, downloadRoute: config.downloadRoute }
+	const resolvedNetfence: ResolvedNetfence | undefined = config.netfence === undefined ? undefined : resolveNetfence(config.netfence)
 	const rules = buildRules({ home: config.home, guardTraces: config.guardTraces, extraRoots: config.extraRoots, allow: config.allow })
 	// The status folder too: harden-check trusts status.json, so a session must not be able to forge it (Grok review, v0.1.0).
 	const protect = config.protectSelf ? [...protectedPaths(process.env['DSH_HOME'] ?? join(config.home, '.dsh'), fileURLToPath(new URL('..', import.meta.url))), canonical(config.statusDir)] : []
 	const status: GuardStatus = {
 		name, version: VERSION, pid: process.pid, startedAt: new Date().toISOString(), updatedAt: new Date().toISOString(), state: 'starting',
-		layers: [], selfTest: 'pending', degraded: [], fetchGuard: 'off', redaction: 'off', redactRules: 0,
+		layers: [], selfTest: 'pending', degraded: [], fetchGuard: 'off', netfence: 'off', redaction: 'off', redactRules: 0,
 		protectWrite: config.protectWrite.length, noEscalation: config.noEscalation, downloadRoute: config.downloadRoute !== undefined,
 		sandbox: sandboxMode(process.env['DSH_HARDENING_SANDBOX']),
-		counts: { pre: 0, guard: 0, execute: 0, refused: 0, asked: 0, redacted: 0, withheld: 0 },
+		counts: { pre: 0, guard: 0, execute: 0, refused: 0, asked: 0, redacted: 0, withheld: 0, fenced: 0 },
 	}
 	let statusBroken = false
 	const writeStatus = (): void => {
@@ -451,12 +460,53 @@ export function apply(ctx: GuardContext, raw?: unknown, hooks: GuardHooks = {}):
 	}
 
 	let armed = false
+	let netfenceArmed = resolvedNetfence === undefined
 	let workingDirectory: GuardContext['workingDirectory']
+	let startedBanner = false
+	const maybeActivate = (): void => {
+		if (!armed || !netfenceArmed || startedBanner) return
+		startedBanner = true
+		status.state = 'active'
+		writeStatus()
+		// One heartbeat per process: after a hot reload the newer instance takes the slot and the older timer stops itself.
+		const slot = Symbol.for('dsh-hardening-kit.heartbeat')
+		const holder = globalThis as unknown as Record<symbol, object | undefined>
+		const mine = {}
+		holder[slot] = mine
+		const beat = setInterval(() => { if (holder[slot] === mine) writeStatus(); else clearInterval(beat) }, config.heartbeatMs)
+		beat.unref()
+		console.error(`dsh-hardening-kit: active (${rules.subpaths.length} folders, ${rules.files.length} files, traces ${config.guardTraces ? 'on' : 'off'}, web_fetch ask "${config.fetchAsk}", layers ${status.layers.join('+')}, self-test ${status.selfTest}, fetch guard ${status.fetchGuard}, netfence ${status.netfence}, redaction ${status.redaction}, sandbox ${status.sandbox}, self-protection ${protect.length > 0 ? 'on' : 'off'}, download route ${config.downloadRoute === undefined ? 'off' : 'on'})`)
+	}
 	const deadline = setTimeout(() => {
 		if (!armed) fail(`the "tools" service did not arrive within ${config.armTimeoutMs} ms, so no tool call is being checked`)
+		else if (!netfenceArmed) { status.netfence = 'unavailable'; fail(`the "subprocess" service did not arrive within ${config.armTimeoutMs} ms, so Full access commands are not network-fenced`) }
 		else if (workingDirectory === undefined) degrade('the workingDirectory service is missing: relative paths are checked only against folders seen so far')
 	}, config.armTimeoutMs)
 	deadline.unref()
+
+	if (resolvedNetfence !== undefined) {
+		ctx.inject(['subprocess'], (inner) => {
+			const subprocess = inner.subprocess
+			if (subprocess === undefined || typeof subprocess.spawn !== 'function') {
+				status.netfence = 'unavailable'
+				fail('the "subprocess" service arrived without spawn(), so Full access commands are not network-fenced')
+				return
+			}
+			try {
+				if (typeof ctx.effect === 'function') {
+					ctx.effect(() => installNetfence(subprocess, resolvedNetfence, () => { status.counts.fenced++ }), 'dsh-hardening-kit netfence')
+				} else {
+					installNetfence(subprocess, resolvedNetfence, () => { status.counts.fenced++ })
+				}
+				status.netfence = 'on'
+				netfenceArmed = true
+				maybeActivate()
+			} catch (error) {
+				status.netfence = 'unavailable'
+				fail(`netfence: could not wrap ctx.subprocess (${message(error)})`)
+			}
+		})
+	}
 
 	ctx.inject(['workingDirectory'], (inner) => { workingDirectory = inner.workingDirectory })
 	ctx.inject(['tools'], (inner) => {
@@ -647,15 +697,6 @@ export function apply(ctx: GuardContext, raw?: unknown, hooks: GuardHooks = {}):
 		}
 
 		armed = true
-		status.state = 'active'
-		writeStatus()
-		// One heartbeat per process: after a hot reload the newer instance takes the slot and the older timer stops itself.
-		const slot = Symbol.for('dsh-hardening-kit.heartbeat')
-		const holder = globalThis as unknown as Record<symbol, object | undefined>
-		const mine = {}
-		holder[slot] = mine
-		const beat = setInterval(() => { if (holder[slot] === mine) writeStatus(); else clearInterval(beat) }, config.heartbeatMs)
-		beat.unref()
-		console.error(`dsh-hardening-kit: active (${rules.subpaths.length} folders, ${rules.files.length} files, traces ${config.guardTraces ? 'on' : 'off'}, web_fetch ask "${config.fetchAsk}", layers ${up.join('+')}, self-test ${status.selfTest}, fetch guard ${status.fetchGuard}, redaction ${status.redaction}, sandbox ${status.sandbox}, self-protection ${protect.length > 0 ? 'on' : 'off'}, download route ${config.downloadRoute === undefined ? 'off' : 'on'})`)
+		maybeActivate()
 	})
 }
