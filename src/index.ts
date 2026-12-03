@@ -470,7 +470,7 @@ export function apply(ctx: GuardContext, raw?: unknown, hooks: GuardHooks = {}):
 	let workingDirectory: GuardContext['workingDirectory']
 	let startedBanner = false
 	const gateCommand = (toolName: string): string | undefined => (
-		!netfenceArmed && Object.hasOwn(COMMAND_FIELDS, toolName)
+		!netfenceArmed && (Object.hasOwn(COMMAND_FIELDS, toolName) || toolName === 'run_code')
 			? 'dsh-hardening-kit: command refused because the netfence subprocess wrapper is not armed'
 			: undefined
 	)

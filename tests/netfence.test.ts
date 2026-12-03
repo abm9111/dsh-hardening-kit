@@ -495,8 +495,9 @@ test('netfence: prototype restore, sealed service, extra args/env, explicit skip
 		)
 		const guard = guards[0]
 		assert.ok(guard !== undefined)
-		// Before subprocess arrives, bash is refused while read is allowed
+		// Before subprocess arrives, bash and run_code are refused while read is allowed
 		assert.match(guard({ name: 'bash', arguments: { command: 'echo hi' } }) ?? '', /netfence subprocess wrapper is not armed/)
+		assert.match(guard({ name: 'run_code', arguments: { code: 'console.log(1)' } }) ?? '', /netfence subprocess wrapper is not armed/)
 		assert.equal(guard({ name: 'read', arguments: { path: join(base, 'ok.txt') } }), undefined)
 		// Symlink runner and skipRunner are protected by protectSelf
 		assert.match(guard({ name: 'write', arguments: { path: runnerLink } }) ?? '', /dsh-hardening-kit/)
@@ -508,6 +509,7 @@ test('netfence: prototype restore, sealed service, extra args/env, explicit skip
 		assert.equal(failures.length, 1)
 		assert.match(failures[0] ?? '', /arrived without spawn\(\)/)
 		assert.match(guard({ name: 'bash', arguments: { command: 'echo hi' } }) ?? '', /netfence subprocess wrapper is not armed/)
+		assert.match(guard({ name: 'run_code', arguments: { code: 'console.log(1)' } }) ?? '', /netfence subprocess wrapper is not armed/)
 		const st = JSON.parse(readFileSync(join(statusDir, 'status.json'), 'utf8')) as { netfence: string }
 		assert.equal(st.netfence, 'unavailable')
 	} finally {
