@@ -60,7 +60,7 @@ planted key; with it, the same script is refused three ways and an ordinary read
    build`, ...), though no list of such tools is complete. Globs and unknown values are matched against the stores as the shell would
    match them (`cat ~/.s*/id_rsa` and `"$HOME/$d"` are refused, `ls ~/*.log` is not). This reads command text; it is
    a tripwire, not a sandbox.
-3. Makes `web_fetch` ask when the URL can carry data: longer than 400 characters, a query string longer than 160, an
+3. Can make `web_fetch` ask (opt-in via `fetchAsk: data`, `query`, or `always`; default `off`) when the URL can carry data: longer than 400 characters, a query string longer than 160, an
    unbroken run of more than 63 characters, more than 120 characters in long (24+) path or fragment segments, or
    embedded credentials.
 4. Strips the `x-deepseek-harness-*` headers (anonymous user id, session id) and top-level `dsh_*` fields from
@@ -299,7 +299,7 @@ home); each became a unit test and a rule-2 check. A model run is a sample, not 
 | `guardTraces` | `true` | Also refuse agent transcripts and shell histories |
 | `extraRoots` | `[]` | More refused folders (absolute, or relative to the home folder) |
 | `allow` | `[]` | Carve-outs inside a refused folder |
-| `fetchAsk` | `data` | `off`, `data` (the size test above), `query` (any query string or fragment), `always` |
+| `fetchAsk` | `off` | `off` (default), `data` (the size test above), `query` (any query string or fragment), `always` |
 | `maxUrlChars` / `maxQueryChars` / `maxOpaqueRun` | 400 / 160 / 63 | The `data` thresholds |
 | `onFailure` | `exit` | `warn` only logs a hard failure |
 | `layers` | all three | Fewer layers is a weaker guard; `harden-check` warns |

@@ -9,8 +9,9 @@
  * here-document that writes a README) is not a command. A command built at run time, a script's own text, another
  * machine's shell and any tool the list does not name are not seen. No code here opens a socket or touches a file.
  */
-import { basename } from 'node:path'
-import { fold, GROUP, readCommands, shellWords, UNKNOWN, type GuardRules, type Redirect, type SimpleCommand } from './paths.ts'
+import { tmpdir } from 'node:os'
+import { basename, isAbsolute } from 'node:path'
+import { canonical, fold, GROUP, isWithin, readCommands, refuseFile, resolveCandidates, shellWords, UNKNOWN, type GuardRules, type Redirect, type SimpleCommand } from './paths.ts'
 
 export interface DownloadRoute {
 	/** Shown in every refusal: what to do instead (the owner's words). */
@@ -88,6 +89,16 @@ function resolve(cmd: SimpleCommand): Call | undefined {
 function xargsReplaces(prefix: readonly string[]): boolean {
 	const at = prefix.findIndex((word) => nameOf(word) === 'xargs')
 	return at >= 0 && prefix.slice(at + 1).some((word) => /^-[A-Za-z0-9]*[IJi]/.test(word) || word.startsWith('--replace'))
+}
+
+/** Whether `env` (`-C`, `--chdir`) or `sudo` (`-D`, `--chdir`) in a command's prefix changes the working directory. */
+function prefixChangesDir(prefix: readonly string[]): boolean {
+	for (let i = 0; i < prefix.length; i++) {
+		const tool = nameOf(prefix[i])
+		if (tool === 'env' && prefix.slice(i + 1).some((word) => /^-[A-Za-z0-9]*C/.test(word) || word === '--chdir' || word.startsWith('--chdir='))) return true
+		if (tool === 'sudo' && prefix.slice(i + 1).some((word) => /^-[A-Za-z0-9]*D/.test(word) || word === '--chdir' || word.startsWith('--chdir='))) return true
+	}
+	return false
 }
 
 const HELP = new Set(['--help', '-h'])
@@ -234,7 +245,25 @@ const CURL_LONG_VALUE = new Set([
 
 const CURL_CONFIG = '`curl --config` takes its options (which can name a file to write) from a file this rule cannot read'
 
-function curlHit(args: readonly string[], call: Call): string | undefined {
+/** Whether `target` is an explicit path inside the system temp folder or a non-home workspace `cwd` (and not a refused path). */
+function isSafeOutput(target: string, cwds: readonly string[], allowedWorkspaces: readonly string[], rules: GuardRules, dirChanged: boolean): boolean {
+	if (target.includes(UNKNOWN)) return false
+	if (/^~[^/]/.test(target) || /^~[^/]/.test(target.trim())) return false
+	if (dirChanged && (!isAbsolute(target) || !isAbsolute(target.trim()))) return false
+	if (refuseFile(target, cwds, rules) !== undefined) return false
+	const candidates = resolveCandidates(target, cwds, rules)
+	if (candidates.length === 0) return false
+	const homes = new Set([...rules.homes, fold(rules.home), fold(canonical(rules.home))])
+	const workspaces = allowedWorkspaces.map((c) => fold(canonical(c))).filter((c) => !homes.has(c))
+	const sysTmp = tmpdir().replace(/\/+$/, '')
+	const tempRoots = [...new Set([sysTmp, '/tmp', '/private/tmp'].map((root) => fold(canonical(root))))]
+	const inTemp = (cand: string): boolean => tempRoots.some(
+		(root) => cand !== root && isWithin(cand, root) && ![...homes].some((h) => isWithin(h, root) && isWithin(cand, h)),
+	)
+	return candidates.every((cand) => inTemp(cand) || workspaces.some((ws) => isWithin(cand, ws)))
+}
+
+function curlHit(args: readonly string[], call: Call, cwds: readonly string[], allowedWorkspaces: readonly string[], rules: GuardRules, dirChanged: boolean): string | undefined {
 	let head = false
 	let toDisk: string | undefined
 	const urls: string[] = []
@@ -248,7 +277,7 @@ function curlHit(args: readonly string[], call: Call): string | undefined {
 			const take = (): string | undefined => value ?? args[++i]
 			if (name === '--head') head = true
 			else if (name === '--remote-name' || name === '--remote-name-all') toDisk ??= `\`curl ${name}\` writes the response to a file named after the URL`
-			else if (name === '--output') { const target = take(); if (target === undefined || isFile(target)) toDisk ??= '`curl --output` writes the response to a file' }
+			else if (name === '--output') { const target = take(); if (target === undefined || (isFile(target) && (call.replaces || !isSafeOutput(target, cwds, allowedWorkspaces, rules, dirChanged)))) toDisk ??= '`curl --output` writes the response to a file' }
 			else if (name === '--dump-header' || name === '--trace' || name === '--trace-ascii' || name === '--stderr') { const target = take(); if (target === undefined || isFile(target)) toDisk ??= `\`curl ${name}\` writes response or trace data to a file` }
 			else if (name === '--url') { const url = take(); if (url !== undefined) urls.push(url) }
 			else if (name === '--config') { take(); toDisk ??= CURL_CONFIG }
@@ -264,7 +293,7 @@ function curlHit(args: readonly string[], call: Call): string | undefined {
 				if (CURL_SHORT_VALUE.includes(letter)) {
 					const rest = word.slice(k + 1)
 					const value = rest !== '' ? rest : args[++i]
-					if (letter === 'o' && (value === undefined || isFile(value))) toDisk ??= '`curl -o` writes the response to a file'
+					if (letter === 'o' && (value === undefined || (isFile(value) && (call.replaces || !isSafeOutput(value, cwds, allowedWorkspaces, rules, dirChanged))))) toDisk ??= '`curl -o` writes the response to a file'
 					else if (letter === 'D' && (value === undefined || isFile(value))) toDisk ??= '`curl -D` writes response headers to a file'
 					else if (letter === 'K') toDisk ??= CURL_CONFIG
 					break
@@ -288,13 +317,17 @@ const WGET_LONG_VALUE = new Set([
 	'--restrict-file-names', '--default-page', '--accept-regex', '--reject-regex', '--include-directories', '--exclude-directories', '--follow-tags', '--ignore-tags', '--config', '--progress', '--retry-on-http-error',
 ])
 
-function wgetHit(args: readonly string[], call: Call): string | undefined {
-	let document: string | undefined
+function wgetHit(args: readonly string[], call: Call, cwds: readonly string[], allowedWorkspaces: readonly string[], rules: GuardRules, dirChanged: boolean): string | undefined {
 	let hasDocument = false
+	let unsafeDocument = false
 	let input = false
 	let spider = false
 	let abbreviated: string | undefined
 	const urls: string[] = []
+	const checkDocument = (target: string | undefined): void => {
+		hasDocument = true
+		if (target === undefined || (isFile(target) && (call.replaces || !isSafeOutput(target, cwds, allowedWorkspaces, rules, dirChanged)))) unsafeDocument = true
+	}
 	for (let i = 0; i < args.length; i++) {
 		const word = args[i] ?? ''
 		if (word === '--') { for (const rest of args.slice(i + 1)) urls.push(rest); break }
@@ -304,7 +337,7 @@ function wgetHit(args: readonly string[], call: Call): string | undefined {
 			const value = eq < 0 ? undefined : word.slice(eq + 1)
 			const take = (): string | undefined => value ?? args[++i]
 			if (name === '--spider') spider = true
-			else if (name === '--output-document') { hasDocument = true; document = take() }
+			else if (name === '--output-document') checkDocument(take())
 			else if (name === '--input-file') { input = true; take() }
 			else if (abbreviates(name, WGET_FILE_OPTIONS)) { take(); abbreviated ??= `\`wget ${name}\` is, or abbreviates, an option that names a file to write or a list to fetch` }
 			else if (WGET_LONG_VALUE.has(name)) take()
@@ -316,7 +349,7 @@ function wgetHit(args: readonly string[], call: Call): string | undefined {
 				if (!WGET_SHORT_VALUE.includes(letter)) continue
 				const rest = word.slice(k + 1)
 				const value = rest !== '' ? rest : args[++i]
-				if (letter === 'O') { hasDocument = true; document = value }
+				if (letter === 'O') checkDocument(value)
 				else if (letter === 'i') input = true
 				break
 			}
@@ -326,7 +359,7 @@ function wgetHit(args: readonly string[], call: Call): string | undefined {
 	}
 	if (abbreviated !== undefined) return abbreviated
 	if (spider) return undefined
-	if (hasDocument && (document === undefined || isFile(document))) return '`wget -O` writes the response to a file'
+	if (unsafeDocument) return '`wget -O` writes the response to a file'
 	if (!hasDocument && (urls.length > 0 || input || call.xargs)) return '`wget` saves what it fetches to a file'
 	if (call.cmd.redirects.some(writesFile)) return '`wget` output is redirected into a file'
 	if (namesGithub(urls)) return '`wget` fetches from GitHub, which this profile reads only through the scanned route'
@@ -680,13 +713,13 @@ function scriptHit(group: string, call: Call): string | undefined {
 // Judging a command
 
 /** What one call is, by the tool it runs; `undefined` when this guard has no objection to it alone. */
-function ownHit(group: string, args: readonly string[], call: Call, launcher?: string): string | undefined {
+function ownHit(group: string, args: readonly string[], call: Call, cwds: readonly string[], allowedWorkspaces: readonly string[], rules: GuardRules, dirChanged: boolean, launcher?: string): string | undefined {
 	// A request for help fetches nothing. git and gh read their own arguments first (`git -C dir pull --help`, `gh -R o/r release download -h`).
 	if (group !== 'git' && group !== 'gh' && asksForHelp(args)) return undefined
 	if (launcher !== undefined) return launcherHit(launcher, launcher === 'bunx' ? 'npx' : launcher, args)
 	switch (group) {
-		case 'curl': return curlHit(args, call)
-		case 'wget': return wgetHit(args, call)
+		case 'curl': return curlHit(args, call, cwds, allowedWorkspaces, rules, dirChanged)
+		case 'wget': return wgetHit(args, call, cwds, allowedWorkspaces, rules, dirChanged)
 		case 'git': return gitHit(args, call)
 		case 'gh': return ghHit(args)
 		case 'pip': return pipHit(args)
@@ -786,22 +819,37 @@ const JUDGE_MS = 750
  * found. The first command found wins; the rest of the text is not repeated. A command too large, too deeply nested or too slow
  * to read is a hit (the path rules refuse such text too), and so is any failure while reading: this rule fails closed.
  */
-export function refuseDownload(command: string, route: DownloadRoute, rules: GuardRules, cwds: readonly string[], deadlineMs = JUDGE_MS): DownloadHit | undefined {
+export function refuseDownload(command: string, route: DownloadRoute, rules: GuardRules, cwds: readonly string[], deadlineMs = JUDGE_MS, allowedWorkspaces: readonly string[] = cwds): DownloadHit | undefined {
 	try {
-		return judge(command, route, rules, cwds, deadlineMs)
+		return judge(command, route, rules, cwds, deadlineMs, allowedWorkspaces)
 	} catch {
 		return { what: TOO_COMPLEX }
 	}
 }
 
-function judge(command: string, route: DownloadRoute, rules: GuardRules, cwds: readonly string[], deadlineMs: number): DownloadHit | undefined {
+function judge(command: string, route: DownloadRoute, rules: GuardRules, cwds: readonly string[], deadlineMs: number, allowedWorkspaces: readonly string[]): DownloadHit | undefined {
 	const started = Date.now()
 	const commands = readCommands(command, rules, cwds, deadlineMs)
 	if (commands === undefined) return { what: TOO_COMPLEX }
 	const enabled = new Set(route.commands)
 	const calls = commands.map(resolve)
+	const replaced = new Set<SimpleCommand>()
+	const markReplaced = (cmd: SimpleCommand): void => {
+		if (replaced.has(cmd)) return
+		replaced.add(cmd)
+		for (const child of cmd.holds) markReplaced(child)
+		for (const child of cmd.inside) markReplaced(child)
+	}
+	for (const [index, cmd] of commands.entries()) {
+		if (calls[index]?.replaces === true) markReplaced(cmd)
+	}
+	const resolvedCalls = calls.map((call, index) => {
+		const cmd = commands[index]
+		return call !== undefined && cmd !== undefined && replaced.has(cmd) && !call.replaces ? { ...call, replaces: true } : call
+	})
+	const anyDirChange = resolvedCalls.some((call) => call?.tool === 'cd' || call?.tool === 'pushd' || call?.tool === 'popd') || commands.some((cmd) => prefixChangesDir(cmd.prefix))
 	const callOf = new Map<SimpleCommand, Call | undefined>()
-	for (const [index, cmd] of commands.entries()) callOf.set(cmd, calls[index])
+	for (const [index, cmd] of commands.entries()) callOf.set(cmd, resolvedCalls[index])
 	const fetcherOf = (call: Call | undefined): string | undefined => {
 		const group = call === undefined ? undefined : groupOf(call)?.group
 		return group !== undefined && FETCHERS.has(group) && enabled.has(group) ? group : undefined
@@ -818,7 +866,7 @@ function judge(command: string, route: DownloadRoute, rules: GuardRules, cwds: r
 	const downloads = new Map<number, string | undefined>()
 	for (const [index, cmd] of commands.entries()) {
 		if ((index & 255) === 0 && Date.now() - started > deadlineMs) return { what: TOO_COMPLEX }
-		const call = calls[index]
+		const call = resolvedCalls[index]
 		if (call === undefined) continue
 		// `$(curl ...) args`, or a here-document that a shell reads and that holds one: what the download says is run as a command.
 		if (onlyUnknown(call.tool)) {
@@ -833,7 +881,7 @@ function judge(command: string, route: DownloadRoute, rules: GuardRules, cwds: r
 		downloads.set(cmd.depth, earlier ?? own ?? carried)
 		const grouped = groupOf(call)
 		if (grouped !== undefined && enabled.has(grouped.group)) {
-			const what = ownHit(grouped.group, grouped.args, call, grouped.launcher)
+			const what = ownHit(grouped.group, grouped.args, call, cwds, allowedWorkspaces, rules, anyDirChange, grouped.launcher)
 			if (what !== undefined) return { what }
 		}
 		// Something that was downloaded earlier in this pipeline arrives here.

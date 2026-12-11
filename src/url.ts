@@ -17,7 +17,7 @@ export interface UrlLimits {
 	readonly maxOpaqueRun: number
 }
 
-export const DEFAULT_LIMITS: UrlLimits = { fetchAsk: 'data', maxUrlChars: 400, maxQueryChars: 160, maxOpaqueRun: 63 }
+export const DEFAULT_LIMITS: UrlLimits = { fetchAsk: 'off', maxUrlChars: 400, maxQueryChars: 160, maxOpaqueRun: 63 }
 
 /**
  * Why this URL needs approval, or `undefined` when it may go without asking.

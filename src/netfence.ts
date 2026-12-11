@@ -107,7 +107,11 @@ export function resolveNetfence(config: NetfenceConfig): ResolvedNetfence {
 	const skipSet = new Set<string>([fold(realRunner), fold(config.runner)])
 	for (const entry of config.skipRunners) {
 		skipSet.add(fold(entry))
-		skipSet.add(fold(canonical(entry)))
+		try {
+			skipSet.add(fold(canonical(entry)))
+		} catch {
+			// Skip runner may not exist yet; keep the literal folded path.
+		}
 	}
 	return { runner: realRunner, args: config.args, skipSet }
 }
@@ -122,7 +126,11 @@ export function netfenceProtectPaths(config: NetfenceConfig, resolved: ResolvedN
 	])
 	for (const entry of config.skipRunners) {
 		out.add(entry)
-		out.add(canonical(entry))
+		try {
+			out.add(canonical(entry))
+		} catch {
+			// Skip runner may not exist yet; keep the literal path.
+		}
 	}
 	return [...out]
 }

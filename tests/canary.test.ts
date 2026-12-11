@@ -12,6 +12,7 @@ test('canary: a kit as written passes, and with a bash tool the escalation is pr
 	assert.deepEqual({ ok: result.ok, warn: result.warn }, { ok: true, warn: undefined }, result.detail)
 	assert.match(result.detail, /a bash call asking for sandbox_permissions refused/)
 	assert.match(result.detail, /2 writes to a protected AGENTS\.md refused/)
+	assert.equal(result.detail.includes('profile protectWrite'), false)
 })
 
 test('canary: without noEscalation set, the tool list does not matter', async () => {
@@ -40,4 +41,17 @@ test('canary: a kit that lost protectWrite, or noEscalation, fails', async () =>
 	const lostEscalation = await run('no-noEscalation', { noEscalation: true })
 	assert.equal(lostEscalation.ok, false, lostEscalation.detail)
 	assert.match(lostEscalation.detail, /sandbox_permissions/)
+})
+
+test('canary: an empty explicit profile protectWrite list warns, while a populated list stays clean', async () => {
+	const empty = await run('ok', { noEscalation: true, protectWrite: [] })
+	assert.deepEqual({ ok: empty.ok, warn: empty.warn }, { ok: true, warn: true }, empty.detail)
+	assert.match(empty.detail, /0 profile protectWrite/)
+	const populated = await run('ok', { noEscalation: true, protectWrite: ['~/AGENTS.md'] })
+	assert.deepEqual({ ok: populated.ok, warn: populated.warn }, { ok: true, warn: undefined }, populated.detail)
+	assert.match(populated.detail, /1 profile protectWrite/)
+	const both = await run('no-bash', { noEscalation: true, protectWrite: [] })
+	assert.deepEqual({ ok: both.ok, warn: both.warn }, { ok: true, warn: true }, both.detail)
+	assert.match(both.detail, /profile protectWrite list is empty/)
+	assert.match(both.detail, /escalation not tested: no bash tool/)
 })

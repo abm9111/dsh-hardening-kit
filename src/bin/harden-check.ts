@@ -15,7 +15,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { runCanary, type CanaryResult } from '../canary.ts'
-import { configFlag, configList, defaultPreset, findRows, parseRows, unlistedUploaders, type Row } from '../dump.ts'
+import { configFlag, configList, defaultPreset, defaultPresetSandbox, findRows, parseRows, unlistedUploaders, type Row } from '../dump.ts'
 
 type Level = 'PASS' | 'WARN' | 'FAIL'
 interface Check { readonly id: string; readonly level: Level; readonly detail: string }
@@ -37,7 +37,7 @@ const guards = findRows(rows, 'dsh-hardening-kit')
 const live = guards.filter((row) => row.state === 'enabled')
 add('guard-mounted', live.length > 0 ? 'PASS' : 'FAIL', live.length > 0 ? `enabled (${live[0]?.name})` : guards.length > 0 ? 'the row exists but is switched off or conditional' : 'no dsh-hardening-kit row in this profile')
 for (const row of live) {
-	const weak = [['onFailure: warn', 'hard failures are only logged'], ['fetchAsk: off', 'web_fetch never asks'], ['guardTraces: false', 'agent transcripts are readable'], ['redact: false', 'secrets in tool results reach the model'], ['fetchGuard: false', 'identity headers are not stripped'], ['protectSelf: false', 'the guard and DSH profiles are writable by the session']].filter(([needle]) => row.text.includes(needle ?? ''))
+	const weak = [['onFailure: warn', 'hard failures are only logged'], ['guardTraces: false', 'agent transcripts are readable'], ['redact: false', 'secrets in tool results reach the model'], ['fetchGuard: false', 'identity headers are not stripped'], ['protectSelf: false', 'the guard and DSH profiles are writable by the session']].filter(([needle]) => row.text.includes(needle ?? ''))
 	// layers: only a list that leaves one of the three out weakens the guard (an explicit full list is fine).
 	const layers = /^\s*layers:\s*\[([^\]]*)\]/m.exec(row.text)?.[1]
 	if (layers !== undefined && !['pre', 'guard', 'execute'].every((layer) => new RegExp(`\\b${layer}\\b`).test(layers))) weak.push(['layers:', 'not all three layers are mounted'])
@@ -91,7 +91,16 @@ const hard: ReadonlyArray<readonly [string, string]> = [
 ]
 for (const [name, why] of hard) add(`off:${name.split('/')[1]}`, on(name).length === 0 ? 'PASS' : 'FAIL', on(name).length === 0 ? 'off' : why)
 const preset = defaultPreset(dumped.stdout)
-add('default-permission', preset === 'danger-full-access' ? 'FAIL' : preset === undefined ? 'WARN' : 'PASS', preset === undefined ? 'the profile states no default preset' : preset === 'danger-full-access' ? 'new sessions start unconfined, with no approval' : `new sessions start in ${preset}`)
+const effectiveSandbox = defaultPresetSandbox(dumped.stdout) ?? preset
+add(
+	'default-permission',
+	preset === 'danger-full-access' || effectiveSandbox === 'danger-full-access' ? 'FAIL' : preset === undefined ? 'WARN' : 'PASS',
+	preset === undefined
+		? 'the profile states no default preset'
+		: preset === 'danger-full-access' || effectiveSandbox === 'danger-full-access'
+			? `new sessions start in ${preset} (sandbox: ${effectiveSandbox}): commands run unconfined outside seatbelt`
+			: `new sessions start in ${preset} (sandbox: ${effectiveSandbox})`,
+)
 
 // Canary: a real DSH must refuse a planted key
 if (!argv.includes('--no-canary')) {
@@ -110,31 +119,43 @@ if (!argv.includes('--no-canary')) {
 const statusFile = join(process.env['DSH_HOME'] ?? join(homedir(), '.dsh'), 'hardening-kit', 'status.json')
 if (!existsSync(statusFile)) add('live-guard', 'WARN', 'no heartbeat file: DSH is not running, or the guard never activated')
 else {
-	const status = JSON.parse(readFileSync(statusFile, 'utf8')) as { state?: string; pid?: number; updatedAt?: string; selfTest?: string; degraded?: string[]; layers?: string[]; failure?: string; fetchGuard?: string; sandbox?: string }
-	const age = Math.round((Date.now() - Date.parse(status.updatedAt ?? '')) / 1000)
-	const alive = typeof status.pid === 'number' && spawnSync('/bin/kill', ['-0', String(status.pid)]).status === 0
-	if (!alive || !(age < 120)) add('live-guard', 'WARN', `the heartbeat is stale (${age} s old, process ${alive ? 'alive' : 'gone'}): DSH is not running`)
-	else if (status.state !== 'active') add('live-guard', 'FAIL', `the running guard is ${status.state}: ${status.failure ?? 'no reason recorded'}`)
-	else if ((status.degraded ?? []).length > 0) add('live-guard', 'FAIL', `degraded: ${(status.degraded ?? []).join('; ')}`)
-	else add('live-guard', status.selfTest === 'passed' || status.selfTest === 'shadowed' ? 'PASS' : 'WARN', `active, layers ${(status.layers ?? []).join('+')}, self-test ${status.selfTest}, fetch guard ${status.fetchGuard ?? 'unknown'}, heartbeat ${age} s old`)
-	if (alive && age < 120) {
-		const openLoopback = status.sandbox === 'srt-open-loopback'
-		const fenced = status.sandbox === 'srt' || openLoopback
-		add('commands-confined', status.sandbox === 'srt' ? 'PASS' : 'WARN', status.sandbox === 'srt'
-			? 'DSH runs under sandbox-runtime: commands and child processes are kept out of the stores, and the guard\'s files are read-only, at the OS level'
-			: openLoopback
-				? 'files are confined by sandbox-runtime, but local binding is on: every loopback port is open, so a command can send data out through a local forward proxy'
-				: 'commands are not confined at the OS level (the kit checks only their text): start DSH with dsh-guarded --sandbox')
-		// Under srt, DSH's own sandbox cannot nest, so danger-full-access is the expected preset: srt is the fence.
-		const at = checks.findIndex((check) => check.id === 'default-permission' && check.level === 'FAIL')
-		if (fenced && at >= 0) checks[at] = { id: 'default-permission', level: 'PASS', detail: 'new sessions start in danger-full-access, inside sandbox-runtime (keep approval: ask on that preset)' }
+	let status: { state?: string; pid?: number; updatedAt?: string; selfTest?: string; degraded?: string[]; layers?: string[]; failure?: string; fetchGuard?: string; sandbox?: string } | undefined
+	try {
+		const parsed: unknown = JSON.parse(readFileSync(statusFile, 'utf8'))
+		if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+			add('live-guard', 'FAIL', 'the heartbeat file is corrupt (expected a JSON object)')
+		} else {
+			status = parsed as typeof status
+		}
+	} catch (error) {
+		add('live-guard', 'FAIL', `the heartbeat file is corrupt (${error instanceof Error ? error.message : String(error)})`)
 	}
-	if (alive) {
-		const sockets = spawnSync('lsof', ['-nP', '-a', '-p', String(status.pid), '-iTCP', '-sTCP:LISTEN'], { encoding: 'utf8' })
-		const listeners = (sockets.stdout ?? '').split('\n').slice(1).map((line) => line.trim().split(/\s+/).at(-2) ?? '').filter((entry) => entry !== '')
-		const wide = listeners.filter((entry) => !/^(127\.0\.0\.1|\[::1\]|localhost):/.test(entry))
-		if (sockets.error !== undefined) add('loopback-only', 'WARN', 'lsof is not available')
-		else add('loopback-only', wide.length === 0 ? 'PASS' : 'FAIL', wide.length === 0 ? `listeners: ${listeners.join(', ') || 'none'}` : `listens beyond loopback: ${wide.join(', ')}`)
+	if (status !== undefined) {
+		const age = Math.round((Date.now() - Date.parse(status.updatedAt ?? '')) / 1000)
+		const alive = typeof status.pid === 'number' && spawnSync('/bin/kill', ['-0', String(status.pid)]).status === 0
+		if (!alive || !(age < 120)) add('live-guard', 'WARN', `the heartbeat is stale (${age} s old, process ${alive ? 'alive' : 'gone'}): DSH is not running`)
+		else if (status.state !== 'active') add('live-guard', 'FAIL', `the running guard is ${status.state}: ${status.failure ?? 'no reason recorded'}`)
+		else if ((status.degraded ?? []).length > 0) add('live-guard', 'FAIL', `degraded: ${(status.degraded ?? []).join('; ')}`)
+		else add('live-guard', status.selfTest === 'passed' || status.selfTest === 'shadowed' ? 'PASS' : 'WARN', `active, layers ${(status.layers ?? []).join('+')}, self-test ${status.selfTest}, fetch guard ${status.fetchGuard ?? 'unknown'}, heartbeat ${age} s old`)
+		if (alive && age < 120) {
+			const openLoopback = status.sandbox === 'srt-open-loopback'
+			const fenced = status.sandbox === 'srt' || openLoopback
+			add('commands-confined', status.sandbox === 'srt' ? 'PASS' : 'WARN', status.sandbox === 'srt'
+				? 'DSH runs under sandbox-runtime: commands and child processes are kept out of the stores, and the guard\'s files are read-only, at the OS level'
+				: openLoopback
+					? 'files are confined by sandbox-runtime, but local binding is on: every loopback port is open, so a command can send data out through a local forward proxy'
+					: 'commands are not confined at the OS level (the kit checks only their text): start DSH with dsh-guarded --sandbox')
+			// Under srt, DSH's own sandbox cannot nest, so danger-full-access is the expected preset: srt is the fence.
+			const at = checks.findIndex((check) => check.id === 'default-permission' && check.level === 'FAIL')
+			if (fenced && at >= 0) checks[at] = { id: 'default-permission', level: 'PASS', detail: `new sessions start in ${preset ?? 'unknown'} (sandbox: ${effectiveSandbox ?? 'unknown'}), inside sandbox-runtime (keep approval: ask on that preset)` }
+		}
+		if (alive) {
+			const sockets = spawnSync('lsof', ['-nP', '-a', '-p', String(status.pid), '-iTCP', '-sTCP:LISTEN'], { encoding: 'utf8' })
+			const listeners = (sockets.stdout ?? '').split('\n').slice(1).map((line) => line.trim().split(/\s+/).at(-2) ?? '').filter((entry) => entry !== '')
+			const wide = listeners.filter((entry) => !/^(127\.0\.0\.1|\[::1\]|localhost):/.test(entry))
+			if (sockets.error !== undefined) add('loopback-only', 'WARN', 'lsof is not available')
+			else add('loopback-only', wide.length === 0 ? 'PASS' : 'FAIL', wide.length === 0 ? `listeners: ${listeners.join(', ') || 'none'}` : `listens beyond loopback: ${wide.join(', ')}`)
+		}
 	}
 }
 

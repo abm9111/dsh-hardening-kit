@@ -77,7 +77,13 @@ export class Redactor {
 			}, this.timeoutMs)
 			timer.unref()
 			this.pending.set(id, { resolve, timer })
-			worker.postMessage({ id, texts })
+			try {
+				worker.postMessage({ id, texts })
+			} catch (error) {
+				clearTimeout(timer)
+				this.pending.delete(id)
+				resolve({ kind: 'withheld', why: `the redaction worker could not accept the batch (${error instanceof Error ? error.message : String(error)})` })
+			}
 		})
 	}
 

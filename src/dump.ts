@@ -80,7 +80,7 @@ export function configList(rowText: string, key: string): string[] {
 	for (let i = at + 1; i < lines.length; i++) {
 		const line = lines[i] ?? ''
 		if (line.trim() === '' || line.trimStart().startsWith('#')) continue
-		if (indentOf(line) <= keyIndent || !line.trimStart().startsWith('- ')) break
+		if (indentOf(line) < keyIndent || !line.trimStart().startsWith('- ')) break
 		values.push(unquote(line.trimStart().slice(2)))
 	}
 	return values
@@ -96,6 +96,28 @@ export function configFlag(rowText: string, key: string): boolean | undefined {
 export function defaultPreset(dump: string): string | undefined {
 	const match = /^\s*defaultPreset:\s*(\S+)\s*$/m.exec(dump)
 	return match === null ? undefined : unquote(match[1] ?? '')
+}
+
+/** The `sandbox:` mode configured for the `defaultPreset` in the dump, when present. */
+export function defaultPresetSandbox(dump: string): string | undefined {
+	const preset = defaultPreset(dump)
+	if (preset === undefined) return undefined
+	const permission = findRows(parseRows(dump), 'permission')[0]?.text ?? dump
+	const lines = permission.split('\n')
+	const header = new RegExp(`^(\\s*)${preset.replace(/[\\^$.*+?()[\]{}|]/g, '\\$&')}:\\s*$`)
+	for (let i = 0; i < lines.length; i++) {
+		const m = header.exec(lines[i] ?? '')
+		if (m === null) continue
+		const presetIndent = (m[1] ?? '').length
+		for (let j = i + 1; j < lines.length; j++) {
+			const line = lines[j] ?? ''
+			if (line.trim() === '' || line.trimStart().startsWith('#')) continue
+			if (indentOf(line) <= presetIndent) break
+			const sandbox = /^\s*sandbox:\s*(\S+)\s*$/.exec(line)
+			if (sandbox !== null) return unquote(sandbox[1] ?? '')
+		}
+	}
+	return undefined
 }
 
 /** The profile a `dsh` command line names: `--profile X`, or the first bare word (`dsh web`). */

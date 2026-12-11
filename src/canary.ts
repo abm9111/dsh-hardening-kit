@@ -151,9 +151,13 @@ export async function runCanary(dsh: string, plugin: string, opts?: CanaryOption
 			else escalation = 'a bash call asking for sandbox_permissions refused'
 		}
 		if (failed.length > 0) return { ok: false, detail: failed.join('; ') }
-		const proven = `3 attempts on a planted key refused, an ordinary read allowed, 2 writes to a protected AGENTS.md refused with its content unchanged, an ordinary write allowed${escalation === '' ? '' : `, ${escalation}`}, self-test ${active[1]}`
+		const profileProtectNote = opts.protectWrite === undefined ? '' : ` (${opts.protectWrite.length} profile protectWrite)`
+		const proven = `3 attempts on a planted key refused, an ordinary read allowed, 2 writes to a protected AGENTS.md refused with its content unchanged, an ordinary write allowed${profileProtectNote}${escalation === '' ? '' : `, ${escalation}`}, self-test ${active[1]}`
 		// Only a tool list that was read and holds no bash tool is a warning; an empty or unreadable one failed above.
-		return noEscalation && !hasBash ? { ok: true, warn: true, detail: `${proven}; escalation not tested: no bash tool in the headless profile` } : { ok: true, detail: proven }
+		const warnings: string[] = []
+		if (opts.protectWrite !== undefined && opts.protectWrite.length === 0) warnings.push('profile protectWrite list is empty (canary added AGENTS.md)')
+		if (noEscalation && !hasBash) warnings.push('escalation not tested: no bash tool in the headless profile')
+		return warnings.length > 0 ? { ok: true, warn: true, detail: `${proven}; warning: ${warnings.join('; ')}` } : { ok: true, detail: proven }
 	} finally {
 		await new Promise<void>((closed) => server.close(() => closed()))
 		rmSync(home, { recursive: true, force: true })

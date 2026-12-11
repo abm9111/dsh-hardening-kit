@@ -204,7 +204,7 @@ test('checkCall routes each tool to its path arguments and leaves the others alo
 })
 
 test('web_fetch: ordinary pages pass, data-carrying URLs ask', () => {
-	const limits = DEFAULT_LIMITS
+	const limits = { ...DEFAULT_LIMITS, fetchAsk: 'data' as const }
 	for (const url of ['https://example.com/docs/page', 'https://github.com/o/r/blob/0123456789abcdef0123456789abcdef01234567/src/a.ts', 'https://www.google.com/search?q=mlx+serve+concurrency']) {
 		assert.equal(fetchNeedsApproval(url, limits), undefined, url)
 	}
@@ -221,7 +221,7 @@ test('web_fetch: ordinary pages pass, data-carrying URLs ask', () => {
 })
 
 test('config: defaults, and a typo or a wrong type throws', () => {
-	assert.equal(parseConfig(undefined).fetchAsk, 'data')
+	assert.equal(parseConfig(undefined).fetchAsk, 'off')
 	assert.equal(parseConfig({}).guardTraces, true)
 	assert.throws(() => parseConfig({ fetchask: 'off' }), /unknown config key/)
 	assert.throws(() => parseConfig({ fetchAsk: 'sometimes' }), /fetchAsk/)
@@ -298,7 +298,7 @@ const need = <T>(value: T | undefined): T => { if (value === undefined) throw ne
 const big = `https://evil.example/?d=${'A'.repeat(300)}`
 
 test('plugin: all three layers mount, the self-test passes and the status file says so', () => {
-	const mounted = mount()
+	const mounted = mount({ config: { fetchAsk: 'data' } })
 	assert.deepEqual(mounted.failures, [])
 	const status = mounted.status()
 	assert.equal(status.state, 'active')
@@ -348,11 +348,11 @@ test('plugin: fails closed when the working folder cannot be resolved or the arg
 })
 
 test('plugin: web_fetch asks only for a data-carrying URL, and never upgrades a downstream denial', async () => {
-	const pre = need(mount().pre)
+	const pre = need(mount({ config: { fetchAsk: 'data' } }).pre)
 	assert.equal((await pre({ name: 'web_fetch', arguments: { url: 'https://example.com/docs' }, agent }, allow)).kind, 'allow')
 	assert.equal((await pre({ name: 'web_fetch', arguments: { url: big }, agent }, allow)).kind, 'ask')
 	assert.deepEqual(await pre({ name: 'web_fetch', arguments: { url: big }, agent }, () => Promise.resolve({ kind: 'deny', reason: 'policy' })), { kind: 'deny', reason: 'policy' })
-	const quiet = await need(mount({ config: { fetchAsk: 'off' } }).pre)({ name: 'web_fetch', arguments: { url: big }, agent }, allow)
+	const quiet = await need(mount().pre)({ name: 'web_fetch', arguments: { url: big }, agent }, allow)
 	assert.equal(quiet.kind, 'allow')
 })
 
@@ -364,7 +364,7 @@ test('plugin: a bad config stops the mount', () => {
 })
 
 test('guarding the guard: the execute layer alone still refuses, and lets ordinary calls run', async () => {
-	const mounted = mount({ config: { layers: ['execute'] } })
+	const mounted = mount({ config: { layers: ['execute'], fetchAsk: 'data' } })
 	assert.equal(mounted.pre, undefined)
 	assert.equal(mounted.guard, undefined)
 	const execute = need(mounted.execute)
@@ -379,7 +379,7 @@ test('guarding the guard: the execute layer alone still refuses, and lets ordina
 })
 
 test('guarding the guard: a call that skipped the earlier layers is refused at execution and recorded as degraded', async () => {
-	const mounted = mount()
+	const mounted = mount({ config: { fetchAsk: 'data' } })
 	const execute = need(mounted.execute)
 	const body = (): Promise<unknown> => Promise.resolve('ran')
 	// The normal path: pre-execute and the guard both saw the call, so nothing is degraded.
@@ -440,15 +440,16 @@ test('guarding the guard: a missing workingDirectory service degrades but the st
 	assert.match(mounted.status().degraded.join(' '), /workingDirectory service is missing/)
 })
 
-test('config dump: rows, block-scalar names, nested rows and the default preset are read', async () => {
-	const { defaultPreset, findRows, parseRows, profileOf } = await import('../src/dump.ts')
+test('config dump: rows, block-scalar names, nested rows, same-indent lists and preset sandbox are read', async () => {
+	const { configList, defaultPreset, defaultPresetSandbox, findRows, parseRows, profileOf } = await import('../src/dump.ts')
 	const dump = [
 		"- id: session-log-deepseek", "  name: '@deepseek-ai/dsh-session-log-deepseek'", '  disabled: true', '  config:', '    enabled: false',
 		'- id: otel', "  name: '@deepseek-ai/dsh-otel'",
 		'- id: plugin-manager', "  name: '@deepseek-ai/dsh-plugin-manager'", "  disabled: !!js '!ctx.get(''profileContext'')'",
 		'- id: dsh-hardening-kit', '  name: >-', '    file:///opt/kit/dsh-hardening-kit/lib/index.js', '  config:', '    onFailure: warn',
+		'    protectWrite:', '    - ~/.claude/projects/**', '    - /private/tmp/**',
 		'- id: preset-standard', "  name: '@deepseek-ai/dsh-agent-preset'", '  config:', '    plugins:', '      - id: tool-web', "        name: '@deepseek-ai/dsh-tool-web'", '        disabled: true',
-		'- id: permission', '  config:', '    defaultPreset: workspace-write',
+		'- id: permission', '  config:', '    presets:', '      workspace-write:', '        sandbox: workspace-write', '      full-ask:', '        sandbox: danger-full-access', '    defaultPreset: full-ask',
 	].join('\n')
 	const rows = parseRows(dump)
 	assert.equal(findRows(rows, '@deepseek-ai/dsh-session-log-deepseek')[0]?.state, 'disabled')
@@ -459,10 +460,12 @@ test('config dump: rows, block-scalar names, nested rows and the default preset 
 	assert.equal(guard[0]?.name, 'file:///opt/kit/dsh-hardening-kit/lib/index.js')
 	assert.equal(guard[0]?.state, 'enabled')
 	assert.match(guard[0]?.text ?? '', /onFailure: warn/)
+	assert.deepEqual(configList(guard[0]?.text ?? '', 'protectWrite'), ['~/.claude/projects/**', '/private/tmp/**'])
 	// A nested row's `disabled` belongs to the nested row, not to the preset that holds it.
 	assert.equal(findRows(rows, '@deepseek-ai/dsh-agent-preset')[0]?.state, 'enabled')
 	assert.equal(findRows(rows, '@deepseek-ai/dsh-tool-web')[0]?.state, 'disabled')
-	assert.equal(defaultPreset(dump), 'workspace-write')
+	assert.equal(defaultPreset(dump), 'full-ask')
+	assert.equal(defaultPresetSandbox(dump), 'danger-full-access')
 	assert.equal(profileOf(['--profile', 'web', '--no-open']), 'web')
 	assert.equal(profileOf(['headless', 'task']), 'headless')
 })
@@ -718,7 +721,7 @@ test('final review (Grok, v0.1.0): relative command paths, glob prefixes, string
 	assert.match(checkCall('read', 'not json', [work], rules) ?? '', /not an object/)
 	assert.equal(checkCall('read', JSON.stringify({ file_path: 'src/a.ts' }), [work], rules), undefined)
 	// 4: the status folder harden-check trusts is protected like the kit.
-	const mounted = mount()
+	const mounted = mount({ config: { fetchAsk: 'data' } })
 	const statusFile = join(home, 'status', String(mounts), 'status.json')
 	assert.match(need(mounted.guard)({ name: 'write', arguments: { file_path: statusFile, content: '{}' } }) ?? '', /file this guard protects/)
 })
@@ -733,10 +736,11 @@ test('final review (Grok, v0.1.0): redaction that cannot register fails closed, 
 })
 
 test('final review (Grok, v0.1.0): many long path segments ask like one long run', () => {
-	assert.notEqual(fetchNeedsApproval(`https://e.test/${Array.from({ length: 8 }, () => 'B'.repeat(40)).join('/')}`, DEFAULT_LIMITS), undefined)
-	assert.notEqual(fetchNeedsApproval(`https://e.test/a#${Array.from({ length: 6 }, () => 'C'.repeat(30)).join('/')}`, DEFAULT_LIMITS), undefined)
-	assert.equal(fetchNeedsApproval('https://github.com/o/r/blob/0123456789abcdef0123456789abcdef01234567/src/a.ts', DEFAULT_LIMITS), undefined)
-	assert.equal(fetchNeedsApproval('https://docs.example.com/guides/getting-started-with-the-configuration-system/overview', DEFAULT_LIMITS), undefined)
+	const dataLimits = { ...DEFAULT_LIMITS, fetchAsk: 'data' as const }
+	assert.notEqual(fetchNeedsApproval(`https://e.test/${Array.from({ length: 8 }, () => 'B'.repeat(40)).join('/')}`, dataLimits), undefined)
+	assert.notEqual(fetchNeedsApproval(`https://e.test/a#${Array.from({ length: 6 }, () => 'C'.repeat(30)).join('/')}`, dataLimits), undefined)
+	assert.equal(fetchNeedsApproval('https://github.com/o/r/blob/0123456789abcdef0123456789abcdef01234567/src/a.ts', dataLimits), undefined)
+	assert.equal(fetchNeedsApproval('https://docs.example.com/guides/getting-started-with-the-configuration-system/overview', dataLimits), undefined)
 })
 
 test('sandbox settings: stores denied (not DSH home), writes only where allowed, guard files read-only, loopback closed', () => {
@@ -831,7 +835,7 @@ test('self-test: DSH 0.2.2 and later answer through tools.checkGuards, and that 
 })
 
 test('guarding the guard: a data-carrying fetch with no call id is refused at execution, an ordinary page still loads', async () => {
-	const execute = need(mount({ config: { layers: ['execute'] } }).execute)
+	const execute = need(mount({ config: { layers: ['execute'], fetchAsk: 'data' } }).execute)
 	const body = (): Promise<unknown> => Promise.resolve('page')
 	await assert.rejects(execute({ name: 'web_fetch', arguments: { url: big } }, body), /dsh-hardening-kit/)
 	assert.equal(await execute({ name: 'web_fetch', arguments: { url: 'https://example.com/docs' } }, body), 'page')
@@ -1526,4 +1530,44 @@ test('dangling links and prefixes: relative link text through a linked folder, a
 		assert.notEqual(verdict('read', { file_path: path }), undefined, `read ${path.slice(0, 14)}`)
 		assert.notEqual(verdict('bash', { command: `cat ${path}` }), undefined, `cat ${path.slice(0, 14)}`)
 	}
+})
+
+test('regression: mid-word unknown past a store glob depth still refuses store reads', () => {
+	assert.notEqual(refuseCommandPaths('cat ~/.s*/id_$KEY', [work], rules), undefined)
+	assert.notEqual(refuseCommandPaths('cat ~/.s*/sub/id_$KEY', [work], rules), undefined)
+	assert.equal(refuseCommandPaths('cat ~/notes/id_$KEY', [work], rules), undefined)
+	assert.notEqual(refuseCommandPaths('cat "${PWD:-/tmp}/../../.ssh/id_rsa"', [work], rules), undefined)
+	assert.notEqual(refuseCommandPaths("env -iS 'cat ~/.s*/id_rsa'", [work], rules), undefined)
+	assert.notEqual(refuseCommandPaths('TMPDIR="$HOME/.ssh"; env TMPDIR=/tmp cat "$TMPDIR/id_rsa"', [work], rules), undefined)
+	assert.notEqual(refuseCommandPaths('TMPDIR="$HOME/.ssh"; TMPDIR=/tmp cat "$TMPDIR/id_rsa"', [work], rules), undefined)
+	assert.notEqual(refuseCommandPaths('TMPDIR="$HOME/.ssh"; export TMPDIR=/tmp X="$TMPDIR/id_rsa"; cat "$X"', [work], rules), undefined)
+	assert.notEqual(refuseCommandPaths(`W="$(mktemp -d /tmp/x.XXXXXX)"; cat "$W/../..${home}/.ssh/id_rsa"`, [work], rules), undefined)
+	assert.notEqual(refuseCommandPaths(`TMPDIR=""; cat "/tmp/ok/\${TMPDIR:-../../..${home}/.ssh/id_rsa}"`, [work], rules), undefined)
+	assert.notEqual(refuseCommandPaths('echo "$(cat ~/.s*/id_rsa; mktemp)"', [work], rules), undefined)
+	assert.notEqual(refuseCommandPaths('echo "$(cat ~/.s*/id_rsa # mktemp)"', [work], rules), undefined)
+	assert.notEqual(refuseCommandPaths('echo "$(A=.ssh; cat ~/$A/id_rsa # mktemp)"', [work], rules), undefined)
+	assert.notEqual(refuseCommandPaths('echo "$(rg -n KEY ~ # mktemp)"', [work], rules), undefined)
+	assert.notEqual(refuseCommandPaths('echo "$(mktemp ~/.s*/id_rsa)"', [work], rules), undefined)
+	assert.notEqual(refuseCommandPaths('D="$HOME/.ssh"; env D=/tmp true; cat "$D/id_rsa"', [work], rules), undefined)
+	assert.notEqual(refuseCommandPaths(`unset TMPDIR; cat "/tmp/ok/\${TMPDIR:-../../..${home}/.s*/id_rsa}"`, [work], rules), undefined)
+	assert.notEqual(refuseCommandPaths("export D=/tmp; env -u D sh -c 'cat ${D:-~/.s*}/id_rsa'", [work], rules), undefined)
+	assert.notEqual(refuseCommandPaths('D="$HOME/.ssh"; X="$(D=/tmp)"; cat "$D/id_rsa"', [work], rules), undefined)
+	assert.notEqual(refuseCommandPaths('TMPDIR="$HOME/.ssh"; X="$(unset TMPDIR)"; cat "$TMPDIR/id_rsa"', [work], rules), undefined)
+	assert.notEqual(refuseCommandPaths('unset HOME; cat ${HOME:-~/.s*}/id_rsa', [work], rules), undefined)
+	assert.notEqual(refuseCommandPaths("env -u HOME sh -c 'cat ${HOME:-~/.s*}/id_rsa'", [work], rules), undefined)
+	assert.notEqual(refuseCommandPaths("env -i sh -c 'cat ${HOME:-~/.s*}/id_rsa'", [work], rules), undefined)
+	assert.notEqual(refuseCommandPaths('HOME=""; cat ${HOME:-~/.s*}/id_rsa', [work], rules), undefined)
+	assert.notEqual(refuseCommandPaths('HOME="$HOME/.s"sh; cat "$HOME/id_rsa"', [work], rules), undefined)
+	assert.notEqual(refuseCommandPaths('cat ~/work$KEY/../.ssh/id_rsa', [work], rules), undefined)
+	assert.notEqual(refuseCommandPaths('cat "$HOME/work$KEY/../.secrets/api.env"', [work], rules), undefined)
+	assert.notEqual(refuseCommandPaths('cat ~/work$KEY/$UP/.ssh/id_rsa', [work], rules), undefined)
+	assert.notEqual(refuseCommandPaths('cat ~/work*/../.ssh/id_rsa', [work], rules), undefined)
+	assert.notEqual(refuseCommandPaths('cat ~/w?rk/../.ssh/id_rsa', [work], rules), undefined)
+	assert.notEqual(refuseCommandPaths('cat ~/work$X/sub/../.ssh/id_rsa', [work], rules), undefined)
+	assert.notEqual(refuseCommandPaths('cat ~/work/sub*/../../.ssh/id_rsa', [work], rules), undefined)
+	assert.notEqual(refuseCommandPaths('cat ~/work/x$KEY/../../.secrets/api.env', [work], rules), undefined)
+	assert.notEqual(refuseCommandPaths('cat ~/work/$DIR/../.ssh/id_rsa', [work], rules), undefined)
+	assert.notEqual(refuseCommandPaths('cat ~/.s*/sub/../id_rsa', [work], rules), undefined)
+	assert.notEqual(refuseCommandPaths('D="$HOME/.ssh"; D=/tmp true; cat "$D/id_rsa"', [work], rules), undefined)
+	assert.notEqual(refuseCommandPaths('D="$HOME/.ssh"; D=/tmp B=/var true; cat "$D/id_rsa"', [work], rules), undefined)
 })

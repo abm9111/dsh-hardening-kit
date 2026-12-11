@@ -7,6 +7,7 @@
  * profile (seatbelt, bubblewrap, Landlock), deny the same paths there and keep the two lists in step.
  */
 import { lstatSync, readlinkSync, realpathSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path'
 
 /** Credential stores, relative to the home folder: the whole subtree is refused. */
@@ -355,7 +356,7 @@ export function refuseSearchRoot(path: string, cwds: readonly string[], rules: G
  * @param cwds - working folders a relative word may resolve against (the call's `workdir` first, when it has one).
  */
 export function refuseCommandPaths(command: string, cwds: readonly string[], rules: GuardRules, searchRoots = true, deadlineMs = DEADLINE_MS): string | undefined {
-	const state: ReadState = { until: Date.now() + deadlineMs, seen: new Set(), vars: new Map(), cwds, rules, searchRoots, work: 0, ticks: 0 }
+	const state: ReadState = { until: Date.now() + deadlineMs, seen: new Set(), vars: new Map(), cwds, rules, searchRoots, work: 0, ticks: 0, segmentTmpdir: false }
 	try {
 		return readCommand(command.length > LIMIT ? command.slice(0, LIMIT) : command, state, 0)
 	} catch (error) {
@@ -376,6 +377,8 @@ const TOO_LARGE = 'a part too large or too deeply nested to read (split the comm
 const STORE = 'a credential store or agent transcript folder'
 /** Stands for a value nobody knows: an unset variable, `$1`, `$(...)`. At the start of a word it is read as home. */
 export const UNKNOWN = ''
+/** Stands for a variable explicitly cleared by `unset` or `env -u`/`-i`: unknown in direct expansion, unset in `${VAR:-default}`/`${VAR-default}`. */
+const UNSET = '\uE001'
 /** Tools that walk a folder tree on their own. */
 const WALKERS = new Set(['rg', 'ag', 'ack', 'find', 'fd', 'tree', 'du', 'tar', 'rsync', 'locate', 'mdfind', 'zip', '7z', '7za', '7zz', 'rclone', 'restic', 'borg', 'duplicity', 'rar', 'ditto', 'pax', 'cpio', 'azcopy'])
 /** Tools that walk a folder for some subcommands (`aws s3 sync ~ ...`, `docker build ~`). */
@@ -417,7 +420,7 @@ const SHELLS = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh', 'fish', 'su', 'scrip
 /** Tools whose first plain argument is a pattern, not a path. */
 const PATTERN_FIRST = new Set(['grep', 'egrep', 'fgrep', 'rg', 'ag', 'ack'])
 
-interface ReadState { readonly until: number; readonly seen: Set<string>; readonly vars: Map<string, string>; readonly cwds: readonly string[]; readonly rules: GuardRules; readonly searchRoots: boolean; readonly sink?: Sink; work: number; ticks: number }
+interface ReadState { readonly until: number; readonly seen: Set<string>; readonly vars: Map<string, string>; readonly cwds: readonly string[]; readonly rules: GuardRules; readonly searchRoots: boolean; readonly sink?: Sink; work: number; ticks: number; segmentTmpdir: boolean; tmpdirAssigned?: boolean }
 class TooLarge extends Error {}
 /** The deadline passed while reading. */
 class TooSlow extends Error {}
@@ -505,7 +508,15 @@ function readCommand(text: string, state: ReadState, depth: number): string | un
 	let closed: { readonly start: number; readonly end: number } | undefined
 	const pushWord = (): void => {
 		if (started) {
-			if (waiting === undefined) words.push(current)
+			if (waiting === undefined) {
+				words.push(current)
+				if (
+					/^TMPDIR=/.test(current) &&
+					words.slice(0, -1).every((w) => /^[A-Za-z_][A-Za-z0-9_]*=/.test(w) || ['export', 'local', 'declare', 'readonly', 'typeset', 'env', 'sudo'].includes(basename(w)) || w.startsWith('-'))
+				) {
+					state.segmentTmpdir = true
+				}
+			}
 			else {
 				redirects.push({ fd: waiting.fd, op: waiting.op, target: current })
 				if (waiting.op === '<<' || waiting.op === '<<-') opened.push({ delim: current, strip: waiting.op === '<<-', quoted: escaped })
@@ -526,6 +537,7 @@ function readCommand(text: string, state: ReadState, depth: number): string | un
 		}
 		const segment = words
 		const shape: Shape | undefined = sink === undefined ? undefined : { redirects, piped: lastEnd === '|', grouped: groupOpen, procSubst, inside: frame.splice(0), docs: opened, groups }
+		state.segmentTmpdir = false
 		if (words.length > 0) groupOpen = false
 		procSubst = false
 		owed.push(...opened)
@@ -615,7 +627,18 @@ function readCommand(text: string, state: ReadState, depth: number): string | un
 
 /** The value a `$...` or backquote at `at` stands for, and the index of its last character. */
 function expand(text: string, at: number, state: ReadState, depth: number, frame: MutableCommand[]): [string, number] {
-	const lookup = (name: string): string => name === 'HOME' ? state.rules.home : name === 'PWD' ? state.cwds[0] ?? UNKNOWN : state.vars.get(name) ?? UNKNOWN
+	const envTmpdir = (): string | undefined => {
+		const raw = process.env['TMPDIR']
+		return raw !== undefined && raw !== '' ? raw : undefined
+	}
+	const lookup = (name: string): string => {
+		const bound = state.vars.get(name)
+		if (bound !== undefined) return bound === UNSET ? UNKNOWN : bound
+		if (name === 'HOME') return state.rules.home
+		if (name === 'PWD') return state.cwds[0] ?? UNKNOWN
+		if (name === 'TMPDIR') return envTmpdir() ?? UNKNOWN
+		return UNKNOWN
+	}
 	if (text[at] === '`') {
 		const end = text.indexOf('`', at + 1)
 		return substitute(text.slice(at + 1, end < 0 ? text.length : end), end < 0 ? text.length : end, state, depth, frame)
@@ -627,9 +650,21 @@ function expand(text: string, at: number, state: ReadState, depth: number, frame
 		const inner = text.slice(at + 2, end < 0 ? text.length : end)
 		const last = end < 0 ? text.length : end
 		if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(inner)) return [lookup(inner), last]
+		// `${VAR%/}`: strip a trailing slash when VAR is known (common with `${TMPDIR%/}/...`).
+		const trimSlash = /^([A-Za-z_][A-Za-z0-9_]*)%\/$/.exec(inner)
+		if (trimSlash?.[1] !== undefined) {
+			const val = lookup(trimSlash[1])
+			return [val === UNKNOWN ? UNKNOWN : val.replace(/\/+$/, ''), last]
+		}
 		// `${X:-default}` and friends: X when it is known, else the default when it is plain text.
-		const fallback = /^([A-Za-z_][A-Za-z0-9_]*):?[-=]([^$`]*)$/.exec(inner)
-		if (fallback?.[1] !== undefined) return [state.vars.get(fallback[1]) ?? (fallback[1] === 'HOME' ? state.rules.home : fallback[2] ?? UNKNOWN), last]
+		const fallback = /^([A-Za-z_][A-Za-z0-9_]*)(:?)[-=]([^$`]*)$/.exec(inner)
+		if (fallback?.[1] !== undefined) {
+			const varName = fallback[1]
+			const colon = fallback[2] === ':'
+			const raw = state.vars.get(varName) ?? (varName === 'HOME' ? state.rules.home : varName === 'PWD' ? (state.cwds[0] ?? UNKNOWN) : varName === 'TMPDIR' ? envTmpdir() : undefined)
+			const known = raw === UNSET || (colon && raw === '') ? undefined : raw
+			return [known ?? fallback[3] ?? UNKNOWN, last]
+		}
 		return [UNKNOWN, last]
 	}
 	const name = /^[A-Za-z_][A-Za-z0-9_]*/.exec(text.slice(at + 1, at + 257))?.[0]
@@ -642,13 +677,76 @@ function expand(text: string, at: number, state: ReadState, depth: number, frame
 function substitute(inner: string, end: number, state: ReadState, depth: number, frame: MutableCommand[]): [string, number] {
 	const before = state.sink?.out.length ?? 0
 	// `$(pwd)` is the working folder (the path rules keep it unknown, which they read as home).
-	const value = state.sink !== undefined && inner.trim() === 'pwd' && state.cwds[0] !== undefined ? state.cwds[0] : UNKNOWN
-	const why = readCommand(inner, state, depth + 1)
-	if (why !== undefined) throw new Refused(why)
+	const pwdVar = state.vars.get('PWD')
+	let value = state.sink !== undefined && inner.trim() === 'pwd' && state.cwds[0] !== undefined && pwdVar !== UNKNOWN && pwdVar !== UNSET ? state.cwds[0] : UNKNOWN
+	const outerSegmentTmpdir = state.segmentTmpdir
+	const varsBefore = state.sink === undefined && value === UNKNOWN && /\bmktemp\b/.test(inner) ? new Map(state.vars) : undefined
+	const innerState: ReadState = { ...state, vars: new Map(state.vars), segmentTmpdir: false, tmpdirAssigned: false }
+	state.segmentTmpdir = false
+	try {
+		const why = readCommand(inner, innerState, depth + 1)
+		if (why !== undefined) throw new Refused(why)
+	} finally {
+		state.work = innerState.work
+		state.ticks = innerState.ticks
+		state.segmentTmpdir = outerSegmentTmpdir
+	}
+	let found: MutableCommand[] | undefined
 	if (state.sink !== undefined) {
-		const found = state.sink.out.slice(before)
+		found = state.sink.out.slice(before)
 		spend(state, found.length)
 		for (const command of found) frame.push(command)
+	} else if (varsBefore !== undefined) {
+		const localSink: Sink = { out: [] }
+		const cloneState: ReadState = { ...state, sink: localSink, vars: varsBefore, segmentTmpdir: false }
+		readCommand(inner, cloneState, depth + 1)
+		state.work = cloneState.work
+		state.ticks = cloneState.ticks
+		found = localSink.out
+	}
+	if (found !== undefined) {
+		const mkCmd = found[0]
+		if (value === UNKNOWN && found.length === 1 && mkCmd !== undefined && basename(mkCmd.argv[0] ?? '') === 'mktemp' && mkCmd.via.length === 0 && mkCmd.prefix.length === 0 && mkCmd.redirects.length === 0 && mkCmd.inside.length === 0) {
+			const mkArgs = mkCmd.argv.slice(1)
+			const rawEnvTmp = process.env['TMPDIR']
+			const hasEnvTmp = rawEnvTmp !== undefined && rawEnvTmp !== ''
+			const sysTmp = (hasEnvTmp ? rawEnvTmp : tmpdir()).replace(/\/+$/, '')
+			const homes = new Set([...state.rules.homes, fold(state.rules.home), fold(canonical(state.rules.home))])
+			const tempRoots = [...new Set([sysTmp, '/tmp', '/private/tmp'].map((root) => fold(canonical(root))))]
+			const isTempPath = (p: string): boolean => {
+				if (p.includes(UNKNOWN) || !isAbsolute(p) || HAS_PARENT_SEGMENT.test(p)) return false
+				if (refuseFile(p, state.cwds, state.rules) !== undefined) return false
+				const real = fold(canonical(p))
+				return tempRoots.some(
+					(root) => real !== root && isWithin(real, root) && ![...homes].some((h) => isWithin(h, root) && isWithin(real, h)),
+				)
+			}
+			const customTmpdir = innerState.vars.get('TMPDIR') !== undefined || outerSegmentTmpdir || innerState.tmpdirAssigned === true
+			let flagsOk = !customTmpdir
+			let hasT = false
+			const operands: string[] = []
+			for (let idx = 0; idx < mkArgs.length; idx++) {
+				const arg = mkArgs[idx] ?? ''
+				if (arg === '--') { operands.push(...mkArgs.slice(idx + 1)); break }
+				if (arg.startsWith('-') && arg.length > 1) {
+					if (arg === '--directory' || arg === '--quiet' || arg === '--dry-run' || /^-[dqu]+$/.test(arg)) continue
+					if (/^-[dqu]*t$/.test(arg)) { hasT = true; continue }
+					flagsOk = false
+					break
+				}
+				operands.push(arg)
+			}
+			const operandsOk = operands.length === 0
+				? hasEnvTmp
+				: operands.length > 1
+					? false
+					: hasT
+						? hasEnvTmp && operands.every((a) => !a.includes(UNKNOWN) && !a.includes('/') && a !== '.' && a !== '..' && refuseFile(join(sysTmp, `${a}.XXXXXX`), state.cwds, state.rules) === undefined)
+						: operands.every((a) => isTempPath(a))
+			if (flagsOk && operandsOk) {
+				value = !hasT && operands[0] !== undefined ? operands[0] : join(sysTmp, 'mktemp')
+			}
+		}
 	}
 	return [value, end]
 }
@@ -772,15 +870,38 @@ class Refused extends Error {
 /** One simple command: assignments first, then wrappers, then the command, its recursion and its path words. */
 function readSegment(words: readonly string[], state: ReadState, depth: number, shape?: Shape): string | undefined {
 	let at = 0
-	const assign = (word: string): boolean => {
+	const wrapperSaved = new Map<string, string | undefined>()
+	const setWrapperVar = (key: string, val: string): void => {
+		if (key === 'TMPDIR') state.tmpdirAssigned = true
+		if (!wrapperSaved.has(key)) wrapperSaved.set(key, state.vars.get(key))
+		state.vars.set(key, val)
+	}
+	const clearWrapperEnv = (): void => {
+		for (const key of state.vars.keys()) {
+			if (key === 'PWD' && state.vars.get('PWD') === UNKNOWN) continue
+			setWrapperVar(key, UNSET)
+		}
+		setWrapperVar('TMPDIR', UNSET)
+		setWrapperVar('HOME', UNSET)
+	}
+	const assign = (word: string, scoped: boolean): boolean => {
 		const m = /^([A-Za-z_][A-Za-z0-9_]*)=([\s\S]*)$/.exec(word)
 		if (m?.[1] === undefined) return false
-		state.vars.set(m[1], m[2] ?? '')
+		if (m[1] === 'TMPDIR') state.tmpdirAssigned = true
+		if (scoped) setWrapperVar(m[1], m[2] ?? '')
+		else {
+			wrapperSaved.delete(m[1])
+			state.vars.set(m[1], m[2] ?? '')
+		}
 		return true
 	}
-	while (at < words.length && assign(words[at] ?? '')) at++
+	let prefixEnd = 0
+	while (prefixEnd < words.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[prefixEnd] ?? '')) prefixEnd++
+	const scopedPrefix = prefixEnd < words.length
+	try {
+	while (at < prefixEnd && assign(words[at] ?? '', scopedPrefix)) at++
 	if (['export', 'local', 'declare', 'readonly', 'typeset'].includes(words[at] ?? '')) {
-		for (const word of words.slice(at + 1)) assign(word)
+		for (const word of words.slice(at + 1)) assign(word, false)
 	}
 	const keywordsAt = at
 	while (KEYWORDS.has(words[at] ?? '')) at++
@@ -822,18 +943,115 @@ function readSegment(words: readonly string[], state: ReadState, depth: number, 
 			const longValue = WRAPPER_LONG_VALUE[name]
 			while (at < words.length) {
 				const word = words[at] ?? ''
-				if (name === 'env' && /^(?:-S.|--split-string=|-S$|--split-string$)/.test(word)) {
-					// `env -S 'curl -O u'`: the string is a command line that env splits itself, and the words after it are more arguments.
-					const attached = word.startsWith('--split-string=') ? word.slice('--split-string='.length) : /^-S./.test(word) ? word.slice(2) : undefined
-					const line = [attached ?? words[at + 1] ?? '', ...words.slice(at + (attached === undefined ? 2 : 1)).map(shellQuote)].join(' ')
-					const why = readHeld(line)
-					if (why !== undefined) return why
-					at = words.length
-					break
+				if (name === 'env') {
+					const runEnvSplit = (attached: string | undefined): string | undefined => {
+						const outerPrefix = words.slice(first, at)
+						const outerVia = [...via]
+						const line = [attached ?? words[at + 1] ?? '', ...words.slice(at + (attached === undefined ? 2 : 1)).map(shellQuote)].join(' ')
+						const beforeSink = state.sink?.out.length ?? 0
+						const why = readCommand(`env ${line}`, state, depth + 1)
+						if (why !== undefined) return why
+						if (state.sink !== undefined) {
+							const children = state.sink.out.slice(beforeSink)
+							for (const child of children) {
+								held.push(child)
+								child.prefix = [...outerPrefix, ...child.prefix]
+								child.via = [...outerVia, ...child.via]
+								if (child.depth === depth + 1) child.depth = depth
+							}
+							if (shape !== undefined) {
+								const top = children.filter((child) => child.depth === depth)
+								const firstTop = top[0]
+								const lastTop = top.at(-1)
+								if (firstTop !== undefined) {
+									if (shape.piped) firstTop.piped = true
+									if (shape.grouped || words[0] === '{') firstTop.grouped = true
+									if (shape.procSubst) firstTop.procSubst = true
+									if (shape.inside.length > 0) firstTop.inside = [...shape.inside, ...firstTop.inside]
+								}
+								if (lastTop !== undefined) {
+									if (shape.redirects.length > 0) lastTop.redirects = [...lastTop.redirects, ...shape.redirects]
+									for (const doc of shape.docs) doc.cmd = lastTop
+									if (lastTop.readsScript) {
+										for (const redirect of shape.redirects) {
+											if (redirect.op === '<<<') {
+												const beforeHere = state.sink.out.length
+												const hereWhy = readCommand(redirect.target, state, depth + 1)
+												if (hereWhy !== undefined) return hereWhy
+												for (const child of state.sink.out.slice(beforeHere)) lastTop.holds.push(child)
+											}
+										}
+									}
+								}
+							}
+						}
+						at = words.length
+						return undefined
+					}
+					if (word === '--split-string' || word.startsWith('--split-string=')) {
+						const why = runEnvSplit(word.startsWith('--split-string=') ? word.slice('--split-string='.length) : undefined)
+						if (why !== undefined) return why
+						break
+					}
+					if (word === '-' || word === '--ignore-environment') {
+						clearWrapperEnv()
+						at++
+						continue
+					}
+					if (word === '--unset' || word.startsWith('--unset=')) {
+						const targetVar = word.startsWith('--unset=') ? word.slice('--unset='.length) : words[at + 1]
+						if (targetVar !== undefined && /^[A-Za-z_]\w*$/.test(targetVar)) setWrapperVar(targetVar, UNSET)
+						at += word.startsWith('--unset=') ? 1 : 2
+						continue
+					}
+					if (word === '--chdir' || word.startsWith('--chdir=')) {
+						setWrapperVar('PWD', UNKNOWN)
+						at += word.startsWith('--chdir=') ? 1 : 2
+						continue
+					}
+					if (/^-[A-Za-z0-9]/.test(word) && !word.startsWith('--')) {
+						let step = 1
+						let splitWhy: string | undefined
+						let didSplit = false
+						for (let k = 1; k < word.length; k++) {
+							const letter = word[k] ?? ''
+							if (letter === 'i') clearWrapperEnv()
+							else if (letter === 'S') {
+								const rest = word.slice(k + 1)
+								splitWhy = runEnvSplit(rest !== '' ? rest : undefined)
+								didSplit = true
+								break
+							} else if (letter === 'u') {
+								const rest = word.slice(k + 1)
+								const targetVar = rest !== '' ? rest : words[at + 1]
+								if (targetVar !== undefined && /^[A-Za-z_]\w*$/.test(targetVar)) setWrapperVar(targetVar, UNSET)
+								if (rest === '') step = 2
+								break
+							} else if (letter === 'C') {
+								setWrapperVar('PWD', UNKNOWN)
+								if (k === word.length - 1) step = 2
+								break
+							}
+						}
+						if (splitWhy !== undefined) return splitWhy
+						if (didSplit) break
+						at += step
+						continue
+					}
+				}
+				if (name === 'sudo' && (/^-[A-Za-z0-9]*D/.test(word) || word === '--chdir' || word.startsWith('--chdir='))) {
+					setWrapperVar('PWD', UNKNOWN)
 				}
 				if (takesNextWord(word, takes)) { cpuList ||= word === '-c'; at += 2 }
 				else if (longValue?.has(word) === true) { cpuList ||= word === '--cpu-list'; at += 2 }
-				else if (word.startsWith('-') || (name !== 'taskset' && (/^\d+(?:\.\d+)?[smhd]?$/.test(word) || /^[A-Za-z_]\w*=/.test(word)))) { cpuList ||= word.startsWith('--cpu-list='); at++ }
+				else if (word.startsWith('-') || (name !== 'taskset' && (/^\d+(?:\.\d+)?[smhd]?$/.test(word) || /^[A-Za-z_]\w*=/.test(word)))) {
+					if (name !== 'taskset') {
+						const m = /^([A-Za-z_][A-Za-z0-9_]*)=([\s\S]*)$/.exec(word)
+						if (m?.[1] !== undefined) setWrapperVar(m[1], m[2] ?? '')
+					}
+					cpuList ||= word.startsWith('--cpu-list=')
+					at++
+				}
 				else break
 			}
 			// taskset takes a CPU mask before the command unless it was given a list with -c.
@@ -865,6 +1083,18 @@ function readSegment(words: readonly string[], state: ReadState, depth: number, 
 				if (why !== undefined) return why
 			}
 			break
+		}
+		if (name === 'cd' || name === 'pushd' || name === 'popd') {
+			wrapperSaved.delete('PWD')
+			state.vars.set('PWD', UNKNOWN)
+		}
+		if (name === 'unset') {
+			for (const word of words.slice(at + 1)) {
+				if (/^[A-Za-z_]\w*$/.test(word)) {
+					wrapperSaved.delete(word)
+					state.vars.set(word, UNSET)
+				}
+			}
 		}
 		if (WALKERS.has(name)) recursive = true
 		const sub = WALKING_SUBCOMMANDS[name]
@@ -920,6 +1150,12 @@ function readSegment(words: readonly string[], state: ReadState, depth: number, 
 		}
 	}
 	return undefined
+	} finally {
+		for (const [key, prior] of wrapperSaved) {
+			if (prior === undefined) state.vars.delete(key)
+			else state.vars.set(key, prior)
+		}
+	}
 }
 
 /** One word as a path: plain, or a glob whose wildcards (and unknown values) are matched against the stores. */
@@ -938,21 +1174,77 @@ function checkWord(word: string, recursive: boolean, state: ReadState): string |
 	const folder = slash < 0 ? '.' : slash === 0 ? '/' : path.slice(0, slash)
 	const direct = refuseFile(folder, cwds, rules, false)
 	if (direct !== undefined) return direct
-	const rest = fold(path.slice(slash + 1)).split('/').filter((part) => part !== '')
-	for (const base of resolveCandidates(folder, cwds, rules)) {
-		// `/.vol` is matched like a store: `/.v?l/1/2` and `/.v*` name it for the shell.
-		for (const root of [...rules.subpaths, ...rules.files, ...(rules.volumeIds !== false ? [VOLUME_ID_ROOT] : [])]) {
-			if (Date.now() > state.until) return TOO_SLOW
-			if (root === base || !isWithin(root, base) || (root !== VOLUME_ID_ROOT && rules.allow.some((entry) => isWithin(root, entry)))) continue
-			const below = root.slice(base.endsWith(sep) ? base.length : base.length + 1).split(sep)
-			let matched = true
-			let reaches = false
-			for (const [i, part] of rest.entries()) {
-				if (part.includes(UNKNOWN) || part === '**' || i >= below.length) { reaches = true; break }
-				if (!segmentMatches(part, below[i] ?? '')) { matched = false; break }
+	const rest = fold(path.slice(slash + 1)).split('/').filter((part) => part !== '' && part !== '.')
+	const bases = resolveCandidates(folder, cwds, rules)
+	const roots = [...rules.subpaths, ...rules.files, ...(rules.volumeIds !== false ? [VOLUME_ID_ROOT] : [])]
+	const matchAgainst = (candidates: readonly string[], segments: readonly string[]): string | undefined => {
+		for (const base of candidates) {
+			// `/.vol` is matched like a store: `/.v?l/1/2` and `/.v*` name it for the shell.
+			for (const root of roots) {
+				if (Date.now() > state.until) return TOO_SLOW
+				if (root !== VOLUME_ID_ROOT && rules.allow.some((entry) => isWithin(root, entry))) continue
+				if (root === base) {
+					if (segments.length === 0) return root === VOLUME_ID_ROOT ? VOLUME_ID : STORE
+					continue
+				}
+				if (!isWithin(root, base)) continue
+				const below = root.slice(base.endsWith(sep) ? base.length : base.length + 1).split(sep)
+				let matched = true
+				let reaches = false
+				for (const [i, part] of segments.entries()) {
+					if (part === '**' || i >= below.length) { reaches = true; break }
+					if (part.includes(UNKNOWN)) {
+						const prefix = part.slice(0, part.indexOf(UNKNOWN))
+						if (prefix !== '' && !/[*?[{]/.test(prefix) && !(below[i] ?? '').startsWith(prefix) && !segments.slice(i + 1).some((seg) => seg === '..' || seg.includes(UNKNOWN))) {
+							matched = false
+							break
+						}
+						reaches = true
+						break
+					}
+					if (!segmentMatches(part, below[i] ?? '')) { matched = false; break }
+				}
+				if (!matched) continue
+				if (reaches || segments.length === below.length || recursive) return root === VOLUME_ID_ROOT ? VOLUME_ID : STORE
 			}
-			if (!matched) continue
-			if (reaches || rest.length === below.length || recursive) return root === VOLUME_ID_ROOT ? VOLUME_ID : STORE
+		}
+		return undefined
+	}
+	const directMatch = matchAgainst(bases, rest)
+	if (directMatch !== undefined) return directMatch
+	if (rest.includes('..')) {
+		const collapsed: string[] = []
+		let ups = 0
+		for (const part of rest) {
+			if (part === '..') {
+				if (collapsed.length > 0) {
+					const popped = collapsed.pop()
+					if (popped === '**' || popped?.includes(UNKNOWN) === true) ups++
+				} else {
+					ups++
+				}
+			} else {
+				collapsed.push(part)
+			}
+		}
+		const upBases = new Set<string>(bases)
+		for (const base of bases) {
+			let cur = base
+			for (let i = 0; i < ups; i++) {
+				const parent = dirname(cur)
+				if (parent === cur) break
+				upBases.add(parent)
+				cur = parent
+			}
+		}
+		const baseList = [...upBases]
+		const collapsedMatch = matchAgainst(baseList, collapsed)
+		if (collapsedMatch !== undefined) return collapsedMatch
+		if (collapsed.some((seg) => seg === '**' || seg.includes(UNKNOWN))) {
+			const lastUp = rest.lastIndexOf('..')
+			const tail = rest.slice(lastUp + 1)
+			const tailMatch = matchAgainst(baseList, tail)
+			if (tailMatch !== undefined) return tailMatch
 		}
 	}
 	return undefined
@@ -1100,7 +1392,7 @@ export interface SimpleCommand {
  */
 export function readCommands(command: string, rules: GuardRules, cwds: readonly string[], deadlineMs = DEADLINE_MS): readonly SimpleCommand[] | undefined {
 	const sink: Sink = { out: [] }
-	const state: ReadState = { until: Date.now() + deadlineMs, seen: new Set(), vars: new Map(), cwds, rules, searchRoots: false, sink, work: 0, ticks: 0 }
+	const state: ReadState = { until: Date.now() + deadlineMs, seen: new Set(), vars: new Map(), cwds, rules, searchRoots: false, sink, work: 0, ticks: 0, segmentTmpdir: false }
 	try {
 		readCommand(command.length > LIMIT ? command.slice(0, LIMIT) : command, state, 0)
 		return sink.out

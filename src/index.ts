@@ -366,7 +366,7 @@ export function checkCall(tool: string, rawArgs: unknown, cwds: readonly string[
 			if (command !== undefined && why !== undefined) return refusal(tool, command.length > 120 ? `${command.slice(0, 117)}...` : command, `a command with a path that leads to ${why}`)
 			// Opt-in: a download or a clone straight to disk goes through the scanned route (see download.ts).
 			const route = policy.downloadRoute
-			const download = command === undefined || route === undefined ? undefined : refuseDownload(command, route, rules, commandCwds)
+			const download = command === undefined || route === undefined ? undefined : refuseDownload(command, route, rules, commandCwds, undefined, known)
 			if (download !== undefined && route !== undefined) return downloadRefusal(tool, download, route)
 		}
 		const why = workdir === undefined ? undefined : refuseFile(workdir, known, rules)
