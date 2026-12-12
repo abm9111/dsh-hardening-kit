@@ -58,7 +58,9 @@ planted key; with it, the same script is refused three ways and an ordinary read
    `cp -r`/`-a`, `ls -R`, also behind `sudo -u x`, `nice -n 5`, `xargs`, `env` or `timeout`) over a folder that holds
    a store (`grep -rn API_KEY "$HOME"`); so are archivers and uploaders (`7z`, `rclone`, `restic`, `aws s3`, `docker
    build`, ...), though no list of such tools is complete. Globs and unknown values are matched against the stores as the shell would
-   match them (`cat ~/.s*/id_rsa` and `"$HOME/$d"` are refused, `ls ~/*.log` is not). This reads command text; it is
+   match them (`cat ~/.s*/id_rsa` and `"$HOME/$d"` are refused, `ls ~/*.log` is not). Commands that dump process
+   environments (`ps -E`, BSD `ps e`/`auxe`, or reading `/proc/<pid>/environ`) are refused too, while plain process
+   listings (`ps -o pid,etime,comm`, `ps -ef`, `ps aux`) stay allowed. This reads command text; it is
    a tripwire, not a sandbox.
 3. Can make `web_fetch` ask (opt-in via `fetchAsk: data`, `query`, or `always`; default `off`) when the URL can carry data: longer than 400 characters, a query string longer than 160, an
    unbroken run of more than 63 characters, more than 120 characters in long (24+) path or fragment segments, or

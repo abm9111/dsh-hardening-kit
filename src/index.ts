@@ -38,6 +38,7 @@ import { DEFAULT_BLOCKED_HOSTS, installFetchGuard, type FetchHolder } from './fe
 import { installNetfence, netfenceProtectPaths, parseNetfence, resolveNetfence, type NetfenceConfig, type ResolvedNetfence, type SubprocessServiceLike } from './netfence.ts'
 import { fileURLToPath } from 'node:url'
 import { buildRules, canonical, expandHome, fold, globPrefix, refuseCommand, refuseCommandPaths, refuseFile, refuseSearchRoot, resolveCandidates, type GuardRules } from './paths.ts'
+import { refuseProcessEnvDump } from './process-env.ts'
 import { MARKER_PREFIX, type GitleaksRule } from './redact.ts'
 import { compileProtectWrite, matchesAny } from './protect-write.ts'
 import { Redactor } from './redactor.ts'
@@ -364,6 +365,8 @@ export function checkCall(tool: string, rawArgs: unknown, cwds: readonly string[
 			if (hit !== undefined) return refusal(tool, hit, 'a credential store or agent transcript')
 			const why = command === undefined ? undefined : refuseCommandPaths(command, commandCwds, rules)
 			if (command !== undefined && why !== undefined) return refusal(tool, command.length > 120 ? `${command.slice(0, 117)}...` : command, `a command with a path that leads to ${why}`)
+			const envDump = command === undefined ? undefined : refuseProcessEnvDump(command, rules, commandCwds)
+			if (command !== undefined && envDump !== undefined) return refusal(tool, command.length > 120 ? `${command.slice(0, 117)}...` : command, envDump)
 			// Opt-in: a download or a clone straight to disk goes through the scanned route (see download.ts).
 			const route = policy.downloadRoute
 			const download = command === undefined || route === undefined ? undefined : refuseDownload(command, route, rules, commandCwds, undefined, known)
