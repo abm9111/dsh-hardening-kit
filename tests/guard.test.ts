@@ -922,7 +922,12 @@ test('dump: configList, configFlag, and guardConfigWarnings read a row config', 
 	assert.equal(configFlag(row, 'noEscalation'), true)
 	assert.equal(configFlag(row, 'protectSelf'), undefined)
 	assert.equal(configFlag('  blockPrivateFetch:false', 'blockPrivateFetch'), false)
+	assert.equal(configFlag('  blockPrivateFetch: "false"', 'blockPrivateFetch'), false)
+	assert.equal(configFlag("  blockPrivateFetch: 'false'", 'blockPrivateFetch'), false)
 	assert.equal(configFlag('  fetchGuard: false # disabled', 'fetchGuard'), false)
+	assert.equal(configFlag('  fetchGuard: false#x', 'fetchGuard'), false)
+	assert.equal(configFlag('  fetchGuard: "false"#x', 'fetchGuard'), false)
+	assert.equal(configFlag('  blockPrivateFetch: "true"#ok', 'blockPrivateFetch'), true)
 	assert.deepEqual(guardConfigWarnings(row), [])
 	const weakened = ['  onFailure:warn', '  blockPrivateFetch:false', '  fetchGuard: false # off', '  blockGuiAutomation:false'].join('\n')
 	assert.deepEqual(guardConfigWarnings(weakened), [
@@ -930,6 +935,12 @@ test('dump: configList, configFlag, and guardConfigWarnings read a row config', 
 		'identity headers are not stripped',
 		'web_fetch can reach loopback and private network addresses',
 		'commands can drive OS GUI/Accessibility input',
+	])
+	const quotedWeak = ['  onFailure: "warn"#x', '  blockPrivateFetch: "false"', "  fetchGuard: 'false'#x"].join('\n')
+	assert.deepEqual(guardConfigWarnings(quotedWeak), [
+		'hard failures are only logged',
+		'identity headers are not stripped',
+		'web_fetch can reach loopback and private network addresses',
 	])
 })
 
@@ -1639,6 +1650,8 @@ test('refusePrivateFetch and checkCall: loopback, private, link-local, internal,
 	assert.throws(() => parseConfig({ blockPrivateFetch: 'yes' }), /blockPrivateFetch/)
 	assert.equal(mount().status().blockPrivateFetch, true)
 	assert.equal(mount({ config: { blockPrivateFetch: false } }).status().blockPrivateFetch, false)
+	assert.equal(mount().status().blockGuiAutomation, true)
+	assert.equal(mount({ config: { blockGuiAutomation: false } }).status().blockGuiAutomation, false)
 })
 
 test('extraRoots protects a single file from reads, command reads, and parent-folder grep', () => {

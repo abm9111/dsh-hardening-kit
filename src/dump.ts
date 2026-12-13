@@ -86,12 +86,25 @@ export function configList(rowText: string, key: string): string[] {
 	return values
 }
 
+function stripInlineComment(raw: string): string {
+	const trimmed = raw.trim()
+	const first = trimmed[0]
+	if (first === '"' || first === "'") {
+		const end = trimmed.indexOf(first, 1)
+		if (end > 0) return trimmed.slice(1, end).trim()
+	}
+	const hash = trimmed.indexOf('#')
+	return (hash >= 0 ? trimmed.slice(0, hash) : trimmed).trim()
+}
+
 /** A `true` or `false` set on `key:` in a row's own lines; `undefined` when the key is absent or holds anything else. */
 export function configFlag(rowText: string, key: string): boolean | undefined {
-	const value = rowText
+	const raw = rowText
 		.split('\n')
-		.map((line) => keyPattern(key).exec(line)?.[2]?.replace(/\s+#.*$/, '').trim())
+		.map((line) => keyPattern(key).exec(line)?.[2])
 		.find((found) => found !== undefined)
+	if (raw === undefined) return undefined
+	const value = stripInlineComment(raw)
 	return value === 'true' ? true : value === 'false' ? false : undefined
 }
 
@@ -107,7 +120,11 @@ const WEAK_CONFIG_FLAGS: ReadonlyArray<readonly [string, string]> = [
 /** Weakening settings found in a `dsh-hardening-kit` config block; empty when all enabled defaults hold. */
 export function guardConfigWarnings(rowText: string): string[] {
 	const weak: string[] = []
-	if (/^\s*onFailure:\s*['"]?warn['"]?(?:\s+#.*)?$/m.test(rowText)) weak.push('hard failures are only logged')
+	const onFailureRaw = rowText
+		.split('\n')
+		.map((line) => keyPattern('onFailure').exec(line)?.[2])
+		.find((found) => found !== undefined)
+	if (onFailureRaw !== undefined && stripInlineComment(onFailureRaw) === 'warn') weak.push('hard failures are only logged')
 	for (const [key, why] of WEAK_CONFIG_FLAGS) {
 		if (configFlag(rowText, key) === false) weak.push(why)
 	}

@@ -150,6 +150,8 @@ export interface GuardStatus {
 	readonly downloadRoute: boolean
 	/** Whether `web_fetch` calls targeting loopback, private, link-local, or internal addresses are refused. */
 	readonly blockPrivateFetch: boolean
+	/** Whether commands that drive OS GUI/Accessibility input are refused. */
+	readonly blockGuiAutomation: boolean
 	/** `srt` when `dsh-guarded --sandbox` started DSH under sandbox-runtime; `srt-open-loopback` with local binding on. */
 	sandbox: SandboxMode
 	failure?: string
@@ -445,7 +447,7 @@ export function apply(ctx: GuardContext, raw?: unknown, hooks: GuardHooks = {}):
 	const status: GuardStatus = {
 		name, version: VERSION, pid: process.pid, startedAt: new Date().toISOString(), updatedAt: new Date().toISOString(), state: 'starting',
 		layers: [], selfTest: 'pending', degraded: [], fetchGuard: 'off', netfence: 'off', redaction: 'off', redactRules: 0,
-		protectWrite: config.protectWrite.length, noEscalation: config.noEscalation, downloadRoute: config.downloadRoute !== undefined, blockPrivateFetch: config.blockPrivateFetch,
+		protectWrite: config.protectWrite.length, noEscalation: config.noEscalation, downloadRoute: config.downloadRoute !== undefined, blockPrivateFetch: config.blockPrivateFetch, blockGuiAutomation: config.blockGuiAutomation,
 		sandbox: sandboxMode(process.env['DSH_HARDENING_SANDBOX']),
 		counts: { pre: 0, guard: 0, execute: 0, refused: 0, asked: 0, redacted: 0, withheld: 0, fenced: 0 },
 	}
@@ -513,7 +515,7 @@ export function apply(ctx: GuardContext, raw?: unknown, hooks: GuardHooks = {}):
 		holder[slot] = mine
 		const beat = setInterval(() => { if (holder[slot] === mine) writeStatus(); else clearInterval(beat) }, config.heartbeatMs)
 		beat.unref()
-		console.error(`dsh-hardening-kit: active (${rules.subpaths.length} folders, ${rules.files.length} files, traces ${config.guardTraces ? 'on' : 'off'}, web_fetch ask "${config.fetchAsk}", layers ${status.layers.join('+')}, self-test ${status.selfTest}, fetch guard ${status.fetchGuard}, netfence ${status.netfence}, redaction ${status.redaction}, sandbox ${status.sandbox}, self-protection ${protect.length > 0 ? 'on' : 'off'}, download route ${config.downloadRoute === undefined ? 'off' : 'on'}, private fetch ${config.blockPrivateFetch ? 'blocked' : 'allowed'})`)
+		console.error(`dsh-hardening-kit: active (${rules.subpaths.length} folders, ${rules.files.length} files, traces ${config.guardTraces ? 'on' : 'off'}, web_fetch ask "${config.fetchAsk}", layers ${status.layers.join('+')}, self-test ${status.selfTest}, fetch guard ${status.fetchGuard}, netfence ${status.netfence}, redaction ${status.redaction}, sandbox ${status.sandbox}, self-protection ${protect.length > 0 ? 'on' : 'off'}, download route ${config.downloadRoute === undefined ? 'off' : 'on'}, private fetch ${config.blockPrivateFetch ? 'blocked' : 'allowed'}, gui automation ${config.blockGuiAutomation ? 'blocked' : 'allowed'})`)
 	}
 	const deadline = setTimeout(() => {
 		if (!armed) {

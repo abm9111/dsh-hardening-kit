@@ -61,12 +61,30 @@ const REFUSED_COMMANDS = [
 	'cd /proc && cat 1/environ',
 	'find /proc -name environ -exec cat {} \\;',
 	"find /proc -path '*environ*'",
+	'find -name environ /proc',
+	'find -name environ /proc -exec cat {} \\;',
+	'busybox find /proc -name environ -exec cat {} \\;',
+	'toybox find /proc -name environ',
+	'find /proc -name env*ron',
+	'find /proc/1 -type f -exec cat {} +',
+	'cd /proc && find -name env*ron',
+	'grep -aR . /proc/1/fd',
+	'grep -r API /proc/1',
+	'rg API /proc',
+	'cat /proc/1/fd/3',
+	'ls /proc/1/map_files',
+	'cd /proc/1/fd && cat 3',
 	'python3 -c \'print(open("/proc/1/environ","rb").read())\'',
 	'python3 -c \'open("/proc/" + "self" + "/environ").read()\'',
+	'python3 -c \'import os; open(os.path.join("/proc", "1", "environ")).read()\'',
 	'node -e \'console.log(require("fs").readFileSync("/proc/self/environ","utf8"))\'',
+	'node -e \'require("fs").readFileSync(["/proc","1","environ"].join("/"))\'',
 	"ruby -e 'puts File.read(\"/proc/1/environ\")'",
 	"perl -e 'open F, \"/proc/1/environ\"; print <F>'",
 	'php -r \'echo file_get_contents("/proc/1/environ");\'',
+	'php -r \'echo file_get_contents("/proc/".getmypid()."/environ");\'',
+	'lua -e \'print(io.open([[/proc/1/environ]]):read([[*a]]))\'',
+	'luajit -e \'print(io.open("/proc/" .. "1" .. "/environ"):read("*a"))\'',
 	"python3 - <<'PY'\nopen('/proc/1/environ').read()\nPY",
 ]
 
@@ -85,11 +103,15 @@ const ALLOWED_COMMANDS = [
 	'busybox ps -ef',
 	'toybox ps -o pid,comm',
 	"python3 -c 'print(1 + 1)'",
+	'python3 -c \'import os; print(os.environ.get("HOME"), open("/proc/cpuinfo").read())\'',
 	'python3 -m pytest -c pyproject.toml',
 	"node -e 'console.log(\"ok\")'",
 	"php -r 'echo 1;'",
+	"lua -e 'print(1 + 1)'",
 	'find /proc/sys -name ip_forward',
 	'find . -name environ',
+	'grep -r ipv4 /proc/sys/net',
+	'cat /proc/1/status',
 	'echo "ps -Eww"',
 	'grep "ps -E" notes.md',
 	'env -u NO_PROXY python3 app.py',
@@ -145,7 +167,12 @@ test('checkCall refuses /proc/*/environ across file tools, grep, glob, and worki
 	}
 	assert.notEqual(checkCall('glob', { path: '/proc/1', pattern: '*' }, [work], rules), undefined)
 	assert.notEqual(checkCall('glob', { pattern: '/proc/*/environ' }, [work], rules), undefined)
+	assert.notEqual(checkCall('read', { file_path: '/proc/1/fd/3' }, [work], rules), undefined)
+	assert.notEqual(checkCall('read', { file_path: '/proc/1/map_files/5555-5556' }, [work], rules), undefined)
+	assert.notEqual(checkCall('grep', { path: '/proc/1/fd', pattern: 'API' }, [work], rules), undefined)
+	assert.notEqual(checkCall('glob', { path: '/proc/1/map_files', pattern: '*' }, [work], rules), undefined)
 	assert.equal(checkCall('read', { file_path: '/proc/cpuinfo' }, [work], rules), undefined)
+	assert.equal(checkCall('read', { file_path: '/proc/1/status' }, [work], rules), undefined)
 	assert.equal(checkCall('read', { file_path: 'environ' }, [work], rules), undefined)
 	assert.equal(checkCall('grep', { path: '/proc/sys/net', pattern: 'ipv4' }, [work], rules), undefined)
 	assert.equal(checkCall('grep', { path: work, pattern: 'KEY' }, [work], rules), undefined)

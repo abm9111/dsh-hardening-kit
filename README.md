@@ -110,7 +110,7 @@ A plugin that silently fails to load protects nothing, and DSH ships several pre
 
 Hard failures exit with code 78 (`onFailure: exit`, the default). The running plugin writes a heartbeat to
 `<DSH home>/hardening-kit/status.json` (state, layers, self-test, degraded, counts, the number of `protectWrite`
-patterns, `noEscalation`, whether `downloadRoute` is on).
+patterns, `noEscalation`, and whether `downloadRoute`, `blockPrivateFetch` and `blockGuiAutomation` are on).
 
 ## OS sandbox (optional, recommended)
 
@@ -299,6 +299,9 @@ home); each became a unit test and a rule-2 check. A model run is a sample, not 
   loopback/ULA/link-local/multicast literals along with IPv4-mapped, IPv4-compatible, IPv4-translated, NAT64, 6to4,
   Teredo, and ISATAP embeddings). Because it inspects the URL string before the socket opens, it does not resolve
   public hostnames through DNS (DNS rebinding) or follow HTTP `Location` redirects.
+- Process-environment command checks (`ps -E`/`e`, `/proc/.../environ`, `/proc/.../fd`, `find`, and inline
+  interpreters) are command-text tripwires — runtime-encoded strings (such as hex decoding) or scripts already on disk
+  require `--sandbox` for OS-level confinement.
 - A path is resolved when the guard checks the call, and DSH opens it a moment later (the execute layer checks again
   just before the tool body). A command running in the background can swap a link in between, so the file DSH opens
   may not be the one that was checked: a time-of-check race. Only an OS sandbox that denies the path closes it.
