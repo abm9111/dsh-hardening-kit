@@ -1083,18 +1083,53 @@ function hasDebuggerProcRead(text: string): boolean {
 	return false
 }
 
-function collectInsideTexts(commands: readonly SimpleCommand[], seen: Set<SimpleCommand>): string[] {
+function normalizeShellEscapes(text: string): string {
+	return text.replace(/\\r/g, '\r').replace(/\\n/g, '\n').replace(/\\t/g, '\t')
+}
+
+function extractCommandDirectTexts(cmd: SimpleCommand): string[] {
+	const out: string[] = []
+	const rawBin = fold(posix.basename(cmd.argv[0] ?? ''))
+	const args = cmd.argv.slice(1)
+	for (const arg of args) out.push(arg)
+	if (args.length > 1) out.push(args.join(' '))
+	if (rawBin === 'echo') {
+		let start = 0
+		while (start < args.length && /^-[neE]+$/.test(args[start] ?? '')) start += 1
+		if (start > 0 && start < args.length) out.push(args.slice(start).join(' '))
+	} else if (rawBin === 'printf' && args.length >= 2) {
+		const fmt = args[0] ?? ''
+		let argIdx = 1
+		out.push(fmt.replace(/%[sb]/g, () => args[argIdx++] ?? ''))
+	}
+	for (const body of cmd.stdin) out.push(body)
+	for (const redir of cmd.redirects) {
+		if (redir.op === '<<<') out.push(redir.target)
+	}
+	return out
+}
+
+function collectInsideTexts(commands: readonly SimpleCommand[], seen: Set<SimpleCommand>, maxItems = 64): string[] {
 	const out: string[] = []
 	for (const child of commands) {
-		if (seen.has(child)) continue
+		if (seen.has(child) || out.length >= maxItems) continue
 		seen.add(child)
-		for (const arg of child.argv.slice(1)) out.push(arg)
-		for (const body of child.stdin) out.push(body)
-		for (const redir of child.redirects) {
-			if (redir.op === '<<<') out.push(redir.target)
+		for (const item of extractCommandDirectTexts(child)) {
+			out.push(item)
+			if (out.length >= maxItems) break
 		}
-		if (child.inside.length > 0) out.push(...collectInsideTexts(child.inside, seen))
-		if (child.holds.length > 0) out.push(...collectInsideTexts(child.holds, seen))
+		if (out.length < maxItems && child.inside.length > 0) {
+			for (const item of collectInsideTexts(child.inside, seen, maxItems - out.length)) {
+				out.push(item)
+				if (out.length >= maxItems) break
+			}
+		}
+		if (out.length < maxItems && child.holds.length > 0) {
+			for (const item of collectInsideTexts(child.holds, seen, maxItems - out.length)) {
+				out.push(item)
+				if (out.length >= maxItems) break
+			}
+		}
 	}
 	return out
 }
@@ -1107,7 +1142,7 @@ function hasDebuggerShellBypass(
 	debuggerDepth: number,
 ): boolean {
 	if (debuggerDepth >= 2) return false
-	for (const line of text.split(/\r?\n|\\n/)) {
+	for (const line of text.split(/\r?\n/)) {
 		const m = shellRe.exec(line)
 		const shellCmd = m?.[1]?.trim()
 		if (shellCmd === undefined || shellCmd === '') continue
@@ -1132,15 +1167,17 @@ function hasDebuggerShellBypass(
 }
 
 function hasGdbAttach(text: string, cwds: readonly string[], rules: GuardRules, debuggerDepth: number): boolean {
-	if (GDB_CMD_ATTACH_RE.test(text)) return true
-	if (hasDebuggerProcRead(text)) return true
-	return hasDebuggerShellBypass(text, GDB_SHELL_LINE_RE, cwds, rules, debuggerDepth)
+	const norm = normalizeShellEscapes(text)
+	if (GDB_CMD_ATTACH_RE.test(norm)) return true
+	if (hasDebuggerProcRead(norm)) return true
+	return hasDebuggerShellBypass(norm, GDB_SHELL_LINE_RE, cwds, rules, debuggerDepth)
 }
 
 function hasLldbAttach(text: string, cwds: readonly string[], rules: GuardRules, debuggerDepth: number): boolean {
-	if (LLDB_ATTACH_RE.test(text)) return true
-	if (hasDebuggerProcRead(text)) return true
-	return hasDebuggerShellBypass(text, LLDB_SHELL_LINE_RE, cwds, rules, debuggerDepth)
+	const norm = normalizeShellEscapes(text)
+	if (LLDB_ATTACH_RE.test(norm)) return true
+	if (hasDebuggerProcRead(norm)) return true
+	return hasDebuggerShellBypass(norm, LLDB_SHELL_LINE_RE, cwds, rules, debuggerDepth)
 }
 
 function checkProcessDumpCommand(
@@ -1149,10 +1186,11 @@ function checkProcessDumpCommand(
 	cwds: readonly string[],
 	rules: GuardRules,
 	debuggerDepth = 0,
+	pipedTexts: readonly string[] = [],
 ): string | undefined {
 	const argv = cmd.argv
 	const insideTexts = cmd.inside.length > 0 ? collectInsideTexts(cmd.inside, new Set<SimpleCommand>()) : []
-	const inlineStdin = [...cmd.redirects.filter((r) => r.op === '<<<').map((r) => r.target), ...cmd.stdin, ...insideTexts]
+	const inlineStdin = [...cmd.redirects.filter((r) => r.op === '<<<').map((r) => r.target), ...cmd.stdin, ...insideTexts, ...pipedTexts]
 	if (bin === 'gcore') {
 		const onlyInfo = argv.slice(1).every((arg) => arg === '--help' || arg === '-h' || arg === '--version' || arg === '-v' || arg === '-V')
 		return onlyInfo ? undefined : 'a process-memory dump command (gcore)'
@@ -1389,7 +1427,8 @@ function visitCommands(
 	let envLegacyPs = legacyPsEnv
 	const activeCwds = [...(cwds.length > 0 ? cwds : [rules.home])]
 	const mentionsMemo = new Map<SimpleCommand, { proc: boolean; sensitiveLeaf: boolean }>()
-	const pipeByDepth = new Map<number, { proc: boolean; leaf: boolean }>()
+	const cmdTextsMemo = new Map<SimpleCommand, readonly string[]>()
+	const pipeByDepth = new Map<number, { proc: boolean; leaf: boolean; texts: readonly string[] }>()
 	const groupsStartingAt = new Map<SimpleCommand, SimpleCommand[]>()
 	for (let k = unvisited.length - 1; k >= 0; k -= 1) {
 		const candidate = unvisited[k]
@@ -1400,7 +1439,7 @@ function visitCommands(
 		if (list !== undefined) list.push(candidate)
 		else groupsStartingAt.set(firstHeld, [candidate])
 	}
-	const groupPipeStack: { readonly proc: boolean; readonly leaf: boolean; readonly end: SimpleCommand }[] = []
+	const groupPipeStack: { readonly proc: boolean; readonly leaf: boolean; readonly texts: readonly string[]; readonly end: SimpleCommand }[] = []
 	for (let idx = 0; idx < unvisited.length; idx += 1) {
 		if ((idx & 63) === 0 && performance.now() > deadline) {
 			return 'a command too complex or large to check for process-environment reads'
@@ -1408,14 +1447,15 @@ function visitCommands(
 		const cmd = unvisited[idx]
 		if (cmd === undefined || ownedHere.has(cmd) || visited.has(cmd)) continue
 		visited.add(cmd)
-		const prevDepth = pipeByDepth.get(cmd.depth) ?? { proc: false, leaf: false }
+		const prevDepth = pipeByDepth.get(cmd.depth) ?? { proc: false, leaf: false, texts: [] }
 		const openingGroups = groupsStartingAt.get(cmd)
 		if (openingGroups !== undefined) {
 			for (const grp of openingGroups) {
 				const top = groupPipeStack[groupPipeStack.length - 1]
 				const incomingProc = grp.groupPiped === true ? prevDepth.proc : (top?.proc ?? inheritedPipeProc)
 				const incomingLeaf = grp.groupPiped === true ? prevDepth.leaf : (top?.leaf ?? inheritedPipeLeaf)
-				groupPipeStack.push({ proc: incomingProc, leaf: incomingLeaf, end: grp })
+				const incomingTexts = grp.groupPiped === true ? prevDepth.texts : (top?.texts ?? [])
+				groupPipeStack.push({ proc: incomingProc, leaf: incomingLeaf, texts: incomingTexts, end: grp })
 			}
 		}
 		const groupTop = groupPipeStack[groupPipeStack.length - 1]
@@ -1424,6 +1464,7 @@ function visitCommands(
 		const receivesPipe = cmd.piped || (cmd.argv[0] === GROUP && cmd.groupPiped === true && cmd.holds.length === 0)
 		const pipedFromPrevProc = (receivesPipe ? prevDepth.proc : groupPipeProc) || ((inheritedInXargs || !receivesPipe) && inheritedPipeProc)
 		const pipedFromPrevLeaf = (receivesPipe ? prevDepth.leaf : groupPipeLeaf) || ((inheritedInXargs || !receivesPipe) && inheritedPipeLeaf)
+		const pipedFromPrevTexts = receivesPipe ? prevDepth.texts : (groupTop?.texts ?? [])
 		const prefixChdirs = extractPrefixChdirs(cmd.prefix, activeCwds, rules)
 		const cmdCwds = prefixChdirs.length > 0 ? [...prefixChdirs, ...activeCwds] : activeCwds
 		const cmdMentions = commandMentionsProcSearchRoot(
@@ -1487,7 +1528,7 @@ function visitCommands(
 					}
 				}
 			} else {
-				const dumpWhy = checkProcessDumpCommand(effectiveBin, effectiveCmd, cmdCwds, rules, debuggerDepth)
+				const dumpWhy = checkProcessDumpCommand(effectiveBin, effectiveCmd, cmdCwds, rules, debuggerDepth, pipedFromPrevTexts)
 				if (dumpWhy !== undefined) return dumpWhy
 				const searchWhy = checkRecursiveProcSearch(effectiveBin, effectiveArgv, cmdCwds, rules)
 				if (searchWhy !== undefined) return searchWhy
@@ -1497,18 +1538,18 @@ function visitCommands(
 				if (why !== undefined) return why
 			}
 			if (effectiveBin === 'curl' || effectiveBin === 'wget') {
-				const bodyLines: string[] = []
-				for (const body of cmd.stdin) {
-					for (const line of body.split(/\r?\n/)) bodyLines.push(line)
-				}
-				if (cmd.inside.length > 0) {
-					for (const inner of collectInsideTexts(cmd.inside, new Set<SimpleCommand>())) {
-						for (const line of inner.split(/\r?\n/)) bodyLines.push(line)
-					}
-				}
-				for (const line of bodyLines) {
-					if (procCandidates(line).some((candidate) => isProcEnvironPath(candidate, cmdCwds, rules))) {
-						return 'a read of /proc process environment data'
+				const rawSources: string[] = [
+					...cmd.stdin,
+					...cmd.redirects.filter((r) => r.op === '<<<').map((r) => r.target),
+					...(cmd.inside.length > 0 ? collectInsideTexts(cmd.inside, new Set<SimpleCommand>()) : []),
+					...pipedFromPrevTexts,
+				]
+				for (const src of rawSources) {
+					for (const rawLine of normalizeShellEscapes(src).split(/\r?\n/)) {
+						const line = rawLine.trim()
+						if (line !== '' && procCandidates(line).some((candidate) => isProcEnvironPath(candidate, cmdCwds, rules))) {
+							return 'a read of /proc process environment data'
+						}
 					}
 				}
 			}
@@ -1562,9 +1603,27 @@ function visitCommands(
 		while (groupPipeStack[groupPipeStack.length - 1]?.end === cmd) {
 			groupPipeStack.pop()
 		}
+		let ownTexts: readonly string[]
+		if (cmd.argv[0] !== GROUP) {
+			const rawBin = first !== undefined ? fold(posix.basename(first)) : ''
+			const direct = extractCommandDirectTexts(cmd)
+			ownTexts = direct.length > 0 ? direct.slice(0, 32) : (receivesPipe && (rawBin === 'cat' || rawBin === 'tee') ? pipedFromPrevTexts : [])
+		} else {
+			const collected: string[] = []
+			for (const held of cmd.holds.slice(-4)) {
+				for (const t of cmdTextsMemo.get(held) ?? []) {
+					collected.push(t)
+					if (collected.length >= 32) break
+				}
+				if (collected.length >= 32) break
+			}
+			ownTexts = collected
+		}
+		cmdTextsMemo.set(cmd, ownTexts)
 		pipeByDepth.set(cmd.depth, {
 			proc: cmdMentions.proc || pipedFromPrevProc,
 			leaf: cmdMentions.sensitiveLeaf || pipedFromPrevLeaf,
+			texts: ownTexts,
 		})
 	}
 	return undefined

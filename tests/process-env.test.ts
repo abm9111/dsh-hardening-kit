@@ -440,6 +440,30 @@ const REFUSED_COMMANDS = [
 	'gdb -batch -ix <(echo "sh ps -Eww")',
 	'lldb -s <(echo "pl sh ps -Eww")',
 	'lldb -S <(echo "attach 1")',
+	"curl -K - <<< $'url=file:///proc/1/environ\\nfoo=1'",
+	"curl -K - <<< $'a=1\\nurl=file:///proc/1/environ'",
+	'curl -K <(printf "url=file:///proc/1/environ\\nfoo=1")',
+	'wget -i <(printf "file:///proc/1/environ\\nhttp://example.com")',
+	"curl -K <(printf 'url = file:///proc/1/environ\\n')",
+	'curl -K <(printf \'url "file:///proc/1/environ"\\n\')',
+	"curl -K <(echo -e 'url = file:///proc/1/environ\\n')",
+	"wget -i <(printf 'file:///proc/1/environ\\n')",
+	"curl -K <(printf 'url = file:///proc/1/environ\\r\\n')",
+	"curl -K <(printf 'url = file:///proc/1/environ\\t')",
+	'gdb -batch -x <(echo shell ps -Eww)',
+	'gdb -batch -x <(echo !ps -Eww)',
+	'lldb -s <(echo platform shell ps -Eww)',
+	'gdb -batch -x <(printf "shell %s\\n" "ps -Eww")',
+	"gdb -batch -x <(printf 'bt\\nattach 1\\n')",
+	"gdb -batch -x <(printf 'bt\\ngcore /tmp/out\\n')",
+	"lldb -s <(printf 'bt\\nattach 1\\n')",
+	"gdb -batch -ex 'bt\\nattach 1'",
+	'echo "attach 1" | gdb -batch',
+	'echo "shell ps -Eww" | gdb -batch -x -',
+	"printf 'sh ps -Eww\\n' | gdb -batch",
+	'echo "pl sh ps -Eww" | lldb',
+	'(echo "attach 1") | gdb -batch',
+	"printf 'url=file:///proc/1/environ\\nfoo=1' | curl -K -",
 ]
 
 const ALLOWED_COMMANDS = [
@@ -545,6 +569,10 @@ const ALLOWED_COMMANDS = [
 	'ack --match=TODO src/',
 	'gdb -batch -x <(echo "bt")',
 	'lldb -s <(echo "bt")',
+	'echo "bt" | gdb -batch ./a.out',
+	'echo "attach 1" && gdb --version',
+	'curl -K - <<< "url=file:///tmp/index.html"',
+	'gdb -batch -x <(echo bt)',
 ]
 
 test('refuseProcessEnvDump catches ps environment flags and /proc/*/environ reads', () => {
