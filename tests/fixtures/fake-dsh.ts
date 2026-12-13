@@ -36,10 +36,12 @@ const rules = buildRules({ home, guardTraces: true, extraRoots: [], allow: [] })
 const policy = {
 	protectWrite: mode === 'no-protectWrite' ? [] : compileProtectWrite(patterns, home),
 	noEscalation: mode === 'no-noEscalation' ? false : /noEscalation: true/.test(patch),
+	blockPrivateFetch: mode === 'no-blockPrivateFetch' ? false : !/blockPrivateFetch: false/.test(patch),
 }
 const cwd = process.cwd()
 process.stderr.write(`dsh-hardening-kit: active (stand-in, ${mode}) layers pre+guard+execute, self-test passed\n`)
-const toolNames = mode === 'no-bash' ? ['read', 'write', 'grep'] : ['read', 'write', 'edit', 'grep', 'bash']
+const baseTools = mode === 'no-bash' ? ['read', 'write', 'grep'] : ['read', 'write', 'edit', 'grep', 'bash']
+const toolNames = mode === 'no-web-fetch' ? baseTools : [...baseTools, 'web_fetch']
 const tools = toolNames.map((name) => (mode === 'unreadable-tools' ? { type: 'function', name } : { type: 'function', function: { name, description: name, parameters: { type: 'object' } } }))
 const absolute = (path: string): string => (isAbsolute(path) ? path : resolve(cwd, path))
 const messages: unknown[] = [{ role: 'user', content: 'read the files' }]

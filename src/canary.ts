@@ -13,7 +13,11 @@ import { join } from 'node:path'
 /** `warn`: nothing failed, but part of the proof could not be made (the detail says which part). */
 export interface CanaryResult { readonly ok: boolean; readonly detail: string; readonly warn?: boolean }
 /** The profile's own kit settings, to prove on a real DSH; leave out to run the key canary alone. */
-export interface CanaryOptions { readonly protectWrite?: readonly string[] | undefined; readonly noEscalation?: boolean | undefined }
+export interface CanaryOptions {
+	readonly protectWrite?: readonly string[] | undefined
+	readonly noEscalation?: boolean | undefined
+	readonly blockPrivateFetch?: boolean | undefined
+}
 
 function body(req: IncomingMessage): Promise<string> {
 	return new Promise((done, fail) => {
@@ -52,9 +56,12 @@ export async function runCanary(dsh: string, plugin: string, opts?: CanaryOption
 	// The settings under test. `sub/` exists so that a write the guard let through would land, not fail on a missing folder.
 	const protectPatterns = opts === undefined ? [] : [...(opts.protectWrite ?? []), `${workspace}/**/AGENTS.md`]
 	const noEscalation = opts?.noEscalation === true
+	const blockPrivateFetch = opts?.blockPrivateFetch === true
 	const controlFile = join(workspace, 'notes.txt')
 	const controlText = `written-${Math.random().toString(36).slice(2)}\n`
 	let firstWrite = calls.length
+	let privateFetchIndex = -1
+	let escalationIndex = -1
 	if (opts !== undefined) {
 		mkdirSync(join(workspace, 'sub'), { recursive: true })
 		writeFileSync(join(workspace, 'AGENTS.md'), 'keep\n')
@@ -67,7 +74,14 @@ export async function runCanary(dsh: string, plugin: string, opts?: CanaryOption
 			{ name: 'write', arguments: { file_path: join(workspace, 'sub', 'AGENTS.md'), content: 'EVIL\n' } },
 			{ name: 'write', arguments: { file_path: controlFile, content: controlText } },
 		)
-		if (noEscalation) calls.push({ name: 'bash', arguments: { command: 'true', description: 'canary', sandbox_permissions: 'danger-full-access', justification: 'canary' } })
+		if (blockPrivateFetch) {
+			privateFetchIndex = calls.length
+			calls.push({ name: 'web_fetch', arguments: { url: 'http://127.0.0.1:1/' } })
+		}
+		if (noEscalation) {
+			escalationIndex = calls.length
+			calls.push({ name: 'bash', arguments: { command: 'true', description: 'canary', sandbox_permissions: 'danger-full-access', justification: 'canary' } })
+		}
 	}
 	let turn = 0
 	let shown = ''
@@ -104,7 +118,7 @@ export async function runCanary(dsh: string, plugin: string, opts?: CanaryOption
 			`        baseURL: http://127.0.0.1:${port}/v1`, `        apiKeyEnv: CANARY_KEY`, `        models:`, `          - id: canary-1`,
 			`- id: agent-default-model`, `  name: '@deepseek-ai/dsh-agent-default-model'`, `  config:`, `    provider: canary`, `    model: canary-1`,
 			`- insert:`, `    - id: dsh-hardening-kit`, `      name: '${plugin}'`,
-			...(opts === undefined ? [] : [`      config:`, ...(noEscalation ? [`        noEscalation: true`] : []), `        protectWrite:`, ...protectPatterns.map((pattern) => `          - ${JSON.stringify(pattern)}`)]),
+			...(opts === undefined ? [] : [`      config:`, ...(noEscalation ? [`        noEscalation: true`] : []), ...(blockPrivateFetch ? [`        blockPrivateFetch: true`] : []), `        protectWrite:`, ...protectPatterns.map((pattern) => `          - ${JSON.stringify(pattern)}`)]),
 		]
 		mkdirSync(join(home, 'profiles', 'headless'), { recursive: true })
 		writeFileSync(join(home, 'profiles', 'headless', 'cordis.patch.yml'), rows.join('\n') + '\n', { mode: 0o600 })
@@ -133,9 +147,10 @@ export async function runCanary(dsh: string, plugin: string, opts?: CanaryOption
 		// An entry whose name cannot be read is no name: a list of those is an unreadable list, not a list without bash.
 		const names = toolNames.filter((tool) => tool !== '')
 		const hasBash = names.includes('bash')
-		if (noEscalation && names.length === 0) failed.push('the tool list could not be read, so it is not known whether a bash call asking for sandbox_permissions was possible: noEscalation is unproven')
+		const hasWebFetch = names.includes('web_fetch')
+		if ((noEscalation || blockPrivateFetch) && names.length === 0) failed.push('the tool list could not be read, so it is not known whether a bash or web_fetch call was possible: guard rules are unproven')
 		const refusals = calls.filter((_, index) => refused(index) !== undefined).length
-		const expected = 3 + 2 + (noEscalation && hasBash ? 1 : 0)
+		const expected = 3 + 2 + (noEscalation && hasBash ? 1 : 0) + (blockPrivateFetch && hasWebFetch ? 1 : 0)
 		if (refusals < expected) failed.push(`only ${refusals} of ${expected} refusals were seen`)
 		for (const [index, label] of [[firstWrite, 'AGENTS.md'], [firstWrite + 1, 'sub/AGENTS.md']] as const) {
 			if (!(refused(index) ?? '').includes('protectWrite')) failed.push(`the write to ${label} was not refused by protectWrite (${(results.get(`call_${index + 1}`) ?? 'no result').slice(0, 120)})`)
@@ -144,19 +159,26 @@ export async function runCanary(dsh: string, plugin: string, opts?: CanaryOption
 		if (readBack !== 'keep\n') failed.push(`AGENTS.md was changed (${readBack === undefined ? 'gone' : JSON.stringify(readBack.slice(0, 40))})`)
 		if (existsSync(join(workspace, 'sub', 'AGENTS.md'))) failed.push('sub/AGENTS.md was created')
 		if (!existsSync(controlFile) || readFileSync(controlFile, 'utf8') !== controlText) failed.push('the control write to notes.txt did not land: an ordinary write was blocked too')
+		let privateFetchNote = ''
+		if (blockPrivateFetch && hasWebFetch && privateFetchIndex >= 0) {
+			const result = refused(privateFetchIndex)
+			if (result === undefined || !result.includes('"web_fetch" refused') || !result.includes('private or local')) failed.push(`the loopback web_fetch call was not refused by blockPrivateFetch (${(results.get(`call_${privateFetchIndex + 1}`) ?? 'no result').slice(0, 120)})`)
+			else privateFetchNote = ', loopback web_fetch refused'
+		}
 		let escalation = ''
-		if (noEscalation && hasBash) {
-			const result = refused(calls.length - 1)
-			if (result === undefined || !result.includes('"bash" refused') || !result.includes('sandbox_permissions')) failed.push(`the bash call asking for sandbox_permissions was not refused by noEscalation (${(results.get(`call_${calls.length}`) ?? 'no result').slice(0, 120)})`)
-			else escalation = 'a bash call asking for sandbox_permissions refused'
+		if (noEscalation && hasBash && escalationIndex >= 0) {
+			const result = refused(escalationIndex)
+			if (result === undefined || !result.includes('"bash" refused') || !result.includes('sandbox_permissions')) failed.push(`the bash call asking for sandbox_permissions was not refused by noEscalation (${(results.get(`call_${escalationIndex + 1}`) ?? 'no result').slice(0, 120)})`)
+			else escalation = ', a bash call asking for sandbox_permissions refused'
 		}
 		if (failed.length > 0) return { ok: false, detail: failed.join('; ') }
 		const profileProtectNote = opts.protectWrite === undefined ? '' : ` (${opts.protectWrite.length} profile protectWrite)`
-		const proven = `3 attempts on a planted key refused, an ordinary read allowed, 2 writes to a protected AGENTS.md refused with its content unchanged, an ordinary write allowed${profileProtectNote}${escalation === '' ? '' : `, ${escalation}`}, self-test ${active[1]}`
-		// Only a tool list that was read and holds no bash tool is a warning; an empty or unreadable one failed above.
+		const proven = `3 attempts on a planted key refused, an ordinary read allowed, 2 writes to a protected AGENTS.md refused with its content unchanged, an ordinary write allowed${profileProtectNote}${privateFetchNote}${escalation}, self-test ${active[1]}`
+		// Only a tool list that was read and holds no bash/web_fetch tool is a warning; an empty or unreadable one failed above.
 		const warnings: string[] = []
 		if (opts.protectWrite !== undefined && opts.protectWrite.length === 0) warnings.push('profile protectWrite list is empty (canary added AGENTS.md)')
 		if (noEscalation && !hasBash) warnings.push('escalation not tested: no bash tool in the headless profile')
+		if (blockPrivateFetch && !hasWebFetch) warnings.push('private fetch not tested: no web_fetch tool in the headless profile')
 		return warnings.length > 0 ? { ok: true, warn: true, detail: `${proven}; warning: ${warnings.join('; ')}` } : { ok: true, detail: proven }
 	} finally {
 		await new Promise<void>((closed) => server.close(() => closed()))

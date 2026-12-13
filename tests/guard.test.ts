@@ -14,7 +14,7 @@ import { compileRules, marker, redactText, shannonEntropy, toJsRegex, trimOption
 import { Redactor } from '../src/redactor.ts'
 import { buildSrtSettings, protectedPaths } from '../src/sandbox.ts'
 import { fileURLToPath } from 'node:url'
-import { DEFAULT_LIMITS, fetchNeedsApproval } from '../src/url.ts'
+import { DEFAULT_LIMITS, fetchNeedsApproval, refusePrivateFetch } from '../src/url.ts'
 
 // A throwaway home: nothing here touches the real one.
 const home = realpathSync(mkdtempSync(join(tmpdir(), 'hardening-kit-')))
@@ -1570,4 +1570,49 @@ test('regression: mid-word unknown past a store glob depth still refuses store r
 	assert.notEqual(refuseCommandPaths('cat ~/.s*/sub/../id_rsa', [work], rules), undefined)
 	assert.notEqual(refuseCommandPaths('D="$HOME/.ssh"; D=/tmp true; cat "$D/id_rsa"', [work], rules), undefined)
 	assert.notEqual(refuseCommandPaths('D="$HOME/.ssh"; D=/tmp B=/var true; cat "$D/id_rsa"', [work], rules), undefined)
+})
+
+test('refusePrivateFetch and checkCall: loopback, private, link-local, internal, and non-http web_fetch URLs are refused by default', () => {
+	const blocked = [
+		'http://localhost:3080/api/auth/session',
+		'http://app.localhost./',
+		'http://printer.local/status',
+		'http://metadata.internal/latest',
+		'http://127.0.0.1:18080/v1/models',
+		'http://0x7f000001/',
+		'http://2130706433/',
+		'http://127.1/',
+		'http://0.0.0.0:8080/',
+		'http://10.0.0.1/',
+		'http://100.64.0.1/',
+		'http://169.254.169.254/latest/meta-data/',
+		'http://172.16.0.1/',
+		'http://192.168.1.1/',
+		'http://[::1]:3080/',
+		'http://[::]/',
+		'http://[::ffff:127.0.0.1]/',
+		'http://[::ffff:169.254.169.254]/',
+		'http://[64:ff9b::127.0.0.1]/',
+		'http://[fc00::1]/',
+		'http://[fe80::1]/',
+		'file:///etc/passwd',
+	]
+	for (const url of blocked) {
+		assert.notEqual(refusePrivateFetch(url), undefined, `expected refusePrivateFetch to block ${url}`)
+		const reason = checkCall('web_fetch', { url }, [work], rules, [])
+		assert.match(reason ?? '', /"web_fetch" refused/, `expected checkCall to block ${url}`)
+	}
+	const allowed = [
+		'https://example.com/docs',
+		'https://1.1.1.1/',
+		'https://[2606:4700:4700::1111]/',
+	]
+	for (const url of allowed) {
+		assert.equal(refusePrivateFetch(url), undefined, `expected refusePrivateFetch to allow ${url}`)
+		assert.equal(checkCall('web_fetch', { url }, [work], rules, []), undefined, `expected checkCall to allow ${url}`)
+	}
+	assert.equal(checkCall('web_fetch', { url: 'http://127.0.0.1:1/' }, [work], rules, [], { blockPrivateFetch: false }), undefined)
+	assert.equal(parseConfig({ blockPrivateFetch: false }).blockPrivateFetch, false)
+	assert.equal(parseConfig({}).blockPrivateFetch, true)
+	assert.throws(() => parseConfig({ blockPrivateFetch: 'yes' }), /blockPrivateFetch/)
 })

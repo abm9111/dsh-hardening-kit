@@ -37,7 +37,7 @@ const guards = findRows(rows, 'dsh-hardening-kit')
 const live = guards.filter((row) => row.state === 'enabled')
 add('guard-mounted', live.length > 0 ? 'PASS' : 'FAIL', live.length > 0 ? `enabled (${live[0]?.name})` : guards.length > 0 ? 'the row exists but is switched off or conditional' : 'no dsh-hardening-kit row in this profile')
 for (const row of live) {
-	const weak = [['onFailure: warn', 'hard failures are only logged'], ['guardTraces: false', 'agent transcripts are readable'], ['redact: false', 'secrets in tool results reach the model'], ['fetchGuard: false', 'identity headers are not stripped'], ['protectSelf: false', 'the guard and DSH profiles are writable by the session']].filter(([needle]) => row.text.includes(needle ?? ''))
+	const weak = [['onFailure: warn', 'hard failures are only logged'], ['guardTraces: false', 'agent transcripts are readable'], ['redact: false', 'secrets in tool results reach the model'], ['fetchGuard: false', 'identity headers are not stripped'], ['protectSelf: false', 'the guard and DSH profiles are writable by the session'], ['blockPrivateFetch: false', 'web_fetch can reach loopback and private network addresses']].filter(([needle]) => row.text.includes(needle ?? ''))
 	// layers: only a list that leaves one of the three out weakens the guard (an explicit full list is fine).
 	const layers = /^\s*layers:\s*\[([^\]]*)\]/m.exec(row.text)?.[1]
 	if (layers !== undefined && !['pre', 'guard', 'execute'].every((layer) => new RegExp(`\\b${layer}\\b`).test(layers))) weak.push(['layers:', 'not all three layers are mounted'])
@@ -109,7 +109,7 @@ if (!argv.includes('--no-canary')) {
 	else {
 		const path = mounted.name.startsWith('file:') ? fileURLToPath(mounted.name) : mounted.name
 		// The row's own settings go to the canary, so what it proves is what this profile runs.
-		const settings = { protectWrite: configList(mounted.text, 'protectWrite'), noEscalation: configFlag(mounted.text, 'noEscalation') }
+		const settings = { protectWrite: configList(mounted.text, 'protectWrite'), noEscalation: configFlag(mounted.text, 'noEscalation'), blockPrivateFetch: configFlag(mounted.text, 'blockPrivateFetch') !== false }
 		const result: CanaryResult = existsSync(path) ? await runCanary(dsh, path, settings) : { ok: false, detail: `the guard file is missing: ${path}` }
 		add('canary', !result.ok ? 'FAIL' : result.warn === true ? 'WARN' : 'PASS', result.detail)
 	}

@@ -55,3 +55,15 @@ test('canary: an empty explicit profile protectWrite list warns, while a populat
 	assert.match(both.detail, /profile protectWrite list is empty/)
 	assert.match(both.detail, /escalation not tested: no bash tool/)
 })
+
+test('canary: blockPrivateFetch passes on loopback web_fetch refusal, warns when web_fetch is absent, and fails when disarmed', async () => {
+	const ok = await run('ok', { noEscalation: true, blockPrivateFetch: true })
+	assert.deepEqual({ ok: ok.ok, warn: ok.warn }, { ok: true, warn: undefined }, ok.detail)
+	assert.match(ok.detail, /loopback web_fetch refused/)
+	const missingTool = await run('no-web-fetch', { noEscalation: true, blockPrivateFetch: true })
+	assert.deepEqual({ ok: missingTool.ok, warn: missingTool.warn }, { ok: true, warn: true }, missingTool.detail)
+	assert.match(missingTool.detail, /private fetch not tested: no web_fetch tool/)
+	const disarmed = await run('no-blockPrivateFetch', { noEscalation: true, blockPrivateFetch: true })
+	assert.equal(disarmed.ok, false, disarmed.detail)
+	assert.match(disarmed.detail, /blockPrivateFetch/)
+})

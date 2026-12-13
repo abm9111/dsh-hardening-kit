@@ -43,7 +43,7 @@ import { MARKER_PREFIX, type GitleaksRule } from './redact.ts'
 import { compileProtectWrite, matchesAny } from './protect-write.ts'
 import { Redactor } from './redactor.ts'
 import { isProtected, namedInCommand, protectedPaths } from './sandbox.ts'
-import { DEFAULT_LIMITS, fetchNeedsApproval, type FetchAsk, type UrlLimits } from './url.ts'
+import { DEFAULT_LIMITS, fetchNeedsApproval, refusePrivateFetch, type FetchAsk, type UrlLimits } from './url.ts'
 
 export { installNetfence, parseNetfence, resolveNetfence, type NetfenceConfig, type ResolvedNetfence, type SubprocessServiceLike, type SubprocessSpawnSpec } from './netfence.ts'
 
@@ -91,6 +91,8 @@ export interface GuardContext {
 export type Layer = 'pre' | 'guard' | 'execute'
 export interface GuardConfig extends UrlLimits {
 	readonly guardTraces: boolean
+	/** Refuse `web_fetch` calls targeting loopback, private, link-local, or internal addresses (default true). */
+	readonly blockPrivateFetch: boolean
 	readonly extraRoots: readonly string[]
 	readonly allow: readonly string[]
 	/** Home folder override, for tests. */
@@ -160,7 +162,7 @@ export interface GuardHooks {
 
 const FETCH_MODES: readonly FetchAsk[] = ['off', 'data', 'query', 'always']
 const LAYERS: readonly Layer[] = ['pre', 'guard', 'execute']
-const KEYS = new Set(['guardTraces', 'extraRoots', 'allow', 'home', 'fetchAsk', 'maxUrlChars', 'maxQueryChars', 'maxOpaqueRun', 'onFailure', 'layers', 'armTimeoutMs', 'heartbeatMs', 'statusDir', 'fetchGuard', 'blockedHosts', 'redact', 'redactTimeoutMs', 'protectSelf', 'protectWrite', 'noEscalation', 'downloadRoute', 'netfence'])
+const KEYS = new Set(['guardTraces', 'extraRoots', 'allow', 'home', 'fetchAsk', 'blockPrivateFetch', 'maxUrlChars', 'maxQueryChars', 'maxOpaqueRun', 'onFailure', 'layers', 'armTimeoutMs', 'heartbeatMs', 'statusDir', 'fetchGuard', 'blockedHosts', 'redact', 'redactTimeoutMs', 'protectSelf', 'protectWrite', 'noEscalation', 'downloadRoute', 'netfence'])
 
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -187,6 +189,8 @@ export function parseConfig(raw: unknown): GuardConfig {
 	for (const field of Object.keys(record)) if (record[field] === null) throw new Error(`dsh-hardening-kit: config key "${field}" has no value`)
 	const fetchAsk = record['fetchAsk'] ?? DEFAULT_LIMITS.fetchAsk
 	if (typeof fetchAsk !== 'string' || !(FETCH_MODES as readonly string[]).includes(fetchAsk)) throw new Error(`dsh-hardening-kit: fetchAsk must be one of ${FETCH_MODES.join(', ')}`)
+	const blockPrivateFetch = record['blockPrivateFetch'] ?? true
+	if (typeof blockPrivateFetch !== 'boolean') throw new Error('dsh-hardening-kit: blockPrivateFetch must be true or false')
 	const guardTraces = record['guardTraces'] ?? true
 	if (typeof guardTraces !== 'boolean') throw new Error('dsh-hardening-kit: guardTraces must be true or false')
 	const home = record['home'] ?? homedir()
@@ -207,6 +211,7 @@ export function parseConfig(raw: unknown): GuardConfig {
 	if (typeof noEscalation !== 'boolean') throw new Error('dsh-hardening-kit: noEscalation must be true or false')
 	return {
 		fetchAsk: fetchAsk as FetchAsk,
+		blockPrivateFetch,
 		maxUrlChars: positiveInt(record['maxUrlChars'], 'maxUrlChars', DEFAULT_LIMITS.maxUrlChars),
 		maxQueryChars: positiveInt(record['maxQueryChars'], 'maxQueryChars', DEFAULT_LIMITS.maxQueryChars),
 		maxOpaqueRun: positiveInt(record['maxOpaqueRun'], 'maxOpaqueRun', DEFAULT_LIMITS.maxOpaqueRun),
@@ -257,8 +262,8 @@ function refusal(tool: string, what: string, why: string): string {
 	return `dsh-hardening-kit: "${tool}" refused: ${what} is ${why}. The model and its tools do not read credential stores, agent transcripts or values files; if the task needs a key, ask the user to supply it to the command's environment.`
 }
 
-/** Settings beyond the protect list that decide a call: compiled protectWrite patterns, and noEscalation. */
-export interface CallPolicy { readonly protectWrite?: readonly RegExp[]; readonly noEscalation?: boolean; readonly downloadRoute?: DownloadRoute | undefined }
+/** Settings beyond the protect list that decide a call: compiled protectWrite patterns, noEscalation, downloadRoute, and blockPrivateFetch. */
+export interface CallPolicy { readonly protectWrite?: readonly RegExp[]; readonly noEscalation?: boolean; readonly downloadRoute?: DownloadRoute | undefined; readonly blockPrivateFetch?: boolean }
 
 /**
  * Why a tool call is refused, or `undefined` when this guard has no objection.
@@ -348,6 +353,13 @@ export function checkCall(tool: string, rawArgs: unknown, cwds: readonly string[
 		const why = path === undefined ? undefined : (adrift(path) ?? refuseFile(path, cwds, rules))
 		return path !== undefined && why !== undefined ? refusal(tool, path, why) : undefined
 	}
+	if (tool === 'web_fetch' && policy.blockPrivateFetch !== false) {
+		const url = text(args, 'url')
+		if (url !== undefined) {
+			const why = refusePrivateFetch(url)
+			if (why !== undefined) return `dsh-hardening-kit: "web_fetch" refused: ${url} targets a private or local address (${why}). Only public HTTP(S) URLs are allowed.`
+		}
+	}
 	const fields = COMMAND_FIELDS[tool]
 	if (fields !== undefined) {
 		// A command runs in its `workdir` when it names one: its relative words resolve there as well as in the session's folders.
@@ -407,7 +419,7 @@ export function sandboxMode(value: string | undefined): SandboxMode {
 export function apply(ctx: GuardContext, raw?: unknown, hooks: GuardHooks = {}): void {
 	const config = parseConfig(raw)
 	// Compiled before anything is mounted, like parseConfig: a bad pattern or missing runner throws, so DSH reports the row as not activated.
-	const policy: CallPolicy = { protectWrite: compileProtectWrite(config.protectWrite, config.home), noEscalation: config.noEscalation, downloadRoute: config.downloadRoute }
+	const policy: CallPolicy = { protectWrite: compileProtectWrite(config.protectWrite, config.home), noEscalation: config.noEscalation, downloadRoute: config.downloadRoute, blockPrivateFetch: config.blockPrivateFetch }
 	const resolvedNetfence: ResolvedNetfence | undefined = config.netfence === undefined ? undefined : resolveNetfence(config.netfence)
 	const rules = buildRules({ home: config.home, guardTraces: config.guardTraces, extraRoots: config.extraRoots, allow: config.allow })
 	// The status folder too: harden-check trusts status.json, so a session must not be able to forge it (Grok review, v0.1.0).
