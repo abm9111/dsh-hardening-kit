@@ -453,7 +453,7 @@ const shellQuote = (word: string): string => `'${word.replace(/'/g, "'\\''")}'`
 const STDIN_SHELLS = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh', 'fish'])
 const STDIN_PATHS = new Set(['-', '/dev/stdin', '/dev/fd/0', '/proc/self/fd/0', '/proc/thread-self/fd/0'])
 
-function isStdinPath(word: string | undefined): boolean {
+export function isStdinPath(word: string | undefined): boolean {
 	if (word === undefined) return false
 	if (word === '-') return true
 	const normalized = posix.normalize(stripFirmlink(stripOpenPrefixes(word.replace(/\/+/g, '/')))).replace(/\/+$/, '')
@@ -568,7 +568,9 @@ function readCommand(text: string, state: ReadState, depth: number): string | un
 		// A `( ... )` that closed just before is recorded now, so the redirections written after it (`(a; b) > f`) belong to it.
 		if (sink !== undefined && closed !== undefined) {
 			spend(state, closed.end - closed.start)
-			sink.out.push({ argv: [GROUP], via: [], prefix: [], redirects: words.length === 0 ? redirects : [], piped: false, grouped: false, procSubst: false, depth, inside: [], holds: sink.out.slice(closed.start, closed.end), stdin: [], readsScript: false, legacyPsEnv: false, groupPiped: closed.piped })
+			const groupCmd: MutableCommand = { argv: [GROUP], via: [], prefix: [], redirects: words.length === 0 ? redirects : [], piped: false, grouped: false, procSubst: false, depth, inside: [], holds: sink.out.slice(closed.start, closed.end), stdin: [], readsScript: false, legacyPsEnv: false, groupPiped: closed.piped }
+			sink.out.push(groupCmd)
+			if (words.length === 0) for (const doc of opened) doc.cmd = groupCmd
 			closed = undefined
 		}
 		const segment = words
@@ -1284,10 +1286,13 @@ function readSegment(words: readonly string[], state: ReadState, depth: number, 
 			if (readsScript) for (const redirect of shape.redirects) if (redirect.op === '<<<') readHeld(redirect.target)
 		} else if (closedGroups.length > 0) {
 			// `done`, `fi`, `}` and `esac` end a group: it is one command that holds what was inside, and takes the redirections written after it.
+			let lastGroup: MutableCommand | undefined
 			for (const closedGroup of closedGroups) {
 				spend(state, state.sink.out.length - closedGroup.start)
-				state.sink.out.push({ argv: [GROUP], via: [], prefix: [], redirects: shape.redirects, piped: false, grouped: false, procSubst: false, depth, inside: [], holds: state.sink.out.slice(closedGroup.start), stdin: [], readsScript: false, legacyPsEnv: false, groupPiped: closedGroup.piped })
+				lastGroup = { argv: [GROUP], via: [], prefix: [], redirects: shape.redirects, piped: false, grouped: false, procSubst: false, depth, inside: [], holds: state.sink.out.slice(closedGroup.start), stdin: [], readsScript: false, legacyPsEnv: false, groupPiped: closedGroup.piped }
+				state.sink.out.push(lastGroup)
 			}
+			if (lastGroup !== undefined) for (const doc of shape.docs) doc.cmd = lastGroup
 		}
 		return undefined
 	}

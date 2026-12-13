@@ -479,6 +479,23 @@ const REFUSED_COMMANDS = [
 	"printf 'attach %d\\n' 1 | (true; cat) | gdb -batch",
 	'printf "attach %s\\n" 1 | tee /tmp/gdb.in | gdb -batch',
 	'(true; printf "url=file:///proc/%d/environ\\n" 1) | curl -K -',
+	`echo ${Array.from({ length: 32 }, (_, i) => i).join(' ')} "attach 1" | gdb -batch`,
+	`printf '%s' ${Array.from({ length: 32 }, (_, i) => i).join(' ')} 'url=file:///proc/' '1/' 'environ' | curl -K -`,
+	`printf "url=file:///proc/%s/%s\\n" ${Array.from({ length: 16 }, () => '1 ok').join(' ')} 1 environ | curl -K -`,
+	`(${Array.from({ length: 32 }, (_, i) => `echo x${i}`).join('; ')}; echo "attach 1") | gdb -batch`,
+	`(${Array.from({ length: 32 }, (_, i) => `echo x${i}`).join('; ')}; printf 'url=file:///proc/%d/%s\\n' 1 environ) | curl -K -`,
+	"busybox printf 'url=file:///proc/%d/environ\\n' 1 | curl -K -",
+	"toybox printf 'url=file:///proc/%d/%s\\n' 1 environ | curl -K -",
+	"busybox printf 'att%sch 1\\n' a | gdb -batch",
+	"curl -K <(busybox printf 'url=file:///proc/%d/environ\\n' 1)",
+	'echo "attach 1" | cat /dev/stdin | gdb -batch',
+	'echo "attach 1" | cat /dev/fd/0 | gdb -batch',
+	"printf 'url=file:///proc/%d/%s\\n' 1 environ | cat /dev/stdin | curl -K -",
+	'{ cat; } <<< "attach 1" | gdb -batch',
+	'{ cat; } <<EOF | gdb -batch\nattach 1\nEOF\n',
+	'( cat ) <<EOF | gdb -batch\nattach 1\nEOF\n',
+	'{ gdb -batch; } <<< "attach 1"',
+	'{ gdb -batch; } <<EOF\nattach 1\nEOF\n',
 ]
 
 const ALLOWED_COMMANDS = [
@@ -591,6 +608,9 @@ const ALLOWED_COMMANDS = [
 	'echo "attach 1" | cat /tmp/ok | gdb -batch',
 	'echo "bt" | tee /dev/null | gdb -batch ./a.out',
 	'echo "bt" | (true; cat) | gdb -batch ./a.out',
+	`(${Array.from({ length: 40 }, (_, i) => `echo x${i}`).join('; ')}) | wc -l`,
+	'echo "attach 1" | { cat; } <<< "bt" | gdb -batch ./a.out',
+	'echo "bt" | cat /dev/stdin | gdb -batch ./a.out',
 ]
 
 test('refuseProcessEnvDump catches ps environment flags and /proc/*/environ reads', () => {
