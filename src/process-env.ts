@@ -1,5 +1,5 @@
 import { posix } from 'node:path'
-import { collapseStringConcat, expandHome, fold, readCommands, resolveCandidates, stripFirmlink, stripOpenPrefixes, UNKNOWN, type GuardRules, type SimpleCommand } from './paths.ts'
+import { collapseStringConcat, expandHome, fold, GROUP, readCommands, resolveCandidates, stripFirmlink, stripOpenPrefixes, UNKNOWN, type GuardRules, type SimpleCommand } from './paths.ts'
 
 const PS_VALUE_SHORT = new Set(['p', 'o', 'O', 'u', 'U', 'G', 'g', 't', 's', 'k'])
 const PS_VALUE_LONG = new Set([
@@ -22,10 +22,13 @@ const PS_BSD_VALUE = new Set(['p', 'o', 'O', 'U', 'G', 't', 'k'])
 const MULTI_CALL_BINS = new Set(['busybox', 'toybox'])
 const SCRIPT_INTERPRETER_RE = /^(?:python(?:\d+(?:\.\d+)*)?|node|bun|deno|ruby|perl|php|swift|lua(?:\d+(?:\.\d+)*)?|luajit|gawk|mawk|nawk|awk)$/
 const PROC_ENVIRON_LEAF_RE = /(?:^|[/"'`\s$])(?:environ|fd|map_files|mem)(?:$|[/"'`\s;)}])/i
-const INLINE_PROC_ENVIRON_RE = /\/proc\/[^"'`;\\\r\n]{1,80}\/(?:environ|fd|map_files|mem)(?:\b|\/)/i
-const INLINE_PROC_LITERAL_RE = /(?:["'`]|\[\[)\/proc(?:\/(?:["'`]|\]\]|\d|self\b|thread-self\b|\$|\{|%)|["'`]|\]\])/i
-const INLINE_ENVIRON_LITERAL_RE = /(?:["'`]|\[\[)\/?(?:environ|fd|map_files|mem)(?:\/[^"'`\]]*)?(?:["'`]|\]\])/i
-const LEGACY_PS_ENV_RE = /(?:^|[\s;|&(])(?:COMMAND_MODE\s*=\s*['"]?legacy['"]?|PS_PERSONALITY\s*=\s*['"]?bsd['"]?)(?=[\s;|&)]|$)/i
+const INLINE_PROC_ENVIRON_RE = /\/proc\/[^"'`;\\\r\n]{1,512}\/(?:environ|fd|map_files|mem)(?:\b|\/)/i
+const INLINE_PROC_LITERAL_RE =
+	/(?:["'`]|\[\[)\/proc(?:\/(?:(?:(?:\d+|self|thread-self)(?:\/task(?:\/(?:\d+|self|thread-self))?)?\/?)?(?:["'`]|\]\])|[^"'`\]]{0,128}[$%{]))|(?:["'`]|\[\[)\/proc(?:["'`]|\]\])/i
+const INLINE_ENVIRON_LITERAL_RE =
+	/(?:["'`]|\[\[)\/?(?:[A-Za-z0-9_.${}%-]{1,32}\/){0,4}(?:environ|fd|map_files|mem)(?:\/[^"'`\]]{0,64})?(?:["'`]|\]\])/i
+const LEGACY_STANDALONE_ASSIGN_RE =
+	/(?:^|[;|&(\n])\s*(?:COMMAND_MODE=['"]?legacy['"]?|PS_PERSONALITY=['"]?bsd['"]?)(?=\s*(?:[;|&)\n]|$))/i
 
 function normalizeProcPath(raw: string): string {
 	const cleaned = stripFirmlink(stripOpenPrefixes(raw.replace(/\/+/g, '/')))
@@ -34,7 +37,75 @@ function normalizeProcPath(raw: string): string {
 }
 
 function isProcPidSegment(seg: string): boolean {
-	return /^(?:\d+|self|thread-self)$/.test(seg) || seg.includes('*') || seg.includes('?') || seg.includes('[') || seg.includes(UNKNOWN)
+	return (
+		/^(?:\d+|self|thread-self)$/.test(seg) ||
+		seg.includes('*') ||
+		seg.includes('?') ||
+		seg.includes('[') ||
+		(seg.includes('{') && seg.includes('..') && seg.includes('}')) ||
+		seg.includes(UNKNOWN)
+	)
+}
+
+function isOpaqueProcPath(normalized: string): boolean {
+	if (isSensitiveProcPath(normalized) || isProcSearchRoot(normalized)) return true
+	const parts = normalized.split('/')
+	if (parts[0] !== '' || parts[1] !== 'proc') return false
+	for (let i = 2; i < parts.length - 1; i += 1) {
+		if (!isProcPidSegment(parts[i] ?? '')) continue
+		if (parts.slice(i + 1).some((seg) => seg.includes(UNKNOWN))) return true
+	}
+	return false
+}
+
+const XARGS_VALUE_FLAGS = new Set([
+	'-n',
+	'-P',
+	'-L',
+	'-d',
+	'-s',
+	'-E',
+	'-e',
+	'-a',
+	'-R',
+	'-S',
+	'--max-args',
+	'--max-procs',
+	'--max-lines',
+	'--delimiter',
+	'--max-chars',
+	'--eof',
+	'--arg-file',
+])
+
+function extractXargsPlaceholders(prefix: readonly string[]): string[] {
+	const out = new Set<string>()
+	let inXargs = false
+	for (let i = 0; i < prefix.length; i += 1) {
+		const arg = prefix[i] ?? ''
+		if (!inXargs) {
+			if (fold(posix.basename(arg)) === 'xargs') inXargs = true
+			continue
+		}
+		if (arg === '--' || !arg.startsWith('-')) break
+		if (arg === '-I' || arg === '-J') {
+			const next = prefix[i + 1]
+			if (next !== undefined && next !== '') {
+				out.add(next)
+				i += 1
+			}
+		} else if ((arg.startsWith('-I') || arg.startsWith('-J') || arg.startsWith('-i')) && arg.length > 2) {
+			out.add(arg.slice(2))
+		} else if (arg === '-i' || arg === '--replace') {
+			out.add('{}')
+		} else if (arg.startsWith('--replace=')) {
+			const val = arg.slice('--replace='.length)
+			out.add(val !== '' ? val : '{}')
+		} else if (XARGS_VALUE_FLAGS.has(arg)) {
+			i += 1
+		}
+	}
+	return [...out]
 }
 
 function isSensitiveProcPath(normalized: string): boolean {
@@ -75,21 +146,65 @@ function isProcSearchRoot(normalized: string): boolean {
 	return checkProcRootFrom(parts, 2, 0)
 }
 
+function findInnerBrace(item: string): { start: number; end: number } | undefined {
+	let open = -1
+	for (let i = 0; i < item.length; i += 1) {
+		const ch = item[i]
+		if (ch === '{') {
+			open = i
+		} else if (ch === '}' && open >= 0) {
+			const comma = item.indexOf(',', open + 1)
+			if (comma > open && comma < i) return { start: open, end: i }
+			open = -1
+		}
+	}
+	return undefined
+}
+
+function expandBraceSegment(raw: string): readonly string[] {
+	if (!raw.includes('{') || !raw.includes(',')) return [raw]
+	let variants = [raw]
+	for (let pass = 0; pass < 4; pass += 1) {
+		const next: string[] = []
+		let expanded = false
+		for (const item of variants) {
+			const span = findInnerBrace(item)
+			if (span === undefined) {
+				next.push(item)
+				continue
+			}
+			expanded = true
+			const prefix = item.slice(0, span.start)
+			const suffix = item.slice(span.end + 1)
+			for (const alt of item.slice(span.start + 1, span.end).split(',')) {
+				next.push(`${prefix}${alt}${suffix}`)
+				if (next.length >= 32) break
+			}
+			if (next.length >= 32) break
+		}
+		variants = next.slice(0, 32)
+		if (!expanded || variants.length >= 32) break
+	}
+	return variants
+}
+
 function resolveProcTokens(raw: string, cwds: readonly string[], rules: GuardRules): string[] {
 	const bases = cwds.length > 0 ? cwds : [rules.home]
-	const expanded = expandHome(raw, rules.home)
-	const rawCandidates = [expanded]
-	if (/^~[^/\s]+\//.test(raw)) {
-		const rest = raw.replace(/^~[^/\s]+\//, '')
-		rawCandidates.push(posix.resolve('/root', rest), posix.resolve('/home/user', rest))
-	}
 	const out: string[] = []
-	for (const candidate of rawCandidates) {
-		if (candidate.startsWith('/')) {
-			out.push(normalizeProcPath(candidate))
-		} else {
-			for (const cwd of bases) {
-				out.push(normalizeProcPath(posix.resolve(cwd, candidate)))
+	for (const branch of expandBraceSegment(raw)) {
+		const expanded = expandHome(branch, rules.home)
+		const rawCandidates = [expanded]
+		if (/^~[^/\s]+\//.test(branch)) {
+			const rest = branch.replace(/^~[^/\s]+\//, '')
+			rawCandidates.push(posix.resolve('/root', rest), posix.resolve('/home/user', rest))
+		}
+		for (const candidate of rawCandidates) {
+			if (candidate.startsWith('/')) {
+				out.push(normalizeProcPath(candidate))
+			} else {
+				for (const cwd of bases) {
+					out.push(normalizeProcPath(posix.resolve(cwd, candidate)))
+				}
 			}
 		}
 	}
@@ -138,6 +253,25 @@ const PYTHON_VALUE_FLAGS = new Set(['-W', '-X', '-Q', '--check-hash-based-pycs']
 const PHP_VALUE_FLAGS = new Set(['-c', '-d', '-z'])
 const NODE_VALUE_FLAGS = new Set(['-r', '--require', '--import', '-C', '--conditions', '--loader', '--env-file', '--input-type'])
 const DENO_VALUE_FLAGS = new Set(['--ext', '--import-map', '--config', '-c'])
+const DENO_GLOBAL_VALUE_FLAGS = new Set(['-L', '--log-level', '-c', '--config', '--import-map', '--env-file', '--v8-flags', '--cert'])
+const SWIFT_VALUE_FLAGS = new Set([
+	'-framework',
+	'-I',
+	'-F',
+	'-L',
+	'-l',
+	'-sdk',
+	'-target',
+	'-Xcc',
+	'-Xlinker',
+	'-Xfrontend',
+	'-D',
+	'-module-name',
+	'-resource-dir',
+	'-swift-version',
+	'-import-objc-header',
+	'-plugin-path',
+])
 const RUBY_VALUE_FLAGS = new Set(['-I', '-r', '-C', '-E', '-F', '-K'])
 const PERL_VALUE_FLAGS = new Set(['-I', '-M', '-m', '-x'])
 const AWK_VALUE_FLAGS = new Set(['-F', '-v'])
@@ -206,8 +340,16 @@ function extractInterpreterInlineBodies(bin: string, argv: readonly string[]): r
 		return bodies
 	}
 	if (bin === 'deno') {
-		if (argv[1] !== 'eval') return bodies
-		for (let i = 2; i < argv.length; i += 1) {
+		let subIdx = 1
+		while (subIdx < argv.length) {
+			const arg = argv[subIdx] ?? ''
+			if (arg === '--') return bodies
+			if (DENO_GLOBAL_VALUE_FLAGS.has(arg)) { subIdx += 2; continue }
+			if (arg.startsWith('-')) { subIdx += 1; continue }
+			break
+		}
+		if (argv[subIdx] !== 'eval') return bodies
+		for (let i = subIdx + 1; i < argv.length; i += 1) {
 			const arg = argv[i] ?? ''
 			if (arg === '--') {
 				for (let j = i + 1; j < argv.length; j += 1) bodies.push(argv[j] ?? '')
@@ -231,6 +373,10 @@ function extractInterpreterInlineBodies(bin: string, argv: readonly string[]): r
 			if (arg === '-e') {
 				const body = argv[i + 1]
 				if (body !== undefined) { bodies.push(body); i += 1 }
+				continue
+			}
+			if (SWIFT_VALUE_FLAGS.has(arg)) {
+				i += 1
 			}
 		}
 		return bodies
@@ -278,7 +424,7 @@ function checkInterpreterProcEnviron(bin: string, cmd: SimpleCommand): string | 
 	const hereStrings = cmd.redirects.filter((redir) => redir.op === '<<<').map((redir) => redir.target)
 	const bodies = [...extractInterpreterInlineBodies(bin, cmd.argv), ...hereStrings, ...cmd.stdin]
 	for (const body of bodies) {
-		const collapsed = collapseStringConcat(body)
+		const collapsed = collapseStringConcat(body).replace(/(?:\/\.)+(?=\/)/g, '')
 		if (INLINE_PROC_ENVIRON_RE.test(collapsed) || (INLINE_PROC_LITERAL_RE.test(collapsed) && INLINE_ENVIRON_LITERAL_RE.test(collapsed))) {
 			return 'a read of /proc process environment data'
 		}
@@ -288,6 +434,7 @@ function checkInterpreterProcEnviron(bin: string, cmd: SimpleCommand): string | 
 
 const FIND_NON_PATH_TOKENS = new Set(['(', ')', '!', ',', ';', '+', '{}'])
 const FIND_TRAVERSAL_FLAGS = new Set(['-H', '-L', '-P', '-D', '-O'])
+const FIND_PATTERN_PRIMARIES = new Set(['-name', '-iname', '-path', '-ipath', '-wholename', '-iwholename', '-regex', '-iregex', '-lname', '-ilname'])
 
 function resolvesToProcSearchRoot(raw: string, cwds: readonly string[], rules: GuardRules): boolean {
 	if (raw === '' || raw.startsWith('-') || FIND_NON_PATH_TOKENS.has(raw)) return false
@@ -297,6 +444,7 @@ function resolvesToProcSearchRoot(raw: string, cwds: readonly string[], rules: G
 function checkFindProcEnviron(argv: readonly string[], cwds: readonly string[], rules: GuardRules): string | undefined {
 	let hasExplicitPrePath = false
 	let inPrePaths = true
+	let inExec = false
 	for (let i = 1; i < argv.length; i += 1) {
 		const arg = argv[i] ?? ''
 		if (inPrePaths) {
@@ -309,12 +457,36 @@ function checkFindProcEnviron(argv: readonly string[], cwds: readonly string[], 
 				continue
 			}
 			if (FIND_TRAVERSAL_FLAGS.has(arg)) continue
+			if (arg === '-f') {
+				const next = argv[i + 1]
+				if (next !== undefined) {
+					hasExplicitPrePath = true
+					if (resolvesToProcSearchRoot(next, cwds, rules)) return 'a read of /proc process environment data'
+					i += 1
+				}
+				continue
+			}
 			if (arg.startsWith('-') || FIND_NON_PATH_TOKENS.has(arg)) {
 				inPrePaths = false
+				if (arg === '-exec' || arg === '-execdir' || arg === '-ok' || arg === '-okdir') inExec = true
+				else if (FIND_PATTERN_PRIMARIES.has(arg)) i += 1
 			} else {
 				hasExplicitPrePath = true
 				if (resolvesToProcSearchRoot(arg, cwds, rules)) return 'a read of /proc process environment data'
 			}
+		} else if (inExec) {
+			if (arg === ';' || arg === '+') inExec = false
+		} else if (arg === '-exec' || arg === '-execdir' || arg === '-ok' || arg === '-okdir') {
+			inExec = true
+		} else if (arg === '-f') {
+			const next = argv[i + 1]
+			if (next !== undefined) {
+				hasExplicitPrePath = true
+				if (resolvesToProcSearchRoot(next, cwds, rules)) return 'a read of /proc process environment data'
+				i += 1
+			}
+		} else if (FIND_PATTERN_PRIMARIES.has(arg)) {
+			i += 1
 		} else if ((arg.includes('/proc') || arg === '/proc') && resolvesToProcSearchRoot(arg, cwds, rules)) {
 			return 'a read of /proc process environment data'
 		}
@@ -328,7 +500,44 @@ function checkFindProcEnviron(argv: readonly string[], cwds: readonly string[], 
 const PROC_RECURSIVE_SEARCH_BINS = new Set(['rg', 'ag', 'ack'])
 const GREP_BINS = new Set(['grep', 'egrep', 'fgrep'])
 const GREP_VALUE_SHORT = new Set(['A', 'B', 'C', 'm', 'd', 'D'])
-const GREP_VALUE_LONG = new Set(['--max-count', '--directories', '--devices', '--after-context', '--before-context', '--context', '--label', '--binary-files', '--color', '--colour', '--glob', '--type', '--type-not', '--iglob', '--threads', '--encoding', '--sort', '--sortr'])
+const GREP_VALUE_LONG = new Set([
+	'--max-count',
+	'--directories',
+	'--devices',
+	'--after-context',
+	'--before-context',
+	'--context',
+	'--label',
+	'--binary-files',
+	'--color',
+	'--colour',
+	'--glob',
+	'--type',
+	'--type-not',
+	'--iglob',
+	'--threads',
+	'--encoding',
+	'--sort',
+	'--sortr',
+	'--include',
+	'--exclude',
+	'--exclude-from',
+	'--exclude-dir',
+	'--pre',
+	'--replace',
+	'--max-columns',
+	'--max-depth',
+	'--max-filesize',
+	'--path-separator',
+	'--context-separator',
+	'--field-context-separator',
+	'--field-match-separator',
+	'--ignore-file',
+	'--type-add',
+	'--type-clear',
+	'--colors',
+	'--engine',
+])
 
 function isRecursiveSearchCommand(bin: string, argv: readonly string[]): boolean {
 	if (PROC_RECURSIVE_SEARCH_BINS.has(bin)) return true
@@ -339,7 +548,7 @@ function isRecursiveSearchCommand(bin: string, argv: readonly string[]): boolean
 		if (arg === '--recursive' || arg === '--dereference-recursive' || arg === '--directories=recurse' || arg === '-drecurse' || /^-[^-]*[rR]/.test(arg)) {
 			return true
 		}
-		if (arg === '-d' && argv[i + 1] === 'recurse') return true
+		if ((arg === '-d' || arg === '--directories') && argv[i + 1] === 'recurse') return true
 	}
 	return false
 }
@@ -371,7 +580,7 @@ function checkRecursiveProcSearch(bin: string, argv: readonly string[], cwds: re
 					if (j + 1 === arg.length) i += 1
 					break
 				}
-				if (GREP_VALUE_SHORT.has(ch) || (bin !== 'grep' && bin !== 'egrep' && bin !== 'fgrep' && (ch === 'g' || ch === 't' || ch === 'T' || ch === 'j'))) {
+				if (GREP_VALUE_SHORT.has(ch) || (bin !== 'grep' && bin !== 'egrep' && bin !== 'fgrep' && (ch === 'g' || ch === 't' || ch === 'T' || ch === 'j' || ch === 'r' || ch === 'E' || ch === 'M' || ch === 'G'))) {
 					if (j + 1 === arg.length) i += 1
 					break
 				}
@@ -411,9 +620,11 @@ function checkProcessDumpCommand(bin: string, cmd: SimpleCommand): string | unde
 	if (GDB_BINS.has(bin)) {
 		const positionals: string[] = []
 		let afterDash = false
+		let hasArgsFlag = false
 		for (let i = 1; i < argv.length; i += 1) {
 			const arg = argv[i] ?? ''
 			if (!afterDash && arg === '--') { afterDash = true; continue }
+			if (!afterDash && arg === '--args') { hasArgsFlag = true; break }
 			if (!afterDash && (arg === '-p' || arg === '--pid' || (arg.startsWith('-p') && arg.length > 2) || arg.startsWith('--pid='))) {
 				return 'a debugger command attaching to a process or dumping memory'
 			}
@@ -431,7 +642,7 @@ function checkProcessDumpCommand(bin: string, cmd: SimpleCommand): string | unde
 			positionals.push(arg)
 		}
 		const second = positionals[1]
-		if (second !== undefined && (/^\d+$/.test(second) || second === UNKNOWN)) {
+		if (!hasArgsFlag && second !== undefined && (/^\d+$/.test(second) || second === UNKNOWN)) {
 			return 'a debugger command attaching to a process or dumping memory'
 		}
 		if (inlineStdin.some((body) => GDB_ATTACH_RE.test(body))) {
@@ -472,7 +683,7 @@ function checkProcessDumpCommand(bin: string, cmd: SimpleCommand): string | unde
 	return undefined
 }
 
-function commandMentionsProcSearchRoot(cmd: SimpleCommand, cwds: readonly string[], rules: GuardRules, visited = new Set<SimpleCommand>()): { proc: boolean; sensitiveLeaf: boolean } {
+function commandMentionsProcSearchRoot(cmd: SimpleCommand, cwds: readonly string[], rules: GuardRules, visited: Set<SimpleCommand>): { proc: boolean; sensitiveLeaf: boolean } {
 	if (visited.has(cmd)) return { proc: false, sensitiveLeaf: false }
 	visited.add(cmd)
 	let proc = false
@@ -523,7 +734,7 @@ function extractPrefixChdirs(prefix: readonly string[], activeCwds: readonly str
 	return dirs
 }
 
-function checkPsCommand(argv: readonly string[], legacyMode = false): string | undefined {
+function checkPsCommand(argv: readonly string[], legacyMode: boolean): string | undefined {
 	for (let i = 1; i < argv.length; i++) {
 		const arg = argv[i] ?? ''
 		if (arg === '--') break
@@ -575,20 +786,43 @@ function visitCommands(
 	rules: GuardRules,
 	visited: Set<SimpleCommand>,
 	legacyPsEnv: boolean,
-	inheritedPipeProc = false,
-	inheritedPipeLeaf = false,
+	standaloneLegacyPs: boolean,
+	inheritedPipeProc: boolean,
+	inheritedPipeLeaf: boolean,
+	inheritedXargsPlaceholders: readonly string[],
 ): string | undefined {
+	const unvisited = commands.filter((cmd) => !visited.has(cmd))
+	if (unvisited.length === 0) return undefined
+	const ownedHere = new Set<SimpleCommand>()
+	for (const cmd of unvisited) {
+		for (const child of cmd.inside) ownedHere.add(child)
+		if (cmd.argv[0] !== GROUP) {
+			for (const child of cmd.holds) ownedHere.add(child)
+		}
+	}
+	let envLegacyPs = legacyPsEnv
 	const activeCwds = [...(cwds.length > 0 ? cwds : [rules.home])]
 	const pipeByDepth = new Map<number, { proc: boolean; leaf: boolean }>()
-	for (const cmd of commands) {
-		if (visited.has(cmd)) continue
+	let groupPipeProc = false
+	let groupPipeLeaf = false
+	for (const cmd of unvisited) {
+		if (ownedHere.has(cmd) || visited.has(cmd)) continue
 		visited.add(cmd)
 		const prevDepth = pipeByDepth.get(cmd.depth) ?? { proc: false, leaf: false }
-		const pipedFromPrevProc = cmd.piped ? prevDepth.proc : inheritedPipeProc
-		const pipedFromPrevLeaf = cmd.piped ? prevDepth.leaf : inheritedPipeLeaf
+		if (cmd.grouped) {
+			groupPipeProc = prevDepth.proc || inheritedPipeProc
+			groupPipeLeaf = prevDepth.leaf || inheritedPipeLeaf
+		}
+		const pipedFromPrevProc = cmd.piped ? prevDepth.proc : (groupPipeProc || inheritedPipeProc)
+		const pipedFromPrevLeaf = cmd.piped ? prevDepth.leaf : (groupPipeLeaf || inheritedPipeLeaf)
 		const prefixChdirs = extractPrefixChdirs(cmd.prefix, activeCwds, rules)
 		const cmdCwds = prefixChdirs.length > 0 ? [...prefixChdirs, ...activeCwds] : activeCwds
-		const cmdMentions = commandMentionsProcSearchRoot(cmd, cmdCwds, rules)
+		const cmdMentions = commandMentionsProcSearchRoot(cmd, cmdCwds, rules, new Set<SimpleCommand>())
+		const prefixLegacy = cmd.prefix.some((w) => /^(?:command_mode=legacy|ps_personality=bsd)$/i.test(w))
+		const cmdLegacyPs = envLegacyPs || prefixLegacy
+		const placeholders = cmd.via.includes('xargs')
+			? [...new Set([...inheritedXargsPlaceholders, ...extractXargsPlaceholders(cmd.prefix)])]
+			: inheritedXargsPlaceholders
 		const first = cmd.argv[0]
 		if (first !== undefined) {
 			const rawBin = fold(posix.basename(first))
@@ -596,19 +830,28 @@ function visitCommands(
 			const effectiveArgv = unwrapMultiCall ? cmd.argv.slice(1) : cmd.argv
 			const effectiveBin = unwrapMultiCall ? fold(posix.basename(effectiveArgv[0] ?? '')) : rawBin
 			const effectiveCmd = unwrapMultiCall ? { ...cmd, argv: effectiveArgv } : cmd
-			if (cmd.via.includes('xargs') && (pipedFromPrevProc || cmdMentions.proc)) {
+			if (cmd.via.includes('xargs')) {
+				if (cmdCwds.some((cwd) => isProcSearchRoot(normalizeProcPath(cwd)))) {
+					return 'a read of /proc process environment data'
+				}
 				if (
-					pipedFromPrevLeaf ||
-					effectiveBin === 'find' ||
-					isRecursiveSearchCommand(effectiveBin, effectiveArgv) ||
-					effectiveArgv.slice(1).some((arg) => XARGS_SENSITIVE_LEAF_RE.test(arg) || PROC_ENVIRON_LEAF_RE.test(arg))
+					(pipedFromPrevProc || cmdMentions.proc) &&
+					(pipedFromPrevLeaf ||
+						effectiveBin === 'find' ||
+						isRecursiveSearchCommand(effectiveBin, effectiveArgv) ||
+						effectiveArgv.slice(1).some((arg) => XARGS_SENSITIVE_LEAF_RE.test(arg) || PROC_ENVIRON_LEAF_RE.test(arg)))
 				) {
 					return 'a read of /proc process environment data'
 				}
 			}
-			if (effectiveBin === 'ps') {
-				const prefixLegacy = cmd.prefix.some((w) => /^(?:command_mode=legacy|ps_personality=bsd)$/i.test(w))
-				const why = checkPsCommand(effectiveArgv, legacyPsEnv || prefixLegacy)
+			if (effectiveBin === 'export' || effectiveBin === 'declare' || effectiveBin === 'typeset') {
+				for (const arg of effectiveArgv.slice(1)) {
+					if (/^(?:command_mode=legacy|ps_personality=bsd)$/i.test(arg) || (standaloneLegacyPs && /^(?:command_mode|ps_personality)$/i.test(arg))) {
+						envLegacyPs = true
+					}
+				}
+			} else if (effectiveBin === 'ps') {
+				const why = checkPsCommand(effectiveArgv, cmdLegacyPs)
 				if (why !== undefined) return why
 			} else if (effectiveBin === 'find') {
 				const why = checkFindProcEnviron(effectiveArgv, cmdCwds, rules)
@@ -634,16 +877,24 @@ function visitCommands(
 				if (why !== undefined) return why
 			}
 		}
-		for (const word of cmd.argv) {
-			if (procCandidates(word).some((candidate) => isProcEnvironPath(candidate, cmdCwds, rules))) return 'a read of /proc process environment data'
+		for (const raw of [...cmd.argv, ...cmd.redirects.map((redir) => redir.target)]) {
+			if (procCandidates(raw).some((candidate) => isProcEnvironPath(candidate, cmdCwds, rules))) return 'a read of /proc process environment data'
+			for (const ph of placeholders) {
+				if (!raw.includes(ph)) continue
+				const sub = raw.replaceAll(ph, UNKNOWN)
+				if (procCandidates(sub).some((candidate) => resolveProcTokens(candidate, cmdCwds, rules).some(isOpaqueProcPath))) {
+					return 'a read of /proc process environment data'
+				}
+			}
 		}
-		for (const redir of cmd.redirects) {
-			if (procCandidates(redir.target).some((candidate) => isProcEnvironPath(candidate, cmdCwds, rules))) return 'a read of /proc process environment data'
-		}
-		const inside = visitCommands(cmd.inside, cmdCwds, rules, visited, legacyPsEnv, pipedFromPrevProc, pipedFromPrevLeaf)
+		const inside = visitCommands(cmd.inside, activeCwds, rules, visited, envLegacyPs, standaloneLegacyPs, pipedFromPrevProc, pipedFromPrevLeaf, placeholders)
 		if (inside !== undefined) return inside
-		const held = visitCommands(cmd.holds, cmdCwds, rules, visited, legacyPsEnv, pipedFromPrevProc, pipedFromPrevLeaf)
+		const held = visitCommands(cmd.holds, cmdCwds, rules, visited, cmdLegacyPs, standaloneLegacyPs, pipedFromPrevProc, pipedFromPrevLeaf, placeholders)
 		if (held !== undefined) return held
+		if (first === GROUP) {
+			groupPipeProc = false
+			groupPipeLeaf = false
+		}
 		pipeByDepth.set(cmd.depth, {
 			proc: cmdMentions.proc || (cmd.piped && prevDepth.proc),
 			leaf: cmdMentions.sensitiveLeaf || (cmd.piped && prevDepth.leaf),
@@ -659,5 +910,5 @@ function visitCommands(
 export function refuseProcessEnvDump(command: string, rules: GuardRules, cwds: readonly string[]): string | undefined {
 	const commands = readCommands(command, rules, cwds)
 	if (commands === undefined) return 'a command too complex or large to check for process-environment reads'
-	return visitCommands(commands, cwds, rules, new Set<SimpleCommand>(), LEGACY_PS_ENV_RE.test(command))
+	return visitCommands(commands, cwds, rules, new Set<SimpleCommand>(), false, LEGACY_STANDALONE_ASSIGN_RE.test(command), false, false, [])
 }

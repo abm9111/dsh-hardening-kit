@@ -1710,3 +1710,11 @@ test('extraRoots protects a single file from reads, command reads, and parent-fo
 	assert.equal(checkCall('bash', { command: 'echo ok' }, [work], extraRules), undefined)
 	assert.equal(checkCall('read', { file_path: 'src/a.ts' }, [work], extraRules), undefined)
 })
+
+test('paths: mixed IFS UNKNOWN preserves unset token and ${VAR%/} trims one trailing slash in linear time', () => {
+	assert.notEqual(refuseCommandPaths('IFS=":$UNSET"; cat $UNSET/.ssh/id_rsa', [work], rules), undefined)
+	assert.notEqual(refuseCommandPaths('D="$HOME/.secrets//"; cat "${D%/}api.env"', [work], rules), undefined)
+	const t0 = performance.now()
+	assert.equal(refuseCommandPaths(`D="${'/'.repeat(65_000)}a"; echo "\${D%/}"`, [work], rules), undefined)
+	assert.ok(performance.now() - t0 < 200, 'trailing-slash expansion took too long')
+})

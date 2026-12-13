@@ -477,34 +477,40 @@ function ifsPattern(state: ReadState): RegExp | undefined {
 	const ifs = state.vars.get('IFS')
 	if (ifs === undefined || ifs === UNSET || ifs === UNKNOWN) return /[ \t\n]+/
 	if (ifs === '') return undefined
-	const escaped = ifs.slice(0, 32).replace(/[-\\^[\]]/g, '\\$&')
+	const known = ifs.replaceAll(UNKNOWN, '')
+	if (known === '') return /[ \t\n]+/
+	const escaped = known.slice(0, 32).replace(/[-\\^[\]]/g, '\\$&')
 	return new RegExp(`[${escaped}]+`)
 }
 
 /**
- * What a shell's arguments carry: `code` when an option carried `c` (`-c`, `-lc`, `-ceo pipefail`), and the first word that is not an
- * option, past the words that `-o`, `-O` (or `+o`) and `--rcfile` take: the program text with `code`, the script file without it.
+ * What a shell's arguments carry: `code` when an option carried `c` (`-c`, `-lc`, `-ceo pipefail`), `stdinFlag` when `-s` was given,
+ * and the first word that is not an option, past the words that `-o`, `-O` (or `+o`) and `--rcfile` take: the program text with `code`,
+ * the script file without it.
  */
-export function shellWords(rest: readonly string[]): { readonly code: boolean; readonly operand: string | undefined } {
+export function shellWords(rest: readonly string[]): { readonly code: boolean; readonly operand: string | undefined; readonly stdinFlag: boolean } {
 	let code = false
+	let stdinFlag = false
 	let skip = 0
 	for (let i = 0; i < rest.length; i++) {
 		const word = rest[i] ?? ''
 		if (skip > 0 && !word.startsWith('-')) { skip--; continue }
-		if (word === '--') return { code, operand: rest[i + 1] }
+		if (word === '--') return { code, operand: rest[i + 1], stdinFlag }
 		if (word === '--rcfile' || word === '--init-file') { i++; continue }
 		if (word.startsWith('--')) continue
 		if (/^[-+][A-Za-z]+$/.test(word)) {
+			const minus = word.startsWith('-')
 			for (const letter of word.slice(1)) {
-				if (letter === 'c') code = true
+				if (minus && letter === 'c') code = true
+				else if (minus && letter === 's') stdinFlag = true
 				else if (letter === 'o' || letter === 'O') skip++
 			}
 			continue
 		}
 		if (word.startsWith('-') || word.startsWith('+')) continue
-		return { code, operand: word }
+		return { code, operand: word, stdinFlag }
 	}
-	return { code, operand: undefined }
+	return { code, operand: undefined, stdinFlag }
 }
 
 /** The program text of `bash -c '...'`, or `undefined` when no option carries `c` (or a script file comes first). */
@@ -714,7 +720,7 @@ function expand(text: string, at: number, state: ReadState, depth: number, frame
 		const trimSlash = /^([A-Za-z_][A-Za-z0-9_]*)%\/$/.exec(inner)
 		if (trimSlash?.[1] !== undefined) {
 			const val = lookup(trimSlash[1])
-			return [val === UNKNOWN ? UNKNOWN : val.replace(/\/+$/, ''), last]
+			return [val === UNKNOWN ? UNKNOWN : val.endsWith('/') ? val.slice(0, -1) : val, last]
 		}
 		// `${X:-default}` and friends: X when it is known, else the default when it is plain text.
 		const fallback = /^([A-Za-z_][A-Za-z0-9_]*)(:?)[-=]([^$`]*)$/.exec(inner)
@@ -871,7 +877,7 @@ function readAnsiCQuote(text: string, from: number, state: ReadState): [string, 
  * quoting: a `)` inside `'...'`, `"..."`, backquotes, after a backslash, in a comment or ending a `case` pattern does not close it
  * (counting raw brackets let `"$(printf ')'; cmd)"` hide `cmd`), and `$(...)` inside double quotes nests.
  */
-function closingParen(text: string, open: number, state: ReadState, nest = 0): number {
+function closingParen(text: string, open: number, state: ReadState, nest: number): number {
 	if (nest > 32) throw new TooLarge()
 	let level = 0
 	const cases: number[] = []
@@ -923,7 +929,7 @@ function closingQuote(text: string, from: number, state: ReadState, nest: number
 
 /** `(...)` opened at `open`, up to its closing bracket, read as a command: `$(...)`, `<(...)` and `>(...)`. */
 function parenSubstitution(text: string, open: number, state: ReadState, depth: number, frame: MutableCommand[]): [string, number] {
-	const end = closingParen(text, open, state)
+	const end = closingParen(text, open, state, 0)
 	return substitute(text.slice(open + 1, end), end, state, depth, frame)
 }
 
@@ -1177,7 +1183,7 @@ function readSegment(words: readonly string[], state: ReadState, depth: number, 
 		if (SHELLS.has(name) || name === 'eval' || name === 'watch') {
 			const rest = words.slice(at + 1)
 			const flag = rest.findIndex((word) => clusterHas(word, 'c'))
-			const plain = rest.filter((word, i, all) => !word.startsWith('-') && !/^-[nd]$/.test(all[i - 1] ?? ''))
+			const parsedShell = shellWords(rest)
 			// `eval` joins every word it is given, options of the command included; `watch` joins what follows its own options.
 			let script: string | undefined
 			if (name === 'eval') script = (rest[0] === '--' ? rest.slice(1) : rest).join(' ')
@@ -1193,7 +1199,11 @@ function readSegment(words: readonly string[], state: ReadState, depth: number, 
 				script = command.length === 0 ? undefined : command.length === 1 ? command[0] : command.map(shellQuote).join(' ')
 			} else script = shellScript(rest) ?? (flag < 0 ? undefined : words.slice(at + flag + 2).find((word) => !word.startsWith('-')))
 			// A shell with no `-c` and no script file reads its program from standard input (`bash`, `bash -s`, `bash -`, `bash /dev/stdin`).
-			readsScript = STDIN_SHELLS.has(name) && flag < 0 && (plain.length === 0 || isStdinPath(plain[0]) || rest.includes('-s'))
+			readsScript =
+				STDIN_SHELLS.has(name) &&
+				!parsedShell.code &&
+				flag < 0 &&
+				(parsedShell.stdinFlag || parsedShell.operand === undefined || isStdinPath(parsedShell.operand))
 			if (script !== undefined) {
 				const why = readHeld(script)
 				if (why !== undefined) return why
@@ -1233,7 +1243,7 @@ function readSegment(words: readonly string[], state: ReadState, depth: number, 
 		const argv = words.slice(at + (closedAt !== undefined && words[at] === 'esac' ? 1 : 0))
 		if (argv.length > 0) {
 			const command: MutableCommand = {
-				argv, via, prefix: words.slice(first, at), redirects: shape.redirects, piped: shape.piped, grouped: shape.grouped || words[0] === '{', procSubst: shape.procSubst, depth,
+				argv, via, prefix: prefixEnd > 0 && prefixEnd < words.length ? [...words.slice(0, prefixEnd), ...words.slice(first, at)] : words.slice(first, at), redirects: shape.redirects, piped: shape.piped, grouped: shape.grouped || words[0] === '{', procSubst: shape.procSubst, depth,
 				inside: shape.inside, holds: held, stdin: [], readsScript,
 			}
 			state.sink.out.push(command)

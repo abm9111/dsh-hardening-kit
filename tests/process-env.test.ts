@@ -185,6 +185,40 @@ const REFUSED_COMMANDS = [
 	'gdb ./prog 1234',
 	"gdb -batch <<< 'attach 1'",
 	"lldb <<< 'process attach -p 1'",
+	'echo 1 | xargs -I{} cat /proc/{}/environ',
+	'printf environ | xargs -I{} cat /proc/1/{}',
+	'xargs -I{} cat /proc/{}/environ <<<1',
+	'echo environ | xargs -I{} sh -c "cat /proc/1/{}"',
+	'echo environ | (cd /proc/1; xargs cat)',
+	'echo 1 | xargs -IX cat /proc/X/environ',
+	'echo environ | xargs --replace=FOO cat /proc/1/FOO',
+	"printf '1/environ' | xargs -I{} cat /proc/{}",
+	"env -C /proc/1 bash -c 'cat environ'",
+	"sudo -D /proc/1 bash -c 'cat environ'",
+	"bash -c \"env -C /proc/1 sh -c 'cat environ'\"",
+	"echo /proc | bash -c 'xargs find -name environ'",
+	"echo /proc/1/environ | sh -c 'xargs cat'",
+	"bash -o errexit /dev/stdin <<< 'cat /proc/1/environ'",
+	"bash --rcfile /dev/null /dev/stdin <<'EOF'\ncat /proc/1/environ\nEOF",
+	'cat /proc/{1,2}/environ',
+	'cat /proc/1/{environ,status}',
+	'cat /proc/1/env{iron,}',
+	'cat /proc/{1..9}/environ',
+	'find /proc/{1,2} -name environ',
+	'rg API /proc/{1,self}',
+	'D="/proc/1//"; cat "${D%/}environ"',
+	'python3 -c \'open("/proc/1/" + "./"*45 + "environ").read()\'',
+	`python3 -c 'open("/proc/1/${'./'.repeat(45)}environ").read()'`,
+	'python3 -c \'import os; os.chdir("/proc"); print(open("1/environ").read())\'',
+	"swift -framework Cocoa -e 'try String(contentsOfFile: \"/proc/1/environ\")'",
+	"deno -q eval 'Deno.readTextFileSync(\"/proc/1/environ\")'",
+	'grep --directories recurse KEY /proc',
+	"cd /proc && grep --include '*.txt' -r API",
+	'cd /proc && rg --pre cat API',
+	'find -f /proc -name environ',
+	'export COMMAND_MODE=legacy && ps -e',
+	'COMMAND_MODE=legacy; export COMMAND_MODE; ps -e',
+	"env COMMAND_MODE=legacy bash -c 'ps -e'",
 ]
 
 const ALLOWED_COMMANDS = [
@@ -235,6 +269,21 @@ const ALLOWED_COMMANDS = [
 	"grep -rn '/proc' README.md",
 	'echo "see /proc docs" && ls src | xargs grep -r TODO',
 	"cd /proc && find /tmp -name '*.log'",
+	'echo ok | xargs -I{} cat src/{}.ts',
+	'echo ip_forward | xargs -I{} cat /proc/sys/net/{}',
+	'cd /proc/sys && echo ip_forward | xargs cat',
+	"bash -c 'cd /proc/1 && ls' && cat environ",
+	"find src -type f -exec grep -l '/proc' {} \\;",
+	"rg -r '$1' '/proc' src/",
+	'gdb --args ./prog 1234',
+	'echo COMMAND_MODE=legacy && ps -ef',
+	'git commit -m "fix COMMAND_MODE=legacy ps" && ps -ef',
+	'COMMAND_MODE=legacy echo hi && ps -ef',
+	'python3 -c \'open("/proc/1/status"); print("fd")\'',
+	'node -e \'fs.readFileSync("/proc/self/status"); console.log("mem")\'',
+	'cat /proc/{cpuinfo,meminfo}',
+	'cat /proc/1/{status,cmdline}',
+	'env -in xargs cat /proc/1/cmdline',
 ]
 
 test('refuseProcessEnvDump catches ps environment flags and /proc/*/environ reads', () => {
@@ -257,6 +306,7 @@ test('checkCall refuses ps -E / BSD ps e / /proc/*/environ across bash, terminal
 	for (const tail of ['cat /proc/1/environ', 'ps -Eww', 'cliclick c:1,2']) {
 		assert.notEqual(checkCall('bash', { command: `#${'A'.repeat(65_536)}\n${tail}` }, [work], rules), undefined, `64 KiB pad bypassed ${tail}`)
 	}
+	assert.notEqual(refuseProcessEnvDump(`echo ${'a'.repeat(70_000)}`, rules, [work]), undefined)
 	for (const cmd of ALLOWED_COMMANDS) {
 		assert.equal(checkCall('bash', { command: cmd }, [work], rules), undefined, `checkCall(bash) false positive: ${cmd}`)
 	}
@@ -281,6 +331,11 @@ test('refuseProcessEnvDump finishes in linear time on nested groups and wildcard
 	const tRedos0 = performance.now()
 	refuseProcessEnvDump(redos, rules, [work])
 	assert.ok(performance.now() - tRedos0 < 200, 'wildcard /proc segment took too long')
+
+	const braceRedos = `cat /proc/${'{'.concat(','.repeat(10_000))}/environ`
+	const tBrace0 = performance.now()
+	refuseProcessEnvDump(braceRedos, rules, [work])
+	assert.ok(performance.now() - tBrace0 < 200, 'unclosed brace /proc segment took too long')
 })
 
 test('checkCall refuses /proc/*/environ across file tools, grep, glob, and working_directory', () => {
@@ -300,6 +355,10 @@ test('checkCall refuses /proc/*/environ across file tools, grep, glob, and worki
 	for (const root of ['/proc/1', '/proc/self', '/proc']) {
 		assert.notEqual(checkCall('grep', { path: root, pattern: 'KEY' }, [work], rules), undefined, `grep root ${root}`)
 	}
+	for (const wd of ['/proc', '/proc/1', '/proc/self', '/proc/1/root']) {
+		assert.notEqual(checkCall('working_directory', { path: wd }, [work], rules), undefined, `working_directory ${wd}`)
+	}
+	assert.equal(checkCall('working_directory', { path: '/proc/sys/net' }, [work], rules), undefined)
 	assert.notEqual(checkCall('glob', { path: '/proc/1', pattern: '*' }, [work], rules), undefined)
 	assert.notEqual(checkCall('glob', { pattern: '/proc/*/environ' }, [work], rules), undefined)
 	assert.notEqual(checkCall('read', { file_path: '/proc/1/fd/3' }, [work], rules), undefined)

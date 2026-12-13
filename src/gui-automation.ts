@@ -89,6 +89,25 @@ function checkOsascript(cmd: SimpleCommand): string | undefined {
 const PYTHON_VALUE_FLAGS = new Set(['-W', '-X', '-Q', '--check-hash-based-pycs'])
 const NODE_VALUE_FLAGS = new Set(['-r', '--require', '--import', '-C', '--conditions', '--loader', '--env-file', '--input-type'])
 const DENO_VALUE_FLAGS = new Set(['--ext', '--import-map', '--config', '-c'])
+const DENO_GLOBAL_VALUE_FLAGS = new Set(['-L', '--log-level', '-c', '--config', '--import-map', '--env-file', '--v8-flags', '--cert'])
+const SWIFT_VALUE_FLAGS = new Set([
+	'-framework',
+	'-I',
+	'-F',
+	'-L',
+	'-l',
+	'-sdk',
+	'-target',
+	'-Xcc',
+	'-Xlinker',
+	'-Xfrontend',
+	'-D',
+	'-module-name',
+	'-resource-dir',
+	'-swift-version',
+	'-import-objc-header',
+	'-plugin-path',
+])
 const RUBY_VALUE_FLAGS = new Set(['-I', '-r', '-C', '-E', '-F', '-K'])
 const PERL_VALUE_FLAGS = new Set(['-I', '-M', '-m', '-x'])
 
@@ -153,8 +172,16 @@ function extractInterpreterInlineBodies(bin: string, argv: readonly string[]): r
 		return bodies
 	}
 	if (bin === 'deno') {
-		if (argv[1] !== 'eval') return bodies
-		for (let i = 2; i < argv.length; i += 1) {
+		let subIdx = 1
+		while (subIdx < argv.length) {
+			const arg = argv[subIdx] ?? ''
+			if (arg === '--') return bodies
+			if (DENO_GLOBAL_VALUE_FLAGS.has(arg)) { subIdx += 2; continue }
+			if (arg.startsWith('-')) { subIdx += 1; continue }
+			break
+		}
+		if (argv[subIdx] !== 'eval') return bodies
+		for (let i = subIdx + 1; i < argv.length; i += 1) {
 			const arg = argv[i] ?? ''
 			if (arg === '--') {
 				for (let j = i + 1; j < argv.length; j += 1) bodies.push(argv[j] ?? '')
@@ -177,6 +204,10 @@ function extractInterpreterInlineBodies(bin: string, argv: readonly string[]): r
 		if (arg === '-e') {
 			const body = argv[i + 1]
 			if (body !== undefined) { bodies.push(body); i += 1 }
+			continue
+		}
+		if (SWIFT_VALUE_FLAGS.has(arg)) {
+			i += 1
 		}
 	}
 	return bodies

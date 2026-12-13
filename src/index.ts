@@ -360,7 +360,7 @@ export function checkCall(tool: string, rawArgs: unknown, cwds: readonly string[
 	}
 	if (tool === 'working_directory') {
 		const path = text(args, 'path') ?? text(args, 'directory')
-		const why = path === undefined ? undefined : (adrift(path) ?? refuseFile(path, cwds, rules) ?? refuseProcEnvironFile(path, cwds, rules))
+		const why = path === undefined ? undefined : (adrift(path) ?? refuseFile(path, cwds, rules) ?? refuseProcEnvironSearchRoot(path, cwds, rules))
 		return path !== undefined && why !== undefined ? refusal(tool, path, why) : undefined
 	}
 	if (tool === 'web_fetch' && policy.blockPrivateFetch !== false) {

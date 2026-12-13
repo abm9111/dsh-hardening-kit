@@ -86,6 +86,11 @@ const REFUSED_COMMANDS = [
 	"perl -ne 'CGEventPost(0, e)'",
 	"ruby -I /tmp -e 'CGEventPost(0, e)'",
 	"ruby -we 'CGEventPost(0, e)'",
+	"bash -o errexit <<< 'cliclick c:1,2'",
+	"bash -ls arg1 <<< 'cliclick c:1,2'",
+	"swift -framework Cocoa -e 'CGEventCreateKeyboardEvent(nil, 36, true)'",
+	"swift -I /tmp -e 'CGEventCreateKeyboardEvent(nil, 36, true)'",
+	"deno -q eval 'import(\"@nut-tree/nut-js\")'",
 ]
 
 const ALLOWED_COMMANDS = [
@@ -138,4 +143,5 @@ test('refuseGuiAutomation finishes in linear time on deeply nested groups', () =
 	const t0 = performance.now()
 	assert.equal(refuseGuiAutomation(`${'('.repeat(30)}echo ok${')'.repeat(30)}`, rules, [work]), undefined)
 	assert.ok(performance.now() - t0 < 200, 'nested groups took too long')
+	assert.notEqual(refuseGuiAutomation(`echo ${'a'.repeat(70_000)}`, rules, [work]), undefined)
 })
