@@ -239,15 +239,16 @@ interface OuterBraceSpan {
 }
 
 interface AnalyzedBraceSpan extends OuterBraceSpan {
-	readonly hasZeroDepth: boolean
 	readonly hasProc: boolean
-	readonly upDepths: readonly number[]
+	readonly depths: readonly number[]
 	readonly extraAlts: readonly string[]
 }
 
 interface DotMaskFrame {
 	union: number
 	cur: number
+	curHasNormal: boolean
+	anyNormal: boolean
 	hasComma: boolean
 	readonly openIdx: number
 }
@@ -303,19 +304,21 @@ function dotMaskCombine(a: number, b: number): number {
 	return out
 }
 
-function scanDotMask(expr: string): number {
-	if (!expr.includes(',') && isSequenceBrace(expr)) return 0
-	const stack: DotMaskFrame[] = [{ union: 0, cur: 1, hasComma: true, openIdx: -1 }]
+function scanDotMask(expr: string): { readonly mask: number; readonly hasNormal: boolean } {
+	if (!expr.includes(',') && isSequenceBrace(expr)) return { mask: 0, hasNormal: true }
+	const stack: DotMaskFrame[] = [{ union: 0, cur: 1, curHasNormal: false, anyNormal: false, hasComma: true, openIdx: -1 }]
 	for (let i = 0; i < expr.length; i += 1) {
 		const top = stack[stack.length - 1]
 		if (top === undefined) break
 		const ch = expr[i]
 		if (ch === '{') {
-			stack.push({ union: 0, cur: 1, hasComma: false, openIdx: i })
+			stack.push({ union: 0, cur: 1, curHasNormal: false, anyNormal: false, hasComma: false, openIdx: i })
 		} else if (ch === ',') {
 			top.hasComma = true
 			top.union |= top.cur
+			if (top.curHasNormal || top.cur === 0) top.anyNormal = true
 			top.cur = 1
+			top.curHasNormal = false
 		} else if (ch === '}') {
 			if (stack.length > 1) {
 				const popped = stack.pop()
@@ -323,27 +326,41 @@ function scanDotMask(expr: string): number {
 				if (popped !== undefined && parent !== undefined) {
 					if (popped.hasComma || isSequenceBrace(expr.slice(popped.openIdx + 1, i))) {
 						popped.union |= popped.cur
+						if (popped.curHasNormal || popped.cur === 0) popped.anyNormal = true
+						const dotOverflow =
+							((parent.cur & 4) !== 0 && (popped.union & 6) !== 0) || ((parent.cur & 2) !== 0 && (popped.union & 4) !== 0)
+						parent.curHasNormal = parent.curHasNormal || popped.anyNormal || dotOverflow
 						parent.cur = dotMaskCombine(parent.cur, popped.union)
 					} else {
 						parent.cur = 0
+						parent.curHasNormal = true
 					}
 				}
 			} else {
 				top.cur = 0
+				top.curHasNormal = true
 			}
 		} else if (ch === '.') {
+			if ((top.cur & 4) !== 0) top.curHasNormal = true
 			top.cur = (top.cur << 1) & 7
 		} else {
 			top.cur = 0
+			top.curHasNormal = true
 		}
 	}
 	while (stack.length > 1) {
 		stack.pop()
 		const parent = stack[stack.length - 1]
-		if (parent !== undefined) parent.cur = 0
+		if (parent !== undefined) {
+			parent.cur = 0
+			parent.curHasNormal = true
+		}
 	}
 	const root = stack[0]
-	return root !== undefined ? root.union | root.cur : 0
+	if (root === undefined) return { mask: 0, hasNormal: true }
+	root.union |= root.cur
+	if (root.curHasNormal || root.cur === 0) root.anyNormal = true
+	return { mask: root.union, hasNormal: root.anyNormal }
 }
 
 function hasSensitiveLeafSeg(pathStr: string): boolean {
@@ -388,43 +405,57 @@ function analyzeBraceSpan(item: string, span: OuterBraceSpan): AnalyzedBraceSpan
 			}
 		})
 	}
-	let hasZeroDepth = false
-	const upSet = new Set<number>()
+	const depthSet = new Set<number>()
 	const extraAlts: string[] = []
 	if (!span.hasSlash) {
-		const mask = scanDotMask(inner)
-		if ((mask & 3) !== 0) hasZeroDepth = true
-		if ((mask & 4) !== 0) upSet.add(1)
+		const { mask, hasNormal } = scanDotMask(inner)
+		if ((mask & 3) !== 0) depthSet.add(0)
+		if ((mask & 4) !== 0) depthSet.add(-1)
+		if (hasNormal) depthSet.add(1)
 	} else {
 		forEachTopLevelAlt(inner, (alt) => {
 			if (alt === '' || alt === '.') {
-				hasZeroDepth = true
+				depthSet.add(0)
 				return
 			}
 			if (alt === '..') {
-				upSet.add(1)
+				depthSet.add(-1)
 				return
 			}
 			if (!alt.includes('/')) {
 				if (alt.includes('{') && (alt.includes('.') || alt.includes(','))) {
-					const mask = scanDotMask(alt)
-					if ((mask & 3) !== 0) hasZeroDepth = true
-					if ((mask & 4) !== 0) upSet.add(1)
+					const { mask, hasNormal } = scanDotMask(alt)
+					if ((mask & 3) !== 0) depthSet.add(0)
+					if ((mask & 4) !== 0) depthSet.add(-1)
+					if (hasNormal || mask === 0) depthSet.add(1)
+				} else {
+					depthSet.add(1)
 				}
 				return
 			}
-			if (!alt.includes('.')) return
 			if (!alt.includes('{')) {
+				if (!alt.includes('.')) {
+					let segs = 0
+					for (const seg of alt.split('/')) {
+						if (seg !== '') segs += 1
+					}
+					depthSet.add(segs === 0 ? 0 : Math.min(16, segs))
+					return
+				}
 				const normAlt = posix.normalize(alt)
-				if (normAlt === '.') {
-					hasZeroDepth = true
-				} else if (normAlt === '..' || normAlt.startsWith('../')) {
+				if (normAlt === '.' || normAlt === '/') {
+					depthSet.add(0)
+				} else {
 					const segs = normAlt.split('/')
 					let ups = 0
-					while (ups < segs.length && segs[ups] === '..') ups += 1
-					if (ups === segs.length) {
-						upSet.add(Math.min(16, ups))
-					} else if (extraAlts.length < 4 && hasSensitiveLeafSeg(normAlt)) {
+					let downs = 0
+					for (const seg of segs) {
+						if (seg === '' || seg === '.') continue
+						if (seg === '..' && downs === 0) ups += 1
+						else downs += 1
+					}
+					depthSet.add(Math.max(-16, Math.min(16, downs - ups)))
+					if (ups > 0 && downs > 0 && extraAlts.length < 4 && hasSensitiveLeafSeg(normAlt)) {
 						extraAlts.push(normAlt)
 					}
 				}
@@ -434,15 +465,24 @@ function analyzeBraceSpan(item: string, span: OuterBraceSpan): AnalyzedBraceSpan
 					if (tok === '..') count += 1
 				}
 				if (count > 0) {
-					upSet.add(1)
-					upSet.add(Math.min(16, count))
+					depthSet.add(-1)
+					depthSet.add(-Math.min(16, count))
 				}
-				if (posix.normalize(alt.replace(/[{}]/g, '').replace(/,/g, '')) === '.') hasZeroDepth = true
+				let downs = 0
+				for (const seg of collapseToSingleString(alt, '*').split('/')) {
+					if (seg !== '') downs += 1
+				}
+				if (downs > 0) {
+					depthSet.add(Math.min(16, downs))
+					if (downs > 1) depthSet.add(1)
+				}
+				if (posix.normalize(alt.replace(/[{}]/g, '').replace(/,/g, '')) === '.') depthSet.add(0)
 			}
 		})
 	}
-	const upDepths = [...upSet].sort((a, b) => a - b)
-	return { ...span, hasZeroDepth, hasProc, upDepths, extraAlts }
+	if (depthSet.size === 0) depthSet.add(1)
+	const depths = [...depthSet].sort((a, b) => a - b)
+	return { ...span, hasProc, depths, extraAlts }
 }
 
 function renderSpans(item: string, spans: readonly AnalyzedBraceSpan[], choose: (span: AnalyzedBraceSpan, idx: number) => string): string {
@@ -459,8 +499,10 @@ function renderSpans(item: string, spans: readonly AnalyzedBraceSpan[], choose: 
 	return out
 }
 
-function upPath(n: number): string {
-	return Array.from({ length: n }, () => '..').join('/')
+function depthPath(d: number): string {
+	if (d === 0) return '.'
+	if (d < 0) return Array.from({ length: -d }, () => '..').join('/')
+	return Array.from({ length: d }, () => '*').join('/')
 }
 
 function collapseRemainingBraces(item: string): readonly string[] {
@@ -468,6 +510,16 @@ function collapseRemainingBraces(item: string): readonly string[] {
 	if (rawSpans.length === 0) return [item]
 	const spans = rawSpans.map((span) => analyzeBraceSpan(item, span))
 	const out = new Set<string>()
+	const hasPlainProc = spans.some((span) => !span.hasSlash && span.hasProc)
+	const emitWith = (chooseDepth: (span: AnalyzedBraceSpan, idx: number) => number): void => {
+		out.add(renderSpans(item, spans, (span, idx) => depthPath(chooseDepth(span, idx))))
+		if (hasPlainProc) {
+			out.add(renderSpans(item, spans, (span, idx) => (!span.hasSlash && span.hasProc ? 'proc' : depthPath(chooseDepth(span, idx)))))
+		}
+	}
+	const minDepth = (span: AnalyzedBraceSpan): number => span.depths[0] ?? 1
+	const maxDepth = (span: AnalyzedBraceSpan): number => span.depths[span.depths.length - 1] ?? 1
+	const minNonNeg = (span: AnalyzedBraceSpan): number => span.depths.find((d) => d >= 0) ?? minDepth(span)
 	out.add(renderSpans(item, spans, () => '*'))
 	if (spans.some((span) => span.hasSlash)) {
 		out.add(renderSpans(item, spans, (span) => (span.hasSlash ? '*/*' : '*')))
@@ -475,50 +527,25 @@ function collapseRemainingBraces(item: string): readonly string[] {
 	if (spans.some((span) => span.hasSlash && span.hasProc)) {
 		out.add('/proc/*/*')
 	}
-	const hasPlainProc = spans.some((span) => !span.hasSlash && span.hasProc)
-	if (hasPlainProc) {
-		out.add(renderSpans(item, spans, (span) => (!span.hasSlash && span.hasProc ? 'proc' : span.hasSlash ? '*/*' : '*')))
-	}
-	if (spans.some((span) => span.hasZeroDepth)) {
-		out.add(renderSpans(item, spans, (span) => (span.hasZeroDepth ? '.' : span.hasSlash ? '*/*' : '*')))
-		if (hasPlainProc) {
-			out.add(
-				renderSpans(item, spans, (span) =>
-					!span.hasSlash && span.hasProc ? 'proc' : span.hasZeroDepth ? '.' : span.hasSlash ? '*/*' : '*',
-				),
-			)
+	emitWith(minDepth)
+	if (spans.some((span) => span.depths.length > 1)) {
+		emitWith(maxDepth)
+		if (spans.some((span) => minDepth(span) < 0 && minNonNeg(span) >= 0)) {
+			emitWith(minNonNeg)
 		}
-	}
-	if (spans.some((span) => span.upDepths.length > 0)) {
-		const addTraversal = (chooseUp: (span: AnalyzedBraceSpan, idx: number) => number | undefined): void => {
-			out.add(
-				renderSpans(item, spans, (span, idx) => {
-					const up = chooseUp(span, idx)
-					return up !== undefined ? upPath(up) : span.hasZeroDepth ? '.' : span.hasSlash ? '*/*' : '*'
-				}),
-			)
-			if (hasPlainProc) {
-				out.add(
-					renderSpans(item, spans, (span, idx) => {
-						if (!span.hasSlash && span.hasProc) return 'proc'
-						const up = chooseUp(span, idx)
-						return up !== undefined ? upPath(up) : span.hasZeroDepth ? '.' : span.hasSlash ? '*/*' : '*'
-					}),
-				)
-			}
-		}
-		addTraversal((span) => span.upDepths[span.upDepths.length - 1])
-		if (spans.some((span) => span.upDepths.length > 1)) {
-			addTraversal((span) => span.upDepths[0])
-			let extraCalls = 0
-			for (let idx = 0; idx < spans.length && extraCalls < 16; idx += 1) {
-				const span = spans[idx]
-				if (span === undefined || span.upDepths.length <= 2) continue
-				for (let k = 1; k < span.upDepths.length - 1 && extraCalls < 16; k += 1) {
-					const depth = span.upDepths[k]
-					if (depth === undefined) continue
-					addTraversal((other, otherIdx) => (otherIdx === idx ? depth : other.upDepths[other.upDepths.length - 1]))
-					extraCalls += 1
+		let sweepBudget = 32
+		for (let idx = 0; idx < spans.length && sweepBudget > 0; idx += 1) {
+			const span = spans[idx]
+			if (span === undefined || span.depths.length <= 1) continue
+			for (const d of span.depths) {
+				if (sweepBudget <= 0) break
+				if (d !== minDepth(span)) {
+					emitWith((other, otherIdx) => (otherIdx === idx ? d : minDepth(other)))
+					sweepBudget -= 1
+				}
+				if (sweepBudget > 0 && spans.length > 1 && d !== maxDepth(span)) {
+					emitWith((other, otherIdx) => (otherIdx === idx ? d : maxDepth(other)))
+					sweepBudget -= 1
 				}
 			}
 		}
@@ -529,7 +556,7 @@ function collapseRemainingBraces(item: string): readonly string[] {
 		if (span === undefined) continue
 		for (const alt of span.extraAlts) {
 			if (extraAltCalls >= 16) break
-			out.add(renderSpans(item, spans, (other, otherIdx) => (otherIdx === idx ? alt : other.hasSlash ? '*/*' : '*')))
+			out.add(renderSpans(item, spans, (other, otherIdx) => (otherIdx === idx ? alt : depthPath(minDepth(other)))))
 			extraAltCalls += 1
 		}
 	}
@@ -1279,8 +1306,8 @@ function visitCommands(
 				}
 			}
 		}
-		const pipedFromPrevProc = cmd.piped ? prevDepth.proc : (groupPipeProc || inheritedPipeProc)
-		const pipedFromPrevLeaf = cmd.piped ? prevDepth.leaf : (groupPipeLeaf || inheritedPipeLeaf)
+		const pipedFromPrevProc = (cmd.piped ? prevDepth.proc : groupPipeProc) || ((inheritedInXargs || !cmd.piped) && inheritedPipeProc)
+		const pipedFromPrevLeaf = (cmd.piped ? prevDepth.leaf : groupPipeLeaf) || ((inheritedInXargs || !cmd.piped) && inheritedPipeLeaf)
 		const prefixChdirs = extractPrefixChdirs(cmd.prefix, activeCwds, rules)
 		const cmdCwds = prefixChdirs.length > 0 ? [...prefixChdirs, ...activeCwds] : activeCwds
 		const cmdMentions = commandMentionsProcSearchRoot(cmd, cmdCwds, rules, new Set<SimpleCommand>())

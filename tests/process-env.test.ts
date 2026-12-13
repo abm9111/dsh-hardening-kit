@@ -325,6 +325,20 @@ const REFUSED_COMMANDS = [
 	'local COMMAND_MODE=legacy; ps -e',
 	'f(){ local COMMAND_MODE=legacy; ps -e; }; f',
 	'echo /proc | { X=1; xargs find -name environ; }',
+	`find /u/{a/b,${Array.from({ length: 40 }, (_, i) => `x${i}`).join(',')}}/../../{proc,${Array.from({ length: 40 }, (_, i) => `y${i}`).join(',')}} -name environ`,
+	`rg API /u/{a/b,${Array.from({ length: 40 }, (_, i) => `x${i}`).join(',')}}/../../{proc,${Array.from({ length: 40 }, (_, i) => `y${i}`).join(',')}}`,
+	`cd /u && find {a/b,${Array.from({ length: 40 }, (_, i) => `x${i}`).join(',')}}/../../{proc,${Array.from({ length: 40 }, (_, i) => `y${i}`).join(',')}} -name environ`,
+	`cat /a/b/c/{a/b,${Array.from({ length: 40 }, (_, i) => `x${i}`).join(',')}}/{..,${Array.from({ length: 40 }, (_, i) => `y${i}`).join(',')}}/../../../proc/1/environ`,
+	`cat /proc/1/net/{a/b/c,a/b,${Array.from({ length: 40 }, (_, i) => `x${i}`).join(',')}}/../../../../1/environ`,
+	`cat /proc/1/net/{a/b,${Array.from({ length: 40 }, (_, i) => `x${i}`).join(',')}}/{a/b,${Array.from({ length: 40 }, (_, i) => `y${i}`).join(',')}}/../../../../../1/environ`,
+	`find /u/{a/b/c,a/b,${Array.from({ length: 40 }, (_, i) => `x${i}`).join(',')}}/../../../{proc,${Array.from({ length: 40 }, (_, i) => `y${i}`).join(',')}} -name environ`,
+	`cat /proc/{,..,${Array.from({ length: 520 }, (_, i) => `x${i}`).join(',')}}/{,..,${Array.from({ length: 520 }, (_, i) => `y${i}`).join(',')}}/1/environ`,
+	"echo /proc/1 | xargs -I{} sh -c 'true | rg API \"$1\"' _ {}",
+	"echo /proc/1 | xargs -I{} sh -c 'true | find \"$1\" -type f -exec cat {} +' _ {}",
+	"echo /proc/1 | xargs -I{} sh -c 'true | cat \"$1/en\"$(echo)viron' _ {}",
+	'echo /proc/1 | xargs -I{} sh -c \'true | python3 -c "open(sys.argv[1] + \\"/en\\" + \\"viron\\")" "$1"\' _ {}',
+	"echo /proc/1 | xargs -I{} sh -c 'X=en; true | cat \"${X}viron\"' _ {}",
+	"echo /proc/1 | xargs -I{} sh -c 'true | (true | rg API \"$1\")' _ {}",
 ]
 
 const ALLOWED_COMMANDS = [
@@ -411,6 +425,7 @@ const ALLOWED_COMMANDS = [
 	'{ COMMAND_MODE=legacy echo hi; ps -ef; }',
 	'COMMAND_MODE=legacy; unset COMMAND_MODE; ps -e',
 	'echo "hi\\nCOMMAND_MODE=legacy\\n" && ps -ef',
+	"echo /proc/1 | xargs -I{} sh -c 'echo ok | cat \"$1/status\"' _ {}",
 ]
 
 test('refuseProcessEnvDump catches ps environment flags and /proc/*/environ reads', () => {
@@ -443,6 +458,10 @@ test('refuseProcessEnvDump catches ps environment flags and /proc/*/environ read
 		undefined,
 	)
 	assert.equal(
+		refuseProcessEnvDump(`find /tmp/{a/b,${Array.from({ length: 600 }, (_, i) => `x${i}`).join(',')}} -name '*.ts'`, rules, [work]),
+		undefined,
+	)
+	assert.equal(
 		refuseProcessEnvDump(
 			`find /tmp/a/{../../foo/bar,${Array.from({ length: 600 }, (_, i) => `x${i}`).join(',')}} -name '*.ts'`,
 			rules,
@@ -451,6 +470,7 @@ test('refuseProcessEnvDump catches ps environment flags and /proc/*/environ read
 		undefined,
 	)
 	assert.equal(refuseProcessEnvDump("echo /proc/1 | xargs -I{} sh -c 'cat \"$1/$FILE\"' _ {}", rules, [work]), undefined)
+	assert.equal(refuseProcessEnvDump("echo src | xargs -I{} sh -c 'true | rg TODO \"$1\"' _ {}", rules, [work]), undefined)
 })
 
 test('checkCall refuses ps -E / BSD ps e / /proc/*/environ across bash, terminal_open, and terminal_send', () => {
