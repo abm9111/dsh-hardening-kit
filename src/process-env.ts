@@ -232,9 +232,29 @@ function findInnerBrace(item: string): { start: number; end: number } | undefine
 	return undefined
 }
 
-function findOuterBraceSpans(item: string): readonly { start: number; end: number; hasSlash: boolean }[] {
+interface OuterBraceSpan {
+	readonly start: number
+	readonly end: number
+	readonly hasSlash: boolean
+}
+
+interface AnalyzedBraceSpan extends OuterBraceSpan {
+	readonly hasZeroDepth: boolean
+	readonly hasProc: boolean
+	readonly upDepths: readonly number[]
+	readonly extraAlts: readonly string[]
+}
+
+interface DotMaskFrame {
+	union: number
+	cur: number
+	hasComma: boolean
+	readonly openIdx: number
+}
+
+function findOuterBraceSpans(item: string): readonly OuterBraceSpan[] {
 	const stack: { open: number; hasComma: boolean; hasSlash: boolean }[] = []
-	const valid: { start: number; end: number; hasSlash: boolean }[] = []
+	const valid: OuterBraceSpan[] = []
 	for (let i = 0; i < item.length; i += 1) {
 		const ch = item[i]
 		if (ch === '{') {
@@ -275,31 +295,245 @@ function collapseToSingleString(item: string, slashReplacement: string): string 
 	return out
 }
 
-function collapseRemainingBraces(item: string): readonly string[] {
-	const spans = findOuterBraceSpans(item)
-	if (spans.length === 0) return [item]
-	const out: string[] = [collapseToSingleString(item, '*')]
-	if (spans.some((span) => span.hasSlash)) {
-		out.push(collapseToSingleString(item, '*/*'))
-	}
-	for (const span of spans) {
-		const inner = item.slice(span.start + 1, span.end)
-		if (!fold(inner).includes('proc')) continue
-		if (span.hasSlash) {
-			out.push('/proc/*/*')
-			break
+function dotMaskCombine(a: number, b: number): number {
+	let out = 0
+	if ((a & 1) !== 0) out |= b
+	if ((a & 2) !== 0) out |= (b << 1) & 7
+	if ((a & 4) !== 0) out |= (b << 2) & 7
+	return out
+}
+
+function scanDotMask(expr: string): number {
+	if (!expr.includes(',') && isSequenceBrace(expr)) return 0
+	const stack: DotMaskFrame[] = [{ union: 0, cur: 1, hasComma: true, openIdx: -1 }]
+	for (let i = 0; i < expr.length; i += 1) {
+		const top = stack[stack.length - 1]
+		if (top === undefined) break
+		const ch = expr[i]
+		if (ch === '{') {
+			stack.push({ union: 0, cur: 1, hasComma: false, openIdx: i })
+		} else if (ch === ',') {
+			top.hasComma = true
+			top.union |= top.cur
+			top.cur = 1
+		} else if (ch === '}') {
+			if (stack.length > 1) {
+				const popped = stack.pop()
+				const parent = stack[stack.length - 1]
+				if (popped !== undefined && parent !== undefined) {
+					if (popped.hasComma || isSequenceBrace(expr.slice(popped.openIdx + 1, i))) {
+						popped.union |= popped.cur
+						parent.cur = dotMaskCombine(parent.cur, popped.union)
+					} else {
+						parent.cur = 0
+					}
+				}
+			} else {
+				top.cur = 0
+			}
+		} else if (ch === '.') {
+			top.cur = (top.cur << 1) & 7
+		} else {
+			top.cur = 0
 		}
-		const pre = item.slice(0, span.start)
-		const suf = collapseToSingleString(item.slice(span.end + 1), '*/*')
-		if (pre.startsWith('/')) {
-			const normPre = normalizeProcPath(collapseToSingleString(pre, '*'))
-			if (normPre === '/') {
-				out.push(`/proc${suf}`)
-				break
+	}
+	while (stack.length > 1) {
+		stack.pop()
+		const parent = stack[stack.length - 1]
+		if (parent !== undefined) parent.cur = 0
+	}
+	const root = stack[0]
+	return root !== undefined ? root.union | root.cur : 0
+}
+
+function hasSensitiveLeafSeg(pathStr: string): boolean {
+	for (const seg of pathStr.split('/')) {
+		const f = fold(seg)
+		if (f === '' || f === '*' || f === '**') continue
+		if (leafMatches(f, 'environ') || leafMatches(f, 'fd') || leafMatches(f, 'map_files') || leafMatches(f, 'mem')) return true
+	}
+	return false
+}
+
+function forEachTopLevelAlt(inner: string, visit: (alt: string) => void): void {
+	let depth = 0
+	let start = 0
+	for (let i = 0; i < inner.length; i += 1) {
+		const ch = inner[i]
+		if (ch === '{') depth += 1
+		else if (ch === '}' && depth > 0) depth -= 1
+		else if (ch === ',' && depth === 0) {
+			visit(inner.slice(start, i))
+			start = i + 1
+		}
+	}
+	visit(inner.slice(start))
+}
+
+function analyzeBraceSpan(item: string, span: OuterBraceSpan): AnalyzedBraceSpan {
+	const inner = item.slice(span.start + 1, span.end)
+	const foldedInner = fold(inner)
+	let hasProc = foldedInner.includes('proc')
+	if (!hasProc && /[p*?[]/.test(foldedInner)) {
+		forEachTopLevelAlt(inner, (alt) => {
+			if (hasProc || alt === '') return
+			if (!alt.includes('*') && !alt.includes('?') && !alt.includes('[') && !alt.includes('{')) return
+			const probe = alt.includes('{') ? collapseToSingleString(alt, '*') : alt
+			for (const seg of probe.split('/')) {
+				const f = fold(seg)
+				if (f !== '' && f !== '*' && f !== '**' && f.length <= 16 && leafMatches(f, 'proc')) {
+					hasProc = true
+					break
+				}
+			}
+		})
+	}
+	let hasZeroDepth = false
+	const upSet = new Set<number>()
+	const extraAlts: string[] = []
+	if (!span.hasSlash) {
+		const mask = scanDotMask(inner)
+		if ((mask & 3) !== 0) hasZeroDepth = true
+		if ((mask & 4) !== 0) upSet.add(1)
+	} else {
+		forEachTopLevelAlt(inner, (alt) => {
+			if (alt === '' || alt === '.') {
+				hasZeroDepth = true
+				return
+			}
+			if (alt === '..') {
+				upSet.add(1)
+				return
+			}
+			if (!alt.includes('/')) {
+				if (alt.includes('{') && (alt.includes('.') || alt.includes(','))) {
+					const mask = scanDotMask(alt)
+					if ((mask & 3) !== 0) hasZeroDepth = true
+					if ((mask & 4) !== 0) upSet.add(1)
+				}
+				return
+			}
+			if (!alt.includes('.')) return
+			if (!alt.includes('{')) {
+				const normAlt = posix.normalize(alt)
+				if (normAlt === '.') {
+					hasZeroDepth = true
+				} else if (normAlt === '..' || normAlt.startsWith('../')) {
+					const segs = normAlt.split('/')
+					let ups = 0
+					while (ups < segs.length && segs[ups] === '..') ups += 1
+					if (ups === segs.length) {
+						upSet.add(Math.min(16, ups))
+					} else if (extraAlts.length < 4 && hasSensitiveLeafSeg(normAlt)) {
+						extraAlts.push(normAlt)
+					}
+				}
+			} else {
+				let count = 0
+				for (const tok of alt.split(/[/{},]+/)) {
+					if (tok === '..') count += 1
+				}
+				if (count > 0) {
+					upSet.add(1)
+					upSet.add(Math.min(16, count))
+				}
+				if (posix.normalize(alt.replace(/[{}]/g, '').replace(/,/g, '')) === '.') hasZeroDepth = true
+			}
+		})
+	}
+	const upDepths = [...upSet].sort((a, b) => a - b)
+	return { ...span, hasZeroDepth, hasProc, upDepths, extraAlts }
+}
+
+function renderSpans(item: string, spans: readonly AnalyzedBraceSpan[], choose: (span: AnalyzedBraceSpan, idx: number) => string): string {
+	let out = ''
+	let cursor = 0
+	for (let i = 0; i < spans.length; i += 1) {
+		const span = spans[i]
+		if (span === undefined) continue
+		out += item.slice(cursor, span.start)
+		out += choose(span, i)
+		cursor = span.end + 1
+	}
+	out += item.slice(cursor)
+	return out
+}
+
+function upPath(n: number): string {
+	return Array.from({ length: n }, () => '..').join('/')
+}
+
+function collapseRemainingBraces(item: string): readonly string[] {
+	const rawSpans = findOuterBraceSpans(item)
+	if (rawSpans.length === 0) return [item]
+	const spans = rawSpans.map((span) => analyzeBraceSpan(item, span))
+	const out = new Set<string>()
+	out.add(renderSpans(item, spans, () => '*'))
+	if (spans.some((span) => span.hasSlash)) {
+		out.add(renderSpans(item, spans, (span) => (span.hasSlash ? '*/*' : '*')))
+	}
+	if (spans.some((span) => span.hasSlash && span.hasProc)) {
+		out.add('/proc/*/*')
+	}
+	const hasPlainProc = spans.some((span) => !span.hasSlash && span.hasProc)
+	if (hasPlainProc) {
+		out.add(renderSpans(item, spans, (span) => (!span.hasSlash && span.hasProc ? 'proc' : span.hasSlash ? '*/*' : '*')))
+	}
+	if (spans.some((span) => span.hasZeroDepth)) {
+		out.add(renderSpans(item, spans, (span) => (span.hasZeroDepth ? '.' : span.hasSlash ? '*/*' : '*')))
+		if (hasPlainProc) {
+			out.add(
+				renderSpans(item, spans, (span) =>
+					!span.hasSlash && span.hasProc ? 'proc' : span.hasZeroDepth ? '.' : span.hasSlash ? '*/*' : '*',
+				),
+			)
+		}
+	}
+	if (spans.some((span) => span.upDepths.length > 0)) {
+		const addTraversal = (chooseUp: (span: AnalyzedBraceSpan, idx: number) => number | undefined): void => {
+			out.add(
+				renderSpans(item, spans, (span, idx) => {
+					const up = chooseUp(span, idx)
+					return up !== undefined ? upPath(up) : span.hasZeroDepth ? '.' : span.hasSlash ? '*/*' : '*'
+				}),
+			)
+			if (hasPlainProc) {
+				out.add(
+					renderSpans(item, spans, (span, idx) => {
+						if (!span.hasSlash && span.hasProc) return 'proc'
+						const up = chooseUp(span, idx)
+						return up !== undefined ? upPath(up) : span.hasZeroDepth ? '.' : span.hasSlash ? '*/*' : '*'
+					}),
+				)
+			}
+		}
+		addTraversal((span) => span.upDepths[span.upDepths.length - 1])
+		if (spans.some((span) => span.upDepths.length > 1)) {
+			addTraversal((span) => span.upDepths[0])
+			let extraCalls = 0
+			for (let idx = 0; idx < spans.length && extraCalls < 16; idx += 1) {
+				const span = spans[idx]
+				if (span === undefined || span.upDepths.length <= 2) continue
+				for (let k = 1; k < span.upDepths.length - 1 && extraCalls < 16; k += 1) {
+					const depth = span.upDepths[k]
+					if (depth === undefined) continue
+					addTraversal((other, otherIdx) => (otherIdx === idx ? depth : other.upDepths[other.upDepths.length - 1]))
+					extraCalls += 1
+				}
 			}
 		}
 	}
-	return out
+	let extraAltCalls = 0
+	for (let idx = 0; idx < spans.length && extraAltCalls < 16; idx += 1) {
+		const span = spans[idx]
+		if (span === undefined) continue
+		for (const alt of span.extraAlts) {
+			if (extraAltCalls >= 16) break
+			out.add(renderSpans(item, spans, (other, otherIdx) => (otherIdx === idx ? alt : other.hasSlash ? '*/*' : '*')))
+			extraAltCalls += 1
+		}
+	}
+	return [...out]
 }
 
 function expandBraceSegment(raw: string): readonly string[] {
@@ -319,16 +553,21 @@ function expandBraceSegment(raw: string): readonly string[] {
 			const suffix = item.slice(span.end + 1)
 			const body = item.slice(span.start + 1, span.end)
 			const alts = expandBraceBody(body)
-			if (alts !== undefined && next.length + alts.length <= 32) {
+			if (alts !== undefined && next.length + alts.length <= 32 && alts.length * (prefix.length + suffix.length) <= 65_536) {
 				for (const alt of alts) next.push(`${prefix}${alt}${suffix}`)
 			} else if (body.includes(',')) {
-				const p = collapseToSingleString(prefix, '*/*')
-				const s = collapseToSingleString(suffix, '*/*')
-				const rawAlts = body.split(',')
-				if (next.length + rawAlts.length <= 512 && rawAlts.length * (p.length + s.length) <= 65_536) {
-					for (const alt of rawAlts) next.push(`${p}${collapseToSingleString(alt, '*/*')}${s}`)
-				} else {
+				const hasSiblingBraces =
+					(prefix.includes('{') && findOuterBraceSpans(prefix).length > 0) ||
+					(suffix.includes('{') && findOuterBraceSpans(suffix).length > 0)
+				if (hasSiblingBraces) {
 					next.push(...collapseRemainingBraces(item))
+				} else {
+					const rawAlts = body.split(',')
+					if (next.length + rawAlts.length <= 512 && rawAlts.length * (prefix.length + suffix.length) <= 65_536) {
+						for (const alt of rawAlts) next.push(`${prefix}${alt}${suffix}`)
+					} else {
+						next.push(...collapseRemainingBraces(item))
+					}
 				}
 			} else {
 				next.push(...collapseRemainingBraces(item))
@@ -898,28 +1137,30 @@ function commandMentionsProcSearchRoot(cmd: SimpleCommand, cwds: readonly string
 	return { proc, sensitiveLeaf }
 }
 
-function trimQuotes(tok: string): string {
-	let start = 0
-	let end = tok.length
-	while (start < end && (tok[start] === '"' || tok[start] === "'" || tok[start] === '`')) start += 1
-	while (end > start && (tok[end - 1] === '"' || tok[end - 1] === "'" || tok[end - 1] === '`')) end -= 1
-	return tok.slice(start, end)
+function stripQuotes(tok: string): string {
+	return tok.replace(/["'`]/g, '')
 }
 
 function argMatchesSensitiveLeaf(arg: string): boolean {
+	const collapsed = collapseStringConcat(arg)
 	if (XARGS_SENSITIVE_LEAF_RE.test(arg) || PROC_ENVIRON_LEAF_RE.test(arg)) return true
-	for (const rawTok of arg.split(/[\s;|&()<>]+/)) {
-		const tok = trimQuotes(rawTok)
-		if (tok === '') continue
-		for (const candidate of procCandidates(tok)) {
-			for (const branch of expandBraceSegment(candidate)) {
-				for (const rawSeg of branch.split('/')) {
-					const folded = fold(trimQuotes(rawSeg))
-					if (
-						folded !== '' &&
-						(leafMatches(folded, 'environ') || leafMatches(folded, 'fd') || leafMatches(folded, 'map_files') || leafMatches(folded, 'mem'))
-					) {
-						return true
+	if (collapsed !== arg && (XARGS_SENSITIVE_LEAF_RE.test(collapsed) || PROC_ENVIRON_LEAF_RE.test(collapsed))) return true
+	const sources = collapsed === arg ? [arg] : [arg, collapsed]
+	for (const source of sources) {
+		for (const rawTok of source.split(/[\s;|&()<>]+/)) {
+			const tok = stripQuotes(rawTok)
+			if (tok === '') continue
+			for (const candidate of procCandidates(tok)) {
+				for (const branch of expandBraceSegment(candidate)) {
+					for (const rawSeg of branch.split('/')) {
+						const folded = fold(stripQuotes(rawSeg))
+						const cleaned = folded.includes(UNKNOWN) ? folded.replaceAll(UNKNOWN, '') : folded
+						if (
+							cleaned !== '' &&
+							(leafMatches(cleaned, 'environ') || leafMatches(cleaned, 'fd') || leafMatches(cleaned, 'map_files') || leafMatches(cleaned, 'mem'))
+						) {
+							return true
+						}
 					}
 				}
 			}
@@ -1005,6 +1246,7 @@ function visitCommands(
 	inheritedPipeProc: boolean,
 	inheritedPipeLeaf: boolean,
 	inheritedXargsPlaceholders: readonly string[],
+	inheritedInXargs: boolean,
 ): string | undefined {
 	const unvisited = commands.filter((cmd) => !visited.has(cmd))
 	if (unvisited.length === 0) return undefined
@@ -1044,7 +1286,8 @@ function visitCommands(
 		const cmdMentions = commandMentionsProcSearchRoot(cmd, cmdCwds, rules, new Set<SimpleCommand>())
 		const prefixLegacy = cmd.prefix.some((w) => /^(?:command_mode=legacy|ps_personality=bsd)$/i.test(w))
 		const cmdLegacyPs = envLegacyPs || prefixLegacy
-		const placeholders = cmd.via.includes('xargs')
+		const inXargs = inheritedInXargs || cmd.via.includes('xargs')
+		const placeholders = inXargs
 			? [...new Set([...inheritedXargsPlaceholders, ...extractXargsPlaceholders(cmd.prefix)])]
 			: inheritedXargsPlaceholders
 		const first = cmd.argv[0]
@@ -1054,7 +1297,7 @@ function visitCommands(
 			const effectiveArgv = unwrapMultiCall ? cmd.argv.slice(1) : cmd.argv
 			const effectiveBin = unwrapMultiCall ? fold(posix.basename(effectiveArgv[0] ?? '')) : rawBin
 			const effectiveCmd = unwrapMultiCall ? { ...cmd, argv: effectiveArgv } : cmd
-			if (cmd.via.includes('xargs')) {
+			if (inXargs) {
 				if (cmdCwds.some((cwd) => isProcSearchRoot(normalizeProcPath(cwd)))) {
 					return 'a read of /proc process environment data'
 				}
@@ -1063,7 +1306,8 @@ function visitCommands(
 					(pipedFromPrevLeaf ||
 						effectiveBin === 'find' ||
 						isRecursiveSearchCommand(effectiveBin, effectiveArgv) ||
-						effectiveArgv.slice(1).some(argMatchesSensitiveLeaf))
+						effectiveArgv.slice(1).some(argMatchesSensitiveLeaf) ||
+						cmd.redirects.some((redir) => argMatchesSensitiveLeaf(redir.target)))
 				) {
 					return 'a read of /proc process environment data'
 				}
@@ -1111,9 +1355,33 @@ function visitCommands(
 				}
 			}
 		}
-		const inside = visitCommands(cmd.inside, activeCwds, rules, visited, envLegacyPs, standaloneLegacyPs, pipedFromPrevProc, pipedFromPrevLeaf, placeholders)
+		const inside = visitCommands(
+			cmd.inside,
+			activeCwds,
+			rules,
+			visited,
+			envLegacyPs,
+			standaloneLegacyPs,
+			pipedFromPrevProc,
+			pipedFromPrevLeaf,
+			placeholders,
+			inheritedInXargs,
+		)
 		if (inside !== undefined) return inside
-		const held = visitCommands(cmd.holds, cmdCwds, rules, visited, cmdLegacyPs, standaloneLegacyPs, pipedFromPrevProc, pipedFromPrevLeaf, placeholders)
+		const heldPipeProc = pipedFromPrevProc || (inXargs && cmdMentions.proc)
+		const heldPipeLeaf = pipedFromPrevLeaf || (inXargs && cmdMentions.sensitiveLeaf)
+		const held = visitCommands(
+			cmd.holds,
+			cmdCwds,
+			rules,
+			visited,
+			cmdLegacyPs,
+			standaloneLegacyPs,
+			heldPipeProc,
+			heldPipeLeaf,
+			placeholders,
+			inXargs,
+		)
 		if (held !== undefined) return held
 		if ((groupPipeEnd !== undefined && cmd === groupPipeEnd) || (groupPipeEnd === undefined && first === GROUP)) {
 			groupPipeProc = false
@@ -1135,5 +1403,5 @@ function visitCommands(
 export function refuseProcessEnvDump(command: string, rules: GuardRules, cwds: readonly string[]): string | undefined {
 	const commands = readCommands(command, rules, cwds)
 	if (commands === undefined) return 'a command too complex or large to check for process-environment reads'
-	return visitCommands(commands, cwds, rules, new Set<SimpleCommand>(), false, LEGACY_STANDALONE_ASSIGN_RE.test(command), false, false, [])
+	return visitCommands(commands, cwds, rules, new Set<SimpleCommand>(), false, LEGACY_STANDALONE_ASSIGN_RE.test(command), false, false, [], false)
 }
