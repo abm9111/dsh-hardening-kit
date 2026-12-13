@@ -1136,6 +1136,9 @@ function readSegment(words: readonly string[], state: ReadState, depth: number, 
 								}
 								if (lastTop !== undefined) {
 									if (shape.redirects.length > 0) lastTop.redirects = [...lastTop.redirects, ...shape.redirects]
+									if (shape.argProcSubstIn.length > 0) {
+										lastTop.argProcSubstIn = [...(lastTop.argProcSubstIn ?? []), ...shape.argProcSubstIn]
+									}
 									for (const doc of shape.docs) doc.cmd = lastTop
 									if (lastTop.readsScript) {
 										for (const redirect of shape.redirects) {

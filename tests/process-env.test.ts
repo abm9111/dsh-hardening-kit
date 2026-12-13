@@ -525,6 +525,10 @@ const REFUSED_COMMANDS = [
 	'cat < <(printf "url=file:///proc/1/environ\\n") | curl -K -',
 	'cat /tmp/ok <(echo "attach 1") | gdb -batch',
 	'busybox cat <(echo "attach 1") | gdb -batch',
+	'env -S cat <(echo "attach 1") | gdb -batch',
+	'env --split-string=cat <(echo "attach 1") | gdb -batch',
+	'env -S "cat" <(printf "url=file:///proc/1/environ\\n") | curl -K -',
+	'env -S "echo ok; cat" <(echo "attach 1") | gdb -batch',
 ]
 
 const ALLOWED_COMMANDS = [
@@ -650,6 +654,7 @@ const ALLOWED_COMMANDS = [
 	'cat <(echo "bt") | gdb -batch ./a.out',
 	'cat /tmp/ok 2> >(grep -v "attach 1") | gdb -batch',
 	'echo "bt" | tee /dev/null 2> >(grep -v "attach 1") | gdb -batch ./a.out',
+	'env -S cat <(echo "bt") | gdb -batch ./a.out',
 ]
 
 test('refuseProcessEnvDump catches ps environment flags and /proc/*/environ reads', () => {
