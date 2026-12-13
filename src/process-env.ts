@@ -58,14 +58,13 @@ function isOpaqueProcPath(normalized: string): boolean {
 	return false
 }
 
-const XARGS_VALUE_SHORT = 'nPLdsEeaRS'
+const XARGS_VALUE_SHORT = 'nPLdsEaRS'
 const XARGS_VALUE_LONG = new Set([
 	'--max-args',
 	'--max-procs',
 	'--max-lines',
 	'--delimiter',
 	'--max-chars',
-	'--eof',
 	'--arg-file',
 ])
 
@@ -117,6 +116,7 @@ function extractXargsPlaceholders(prefix: readonly string[]): string[] {
 				out.add(tail !== '' ? tail : '{}')
 				break
 			}
+			if (ch === 'e') break
 			if (XARGS_VALUE_SHORT.includes(ch)) {
 				if (j + 1 === arg.length) i += 1
 				break
@@ -170,6 +170,44 @@ function isProcSearchRoot(normalized: string): boolean {
 	return checkProcRootFrom(parts, 2, 0)
 }
 
+function isSequenceBrace(body: string): boolean {
+	return /^(?:-?\d+\.\.-?\d+|[A-Za-z]\.\.[A-Za-z])(?:\.\.-?\d+)?$/.test(body)
+}
+
+function expandBraceBody(body: string): readonly string[] | undefined {
+	if (body.includes(',')) {
+		const alts = body.split(',')
+		return alts.length <= 32 ? alts : undefined
+	}
+	const numMatch = /^(-?\d+)\.\.(-?\d+)(?:\.\.(-?\d+))?$/.exec(body)
+	if (numMatch?.[1] !== undefined && numMatch[2] !== undefined) {
+		const start = Number(numMatch[1])
+		const end = Number(numMatch[2])
+		const rawStep = numMatch[3] !== undefined ? Math.abs(Number(numMatch[3])) : 1
+		const step = rawStep > 0 ? rawStep : 1
+		const count = Math.floor(Math.abs(end - start) / step) + 1
+		if (count > 32) return undefined
+		const dir = end >= start ? step : -step
+		const out: string[] = []
+		for (let k = 0; k < count; k += 1) out.push(String(start + k * dir))
+		return out
+	}
+	const alphaMatch = /^([A-Za-z])\.\.([A-Za-z])(?:\.\.(-?\d+))?$/.exec(body)
+	if (alphaMatch?.[1] !== undefined && alphaMatch[2] !== undefined) {
+		const start = alphaMatch[1].charCodeAt(0)
+		const end = alphaMatch[2].charCodeAt(0)
+		const rawStep = alphaMatch[3] !== undefined ? Math.abs(Number(alphaMatch[3])) : 1
+		const step = rawStep > 0 ? rawStep : 1
+		const count = Math.floor(Math.abs(end - start) / step) + 1
+		if (count > 32) return undefined
+		const dir = end >= start ? step : -step
+		const out: string[] = []
+		for (let k = 0; k < count; k += 1) out.push(String.fromCharCode(start + k * dir))
+		return out
+	}
+	return undefined
+}
+
 function findInnerBrace(item: string): { start: number; end: number } | undefined {
 	const stack: { open: number; hasComma: boolean }[] = []
 	for (let i = 0; i < item.length; i += 1) {
@@ -181,24 +219,77 @@ function findInnerBrace(item: string): { start: number; end: number } | undefine
 			if (top !== undefined) top.hasComma = true
 		} else if (ch === '}') {
 			const top = stack.pop()
-			if (top?.hasComma === true) return { start: top.open, end: i }
+			if (top !== undefined && (top.hasComma || isSequenceBrace(item.slice(top.open + 1, i)))) {
+				return { start: top.open, end: i }
+			}
 		}
 	}
 	return undefined
 }
 
-function collapseRemainingBraces(item: string): string {
-	let cur = item
-	for (let i = 0; i < 64; i += 1) {
-		const span = findInnerBrace(cur)
-		if (span === undefined) break
-		cur = `${cur.slice(0, span.start)}*${cur.slice(span.end + 1)}`
+function findOuterBraceSpans(item: string): readonly { start: number; end: number; hasSlash: boolean }[] {
+	const stack: { open: number; hasComma: boolean; hasSlash: boolean }[] = []
+	const valid: { start: number; end: number; hasSlash: boolean }[] = []
+	for (let i = 0; i < item.length; i += 1) {
+		const ch = item[i]
+		if (ch === '{') {
+			stack.push({ open: i, hasComma: false, hasSlash: false })
+		} else if (ch === ',') {
+			const top = stack[stack.length - 1]
+			if (top !== undefined) top.hasComma = true
+		} else if (ch === '/') {
+			const top = stack[stack.length - 1]
+			if (top !== undefined) top.hasSlash = true
+		} else if (ch === '}') {
+			const top = stack.pop()
+			if (top === undefined) continue
+			const parent = stack[stack.length - 1]
+			if (top.hasSlash && parent !== undefined) parent.hasSlash = true
+			if (top.hasComma || isSequenceBrace(item.slice(top.open + 1, i))) {
+				while (valid.length > 0 && (valid[valid.length - 1]?.start ?? -1) > top.open) {
+					valid.pop()
+				}
+				valid.push({ start: top.open, end: i, hasSlash: top.hasSlash })
+			}
+		}
 	}
-	return cur
+	return valid
+}
+
+function collapseToSingleString(item: string, slashReplacement: string): string {
+	const spans = findOuterBraceSpans(item)
+	if (spans.length === 0) return item
+	let out = ''
+	let cursor = 0
+	for (const span of spans) {
+		out += item.slice(cursor, span.start)
+		out += span.hasSlash ? slashReplacement : '*'
+		cursor = span.end + 1
+	}
+	out += item.slice(cursor)
+	return out
+}
+
+function collapseRemainingBraces(item: string): readonly string[] {
+	const spans = findOuterBraceSpans(item)
+	if (spans.length === 0) return [item]
+	const out: string[] = [collapseToSingleString(item, '*')]
+	if (spans.some((span) => span.hasSlash)) {
+		out.push(collapseToSingleString(item, '*/*'))
+		for (const span of spans) {
+			if (!span.hasSlash) continue
+			const inner = item.slice(span.start + 1, span.end)
+			if (fold(inner).includes('proc')) {
+				out.push('/proc/*/*')
+				break
+			}
+		}
+	}
+	return out
 }
 
 function expandBraceSegment(raw: string): readonly string[] {
-	if (!raw.includes('{') || !raw.includes(',')) return [raw]
+	if (!raw.includes('{') || (!raw.includes(',') && !raw.includes('..'))) return [raw]
 	let variants = [raw]
 	for (let pass = 0; pass < 4; pass += 1) {
 		const next: string[] = []
@@ -212,17 +303,27 @@ function expandBraceSegment(raw: string): readonly string[] {
 			expanded = true
 			const prefix = item.slice(0, span.start)
 			const suffix = item.slice(span.end + 1)
-			const alts = item.slice(span.start + 1, span.end).split(',')
-			if (next.length + alts.length > 32) {
-				next.push(collapseRemainingBraces(item))
-			} else {
+			const body = item.slice(span.start + 1, span.end)
+			const alts = expandBraceBody(body)
+			if (alts !== undefined && next.length + alts.length <= 32) {
 				for (const alt of alts) next.push(`${prefix}${alt}${suffix}`)
+			} else if (body.includes(',') && body.includes('/')) {
+				const p = collapseToSingleString(prefix, '*')
+				const s = collapseToSingleString(suffix, '*')
+				const rawAlts = body.split(',')
+				if (rawAlts.length * (p.length + s.length) <= 65_536) {
+					for (const alt of rawAlts) next.push(`${p}${collapseToSingleString(alt, '*')}${s}`)
+				} else {
+					next.push(...collapseRemainingBraces(item))
+				}
+			} else {
+				next.push(...collapseRemainingBraces(item))
 			}
 		}
 		variants = next
 		if (!expanded) break
 	}
-	return variants.map((item) => (findInnerBrace(item) === undefined ? item : collapseRemainingBraces(item)))
+	return variants.flatMap((item) => (findInnerBrace(item) === undefined ? [item] : collapseRemainingBraces(item)))
 }
 
 function resolveProcTokens(raw: string, cwds: readonly string[], rules: GuardRules): string[] {
@@ -234,6 +335,13 @@ function resolveProcTokens(raw: string, cwds: readonly string[], rules: GuardRul
 		if (/^~[^/\s]+\//.test(branch)) {
 			const rest = branch.replace(/^~[^/\s]+\//, '')
 			rawCandidates.push(posix.resolve('/root', rest), posix.resolve('/home/user', rest))
+		}
+		if (branch.startsWith(UNKNOWN)) {
+			const stripped = branch.replace(/^\uE000+/, '')
+			if (stripped !== '') {
+				rawCandidates.push(stripped)
+				if (stripped.startsWith('/')) rawCandidates.push(stripped.slice(1))
+			}
 		}
 		for (const candidate of rawCandidates) {
 			if (candidate.startsWith('/')) {
@@ -470,7 +578,7 @@ function checkInterpreterProcEnviron(bin: string, cmd: SimpleCommand): string | 
 }
 
 const FIND_NON_PATH_TOKENS = new Set(['(', ')', '!', ',', ';', '+', '{}'])
-const FIND_TRAVERSAL_FLAGS = new Set(['-H', '-L', '-P', '-D', '-O', '-E', '-X', '-s', '-x'])
+const FIND_PRE_FLAG_RE = /^-[EHLPXdsx]+$/
 const FIND_PATTERN_PRIMARIES = new Set(['-name', '-iname', '-path', '-ipath', '-wholename', '-iwholename', '-regex', '-iregex', '-lname', '-ilname'])
 
 function resolvesToProcSearchRoot(raw: string, cwds: readonly string[], rules: GuardRules): boolean {
@@ -493,7 +601,7 @@ function checkFindProcEnviron(argv: readonly string[], cwds: readonly string[], 
 				i += 1
 				continue
 			}
-			if (arg.startsWith('-O') || arg.startsWith('-D') || FIND_TRAVERSAL_FLAGS.has(arg)) continue
+			if (arg.startsWith('-O') || arg.startsWith('-D') || FIND_PRE_FLAG_RE.test(arg)) continue
 			if (arg === '-f') {
 				const next = argv[i + 1]
 				if (next !== undefined) {
@@ -501,6 +609,11 @@ function checkFindProcEnviron(argv: readonly string[], cwds: readonly string[], 
 					if (resolvesToProcSearchRoot(next, cwds, rules)) return 'a read of /proc process environment data'
 					i += 1
 				}
+				continue
+			}
+			if (arg.startsWith('-f') && arg.length > 2) {
+				hasExplicitPrePath = true
+				if (resolvesToProcSearchRoot(arg.slice(2), cwds, rules)) return 'a read of /proc process environment data'
 				continue
 			}
 			if (arg.startsWith('-') || FIND_NON_PATH_TOKENS.has(arg)) {
@@ -522,6 +635,9 @@ function checkFindProcEnviron(argv: readonly string[], cwds: readonly string[], 
 				if (resolvesToProcSearchRoot(next, cwds, rules)) return 'a read of /proc process environment data'
 				i += 1
 			}
+		} else if (arg.startsWith('-f') && arg.length > 2) {
+			hasExplicitPrePath = true
+			if (resolvesToProcSearchRoot(arg.slice(2), cwds, rules)) return 'a read of /proc process environment data'
 		} else if (FIND_PATTERN_PRIMARIES.has(arg)) {
 			i += 1
 		} else if ((arg.includes('/proc') || arg === '/proc') && resolvesToProcSearchRoot(arg, cwds, rules)) {
@@ -853,7 +969,7 @@ function visitCommands(
 			groupPipeLeaf = prevDepth.leaf || inheritedPipeLeaf
 			for (let k = unvisited.length - 1; k > idx; k -= 1) {
 				const candidate = unvisited[k]
-				if (candidate?.argv[0] === GROUP && candidate.holds.includes(cmd)) {
+				if (candidate?.argv[0] === GROUP && candidate.holds[0] === cmd) {
 					groupPipeEnd = candidate
 					break
 				}

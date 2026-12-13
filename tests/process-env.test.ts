@@ -236,6 +236,21 @@ const REFUSED_COMMANDS = [
 	'cat /proc/1/env*',
 	'cat /proc/1/env?ron',
 	'echo /proc | ((echo ok); xargs find -name environ)',
+	`cat /proc/1/${'{,'.repeat(69)}environ${'}'.repeat(69)}`,
+	'echo 1 | xargs -e -I{} cat /proc/{}/environ',
+	'echo 1 | xargs --eof -I{} cat /proc/{}/environ',
+	`cat /proc/{${Array.from({ length: 32 }, (_, i) => `x${i}`).join(',')},1/environ}`,
+	`cat {/proc/1/environ,${Array.from({ length: 32 }, (_, i) => `x${i}`).join(',')}}`,
+	'cat $X/proc/1/environ',
+	'cat ${X}/proc/1/environ',
+	'cat $X/../../proc/1/environ',
+	'find $X/proc -name environ',
+	'echo "" | xargs -I{} cat {}/proc/1/environ',
+	'cd / && find -d proc/1 -name environ',
+	'cd / && find -Hx proc/1 -name environ',
+	'find -f/proc -name environ',
+	'cat /proc/1/enviro{m..o}',
+	'cat /proc/1/{d..f}d/0',
 ]
 
 const ALLOWED_COMMANDS = [
@@ -304,6 +319,13 @@ const ALLOWED_COMMANDS = [
 	'cat /proc/1/status*',
 	'xargs -n1 sudo -i cat /proc/1/cmdline',
 	'echo /proc | ((echo ok); ls) && echo ok | xargs cat src/index.ts',
+	'cat $DIR/README.md',
+	'cat $DIR/environ',
+	'echo 1 | xargs -eI cat /proc/1/cmdline',
+	`cat {/proc/cpuinfo,${Array.from({ length: 32 }, (_, i) => `x${i}`).join(',')}}`,
+	`echo {${Array.from({ length: 33 }, (_, i) => `a${i}/b${i}`).join(',')}}`,
+	'cat /proc/1/status{a..z}',
+	'(echo /proc | (echo ok); xargs find -name environ <<< src)',
 ]
 
 test('refuseProcessEnvDump catches ps environment flags and /proc/*/environ reads', () => {
@@ -361,6 +383,11 @@ test('refuseProcessEnvDump finishes in linear time on nested groups and wildcard
 	const tEmpty0 = performance.now()
 	refuseProcessEnvDump(emptyBraces, rules, [work])
 	assert.ok(performance.now() - tEmpty0 < 200, 'repeated empty braces took too long')
+
+	const slashBraces = `cat /proc/${'{'.repeat(10_000)}${'/'.repeat(10_000)}${'}'.repeat(10_000)}/environ`
+	const tSlash0 = performance.now()
+	refuseProcessEnvDump(slashBraces, rules, [work])
+	assert.ok(performance.now() - tSlash0 < 200, 'nested slash braces took too long')
 })
 
 test('checkCall refuses /proc/*/environ across file tools, grep, glob, and working_directory', () => {
