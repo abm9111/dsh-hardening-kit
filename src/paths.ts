@@ -435,7 +435,7 @@ function spend(state: ReadState, amount: number): void {
 
 /** A command being collected for `readCommands`; the same shape as `SimpleCommand`, still being filled in. */
 interface MutableCommand {
-	argv: string[]; via: string[]; prefix: string[]; redirects: Redirect[]; piped: boolean; grouped: boolean; procSubst: boolean; depth: number
+	argv: readonly string[]; via: string[]; prefix: string[]; redirects: Redirect[]; piped: boolean; grouped: boolean; procSubst: boolean; depth: number
 	inside: MutableCommand[]; holds: MutableCommand[]; stdin: string[]; readsScript: boolean; legacyPsEnv: boolean; groupPiped: boolean; argProcSubstIn?: MutableCommand[]
 }
 /** Where `readCommands` collects. Set only for that reader. */
@@ -576,13 +576,13 @@ function readCommand(text: string, state: ReadState, depth: number): string | un
 		// A `( ... )` that closed just before is recorded now, so the redirections written after it (`(a; b) > f`) belong to it.
 		if (sink !== undefined && closed !== undefined) {
 			spend(state, closed.end - closed.start)
-			const groupCmd: MutableCommand = { argv: [GROUP], via: [], prefix: [], redirects: words.length === 0 ? redirects : [], piped: false, grouped: false, procSubst: words.length === 0 && procSubst, depth, inside: words.length === 0 ? frame.splice(0) : [], holds: sink.out.slice(closed.start, closed.end), stdin: [], readsScript: false, legacyPsEnv: false, groupPiped: closed.piped }
+			const groupCmd: MutableCommand = { argv: [GROUP], via: [], prefix: [], redirects: words.length === 0 ? redirects : [], piped: false, grouped: false, procSubst: words.length === 0 && procSubst, depth, inside: words.length === 0 && frame.length > 0 ? frame.splice(0) : [], holds: sink.out.slice(closed.start, closed.end), stdin: [], readsScript: false, legacyPsEnv: false, groupPiped: closed.piped }
 			sink.out.push(groupCmd)
 			if (words.length === 0) for (const doc of opened) doc.cmd = groupCmd
 			closed = undefined
 		}
 		const segment = words
-		const shape: Shape | undefined = sink === undefined ? undefined : { redirects, piped: lastEnd === '|', grouped: groupOpen, procSubst, inside: frame.splice(0), argProcSubstIn: argInProcSubst, docs: opened, groups }
+		const shape: Shape | undefined = sink === undefined ? undefined : { redirects, piped: lastEnd === '|', grouped: groupOpen, procSubst, inside: frame.length > 0 ? frame.splice(0) : [], argProcSubstIn: argInProcSubst, docs: opened, groups }
 		state.segmentTmpdir = false
 		if (words.length > 0) groupOpen = false
 		procSubst = false
@@ -1276,7 +1276,7 @@ function readSegment(words: readonly string[], state: ReadState, depth: number, 
 		if (WALKERS.has(name)) recursive = true
 		const sub = WALKING_SUBCOMMANDS[name]
 		if (sub?.includes(words.slice(at + 1).find((word) => !word.startsWith('-')) ?? '') === true) recursive = true
-		if (/^[ef]?grep$/.test(name) && words.some((word, i) => word === '--directories=recurse' || (word === 'recurse' && words[i - 1] === '-d'))) recursive = true
+		if ((name === 'grep' || name === 'egrep' || name === 'fgrep') && words.some((word, i) => word === '--directories=recurse' || (word === 'recurse' && words[i - 1] === '-d'))) recursive = true
 		const flags = RECURSIVE_FLAGS[name]
 		if (flags !== undefined && words.slice(at + 1).some((word) => flags(word))) recursive = true
 		if (PATTERN_FIRST.has(name) && !words.slice(at + 1).some((word) => /^-(?:e|f|-regexp|-file)/.test(word))) {
@@ -1286,13 +1286,14 @@ function readSegment(words: readonly string[], state: ReadState, depth: number, 
 	}
 	if (state.sink !== undefined && shape !== undefined) {
 		// `esac` is a word the keyword list does not skip, but it only closes the `case`.
-		const rawArgv = words.slice(at + (closedGroups.length > 0 && words[at] === 'esac' ? 1 : 0))
+		const rawArgv = at === 0 && closedGroups.length === 0 ? words : words.slice(at + (closedGroups.length > 0 && words[at] === 'esac' ? 1 : 0))
 		const argv = rawArgv.length > 0 ? rawArgv : via.includes('xargs') ? ['echo'] : []
 		if (argv.length > 0) {
+			const cmdPrefix = assignPrefix.length === 0 && first === at ? [] : [...assignPrefix, ...words.slice(first, at)]
 			const command: MutableCommand = {
-				argv, via, prefix: [...assignPrefix, ...words.slice(first, at)], redirects: shape.redirects, piped: shape.piped, grouped: shape.grouped || words[0] === '{', procSubst: shape.procSubst, depth,
+				argv, via, prefix: cmdPrefix, redirects: shape.redirects, piped: shape.piped, grouped: shape.grouped || words[0] === '{', procSubst: shape.procSubst, depth,
 				inside: shape.inside, holds: held, stdin: [], readsScript,
-				legacyPsEnv: /^legacy$/i.test(state.vars.get('COMMAND_MODE') ?? '') || /^bsd$/i.test(state.vars.get('PS_PERSONALITY') ?? ''),
+				legacyPsEnv: state.vars.size > 0 && (/^legacy$/i.test(state.vars.get('COMMAND_MODE') ?? '') || /^bsd$/i.test(state.vars.get('PS_PERSONALITY') ?? '')),
 				groupPiped: false,
 				...(shape.argProcSubstIn.length > 0 ? { argProcSubstIn: shape.argProcSubstIn } : {}),
 			}

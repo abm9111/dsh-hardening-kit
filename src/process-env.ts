@@ -536,19 +536,34 @@ function expandBraceSegment(raw: string, inProcCwd = false, inProcTree = false, 
 	return variants.flatMap((item) => (findInnerBrace(item) === undefined ? [item] : collapseRemainingBraces(item, inProcCwd, inProcTree, inRootCwd)))
 }
 
+const PLAIN_SAFE_WORD_RE = /^[A-Za-z0-9_+][A-Za-z0-9._+-]*$/
+const CWD_CLASS_CACHE = new Map<string, { readonly inProcCwd: boolean; readonly inProcTree: boolean; readonly inRootCwd: boolean }>()
+
+function classifyCwd(cwd: string): { readonly inProcCwd: boolean; readonly inProcTree: boolean; readonly inRootCwd: boolean } {
+	const cached = CWD_CLASS_CACHE.get(cwd)
+	if (cached !== undefined) return cached
+	const norm = normalizeProcPath(cwd)
+	const inProcCwd = isProcSearchRoot(norm) || isSensitiveProcPath(norm)
+	const folded = fold(norm)
+	const inProcTree = inProcCwd || folded === '/proc' || folded.startsWith('/proc/')
+	const inRootCwd = norm === '/'
+	const entry = { inProcCwd, inProcTree, inRootCwd }
+	if (CWD_CLASS_CACHE.size < 2048) CWD_CLASS_CACHE.set(cwd, entry)
+	return entry
+}
+
 function resolveProcTokens(raw: string, cwds: readonly string[], rules: GuardRules): string[] {
 	const bases = cwds.length > 0 ? cwds : [rules.home]
-	const inProcCwd = bases.some((cwd) => {
-		const norm = normalizeProcPath(cwd)
-		return isProcSearchRoot(norm) || isSensitiveProcPath(norm)
-	})
-	const inProcTree =
-		inProcCwd ||
-		bases.some((cwd) => {
-			const norm = fold(normalizeProcPath(cwd))
-			return norm === '/proc' || norm.startsWith('/proc/')
-		})
-	const inRootCwd = bases.some((cwd) => normalizeProcPath(cwd) === '/')
+	let inProcCwd = false
+	let inProcTree = false
+	let inRootCwd = false
+	for (const cwd of bases) {
+		const info = classifyCwd(cwd)
+		if (info.inProcCwd) inProcCwd = true
+		if (info.inProcTree) inProcTree = true
+		if (info.inRootCwd) inRootCwd = true
+	}
+	if (!inProcTree && !inRootCwd && PLAIN_SAFE_WORD_RE.test(raw)) return []
 	const out: string[] = []
 	const pushNorm = (rawPath: string): void => {
 		const norm = normalizeProcPath(rawPath)
@@ -1179,6 +1194,7 @@ function extractCommandStdinStream(grp: SimpleCommand): PipeTextStream {
 }
 
 function extractCommandDirectTexts(cmd: SimpleCommand): PipeTextStream {
+	if (cmd.argv.length <= 1 && cmd.stdin.length === 0 && cmd.redirects.length === 0) return EMPTY_PIPE_TEXTS
 	const out: string[] = []
 	const argv = unwrapMultiCallArgv(cmd.argv)
 	const rawBin = fold(posix.basename(argv[0] ?? ''))
@@ -1313,6 +1329,7 @@ function checkProcessDumpCommand(
 	debuggerDepth = 0,
 	pipedStream: PipeTextStream = EMPTY_PIPE_TEXTS,
 ): string | undefined {
+	if (bin !== 'gcore' && !GDB_BINS.has(bin) && bin !== 'lldb') return undefined
 	const argv = cmd.argv
 	const insideStream = cmd.inside.length > 0 ? collectInsideTexts(cmd.inside, new Set<SimpleCommand>()) : EMPTY_PIPE_TEXTS
 	const stdinTruncated = pipedStream.truncated || insideStream.truncated
@@ -1393,13 +1410,15 @@ function commandMentionsProcSearchRoot(
 	cmd: SimpleCommand,
 	cwds: readonly string[],
 	rules: GuardRules,
-	visited: Set<SimpleCommand>,
+	visited: Set<SimpleCommand> | undefined,
 	memo: Map<SimpleCommand, { proc: boolean; sensitiveLeaf: boolean }>,
 ): { proc: boolean; sensitiveLeaf: boolean } {
 	const cached = memo.get(cmd)
 	if (cached !== undefined) return cached
-	if (visited.has(cmd)) return { proc: false, sensitiveLeaf: false }
-	visited.add(cmd)
+	if (visited?.has(cmd) === true) return { proc: false, sensitiveLeaf: false }
+	const hasChildren = cmd.inside.length > 0 || cmd.holds.length > 0
+	const nextVisited = visited ?? (hasChildren ? new Set<SimpleCommand>() : undefined)
+	nextVisited?.add(cmd)
 	let proc = false
 	let sensitiveLeaf = false
 	const scanText = (text: string): void => {
@@ -1416,12 +1435,12 @@ function commandMentionsProcSearchRoot(
 	for (const redir of cmd.redirects) scanText(redir.target)
 	for (const body of cmd.stdin) scanText(body)
 	for (const child of cmd.inside) {
-		const res = commandMentionsProcSearchRoot(child, cwds, rules, visited, memo)
+		const res = commandMentionsProcSearchRoot(child, cwds, rules, nextVisited, memo)
 		if (res.proc) proc = true
 		if (res.sensitiveLeaf) sensitiveLeaf = true
 	}
 	for (const child of cmd.holds) {
-		const res = commandMentionsProcSearchRoot(child, cwds, rules, visited, memo)
+		const res = commandMentionsProcSearchRoot(child, cwds, rules, nextVisited, memo)
 		if (res.proc) proc = true
 		if (res.sensitiveLeaf) sensitiveLeaf = true
 	}
@@ -1633,7 +1652,7 @@ function visitCommands(
 			cmd,
 			cmdCwds,
 			rules,
-			new Set<SimpleCommand>(),
+			undefined,
 			prefixChdirs.length === 0 ? mentionsMemo : new Map<SimpleCommand, { proc: boolean; sensitiveLeaf: boolean }>(),
 		)
 		const prefixLegacy = cmd.prefix.some((w) => /^(?:command_mode=legacy|ps_personality=bsd)$/i.test(w))
@@ -1719,15 +1738,32 @@ function visitCommands(
 				}
 			}
 		}
-		for (const raw of [...cmd.prefix, ...cmd.argv, ...cmd.redirects.map((redir) => redir.target)]) {
-			if (procCandidates(raw).some((candidate) => isProcEnvironPath(candidate, cmdCwds, rules))) return 'a read of /proc process environment data'
+		const checkRawToken = (raw: string): string | undefined => {
+			for (const candidate of procCandidates(raw)) {
+				if (isProcEnvironPath(candidate, cmdCwds, rules)) return 'a read of /proc process environment data'
+			}
 			for (const ph of placeholders) {
 				if (!raw.includes(ph)) continue
 				const sub = raw.replaceAll(ph, UNKNOWN)
-				if (procCandidates(sub).some((candidate) => resolveProcTokens(candidate, cmdCwds, rules).some(isOpaqueProcPath))) {
-					return 'a read of /proc process environment data'
+				for (const candidate of procCandidates(sub)) {
+					if (resolveProcTokens(candidate, cmdCwds, rules).some(isOpaqueProcPath)) {
+						return 'a read of /proc process environment data'
+					}
 				}
 			}
+			return undefined
+		}
+		for (const raw of cmd.prefix) {
+			const hit = checkRawToken(raw)
+			if (hit !== undefined) return hit
+		}
+		for (const raw of cmd.argv) {
+			const hit = checkRawToken(raw)
+			if (hit !== undefined) return hit
+		}
+		for (const redir of cmd.redirects) {
+			const hit = checkRawToken(redir.target)
+			if (hit !== undefined) return hit
 		}
 		if (cmd.inside.some((child) => !visited.has(child))) {
 			const inside = visitCommands(

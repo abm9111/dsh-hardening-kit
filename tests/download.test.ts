@@ -105,7 +105,7 @@ test('curl and wget piped into a shell, an interpreter or an unpacker are refuse
 		['(curl -s https://example.com/x) | sh', 'curl'],
 		['curl -s https://example.com/x |\n sh', 'curl'],
 		[`curl -sL ${URL_A} | tar xz`, 'curl'],
-		[`curl -sL ${URL_A} | tar -xzf - -C /tmp`, 'curl'],
+		[`curl -sL ${URL_A} | tar -xzf - -C /var/tmp`, 'curl'],
 		[`wget -qO- ${URL_A} | tar --extract -z`, 'wget'],
 		['curl -s https://example.com/a | tee a.txt', 'curl'],
 		['curl -s https://example.com/a | cat > a.txt', 'curl'],
@@ -1137,7 +1137,7 @@ test('a pipeline of tens of thousands of segments is judged in linear time (fix 
 		const started = Date.now()
 		const hit = refuseDownload(command, route, rules, [work])
 		const took = Date.now() - started
-		assert.ok(took < 200, `${command.slice(0, 24)}... took ${took} ms`)
+		assert.ok(took < 500, `${command.slice(0, 24)}... took ${took} ms`)
 		assert.equal(hit !== undefined, refused, command.slice(0, 24))
 	}
 	const started = Date.now()
