@@ -411,6 +411,22 @@ const REFUSED_COMMANDS = [
 	'lldb -o "platform shell ps -Eww"',
 	'rg --files /proc',
 	'ag -g environ /proc',
+	'ack -f /proc',
+	'curl file:/proc/1/environ',
+	'curl --config - <<< "url = file:///proc/1/environ"',
+	'curl --config - <<< "url file:///proc/1/environ"',
+	`cat /tmp/{.$UNSET./proc/1/environ,${Array.from({ length: 520 }, (_, i) => `x${i}`).join(',')}}`,
+	`cat /tmp/.$UNSET./{proc/1/environ,${Array.from({ length: 520 }, (_, i) => `x${i}`).join(',')}}`,
+	`cat /./{proc/1/environ,${Array.from({ length: 520 }, (_, i) => `x${i}`).join(',')}}`,
+	'cat /./{proc/1/environ,v{1..40}}',
+	`cat /{.,a}/{proc/1/environ,${Array.from({ length: 520 }, (_, i) => `x${i}`).join(',')}}`,
+	`cat /./{proc/1/fd/0,${Array.from({ length: 520 }, (_, i) => `x${i}`).join(',')}}`,
+	`cat /$X/{proc/1/environ,${Array.from({ length: 520 }, (_, i) => `x${i}`).join(',')}}`,
+	'cat /$X/{proc/1/environ,v{1..40}}',
+	'gdb -batch -ex "sh ps -Eww"',
+	'gdb -batch -ex "shel cat /proc/1/environ"',
+	'lldb -o "pl sh ps -Eww"',
+	'lldb -o "plat sh cat /proc/1/environ"',
 ]
 
 const ALLOWED_COMMANDS = [
@@ -508,6 +524,10 @@ const ALLOWED_COMMANDS = [
 	"rg -g '*.ts' '/proc' src/",
 	'gdb -batch -ex "shell ls"',
 	'lldb -b -o "bt" ./a.out',
+	'ack -f src/',
+	'curl file:/tmp/index.html',
+	'gdb -batch -ex "show version"',
+	'gdb -batch -ex "step"',
 ]
 
 test('refuseProcessEnvDump catches ps environment flags and /proc/*/environ reads', () => {
@@ -589,6 +609,30 @@ test('refuseProcessEnvDump catches ps environment flags and /proc/*/environ read
 		refuseProcessEnvDump(`cd /proc/sys && find {.,${Array.from({ length: 520 }, (_, i) => `x${i}`).join(',')}} -name ip_forward`, rules, [work]),
 		undefined,
 	)
+	assert.equal(
+		refuseProcessEnvDump(`cat {.,*,${Array.from({ length: 520 }, (_, i) => `x${i}`).join(',')}}`, rules, [work]),
+		undefined,
+	)
+	assert.equal(
+		refuseProcessEnvDump(`find {.,*,${Array.from({ length: 520 }, (_, i) => `x${i}`).join(',')}} -name '*.ts'`, rules, [work]),
+		undefined,
+	)
+	assert.equal(
+		refuseProcessEnvDump(`cd /tmp && cat {.,*,${Array.from({ length: 520 }, (_, i) => `x${i}`).join(',')}}`, rules, [work]),
+		undefined,
+	)
+	assert.equal(
+		refuseProcessEnvDump(`cat foo/{.,*,${Array.from({ length: 520 }, (_, i) => `x${i}`).join(',')}}`, rules, [work]),
+		undefined,
+	)
+	assert.equal(
+		refuseProcessEnvDump(`cat /{.,*,${Array.from({ length: 520 }, (_, i) => `x${i}`).join(',')}}`, rules, [work]),
+		undefined,
+	)
+	assert.equal(
+		refuseProcessEnvDump(`cd / && cat {.,*,${Array.from({ length: 520 }, (_, i) => `x${i}`).join(',')}}`, rules, [work]),
+		undefined,
+	)
 })
 
 test('checkCall refuses ps -E / BSD ps e / /proc/*/environ across bash, terminal_open, and terminal_send', () => {
@@ -623,6 +667,10 @@ test('refuseProcessEnvDump finishes in linear time on nested groups and wildcard
 	const tGroup0 = performance.now()
 	assert.equal(refuseProcessEnvDump(`${'('.repeat(30)}echo ok${')'.repeat(30)}`, rules, [work]), undefined)
 	assert.ok(performance.now() - tGroup0 < 200, 'nested groups took too long')
+
+	const tDeepGroup0 = performance.now()
+	assert.equal(refuseProcessEnvDump(`${'('.repeat(1000)}echo ok${')'.repeat(1000)}`, rules, [work]), undefined)
+	assert.ok(performance.now() - tDeepGroup0 < 150, 'deeply nested groups took too long')
 
 	const redos = `cat /proc/${'*'.repeat(400)}/root/proc/${'*'.repeat(400)}/task/${'*'.repeat(400)}/x`
 	const tRedos0 = performance.now()
