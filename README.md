@@ -294,6 +294,11 @@ home); each became a unit test and a rule-2 check. A model run is a sample, not 
   about 1 MiB in all, and a read that takes longer than 750 ms stops: both are refused as too complex to read, for the path rules too.
 - `blockGuiAutomation` reads command text only: scripts already on disk executed via `python3 script.py` or
   `node script.js` are not read; pair it with an OS sandbox (`--sandbox`) for confinement.
+- `blockPrivateFetch` checks the `web_fetch` URL argument before the request leaves (blocking non-HTTP(S) schemes,
+  local or `.localhost`/`.local`/`.internal` hostnames, loopback/private/link-local IPv4 addresses, and IPv6
+  loopback/ULA/link-local/multicast literals along with IPv4-mapped, IPv4-compatible, IPv4-translated, NAT64, 6to4,
+  Teredo, and ISATAP embeddings). Because it inspects the URL string before the socket opens, it does not resolve
+  public hostnames through DNS (DNS rebinding) or follow HTTP `Location` redirects.
 - A path is resolved when the guard checks the call, and DSH opens it a moment later (the execute layer checks again
   just before the tool body). A command running in the background can swap a link in between, so the file DSH opens
   may not be the one that was checked: a time-of-check race. Only an OS sandbox that denies the path closes it.
@@ -436,7 +441,7 @@ Other DSH plugins cover parts of this, some of it better. Read them before choos
 | Project | What it has that this kit does not |
 |---|---|
 | [kenryu42/cc-safety-net](https://github.com/kenryu42/cc-safety-net) | Deep shell-command analysis, user rule files and a `doctor` command, across several agents. On DSH it uses one `tools.guard` layer, resolves real paths and the session folder, and fails closed. Use it beside this kit for commands. |
-| [devtdq1701/dsh-secret-guard](https://github.com/devtdq1701/dsh-secret-guard) | Tool-result redaction with taint tracking, a shell deny list, and a private-address block for `web_fetch` (this kit asks instead). It also resolves real paths and the session folder. |
+| [devtdq1701/dsh-secret-guard](https://github.com/devtdq1701/dsh-secret-guard) | Tool-result redaction with taint tracking, a shell deny list, and a private-address block for `web_fetch` (this kit also blocks private/local addresses by default via `blockPrivateFetch`, and can ask on data-carrying public URLs via `fetchAsk`). It also resolves real paths and the session folder. |
 | [FM112/dsh-secret-guard](https://github.com/FM112/dsh-secret-guard) | Redaction of 14 token formats in tool results |
 | [JohnXu22786/secret-guard](https://github.com/JohnXu22786/secret-guard) | Redaction, a JSONL audit journal, hot-reloaded rules, 77 tests in CI |
 | [scarletkc/dsh-no-telemetry](https://github.com/scarletkc/dsh-no-telemetry) | The source of this kit's fetch guard. It also ships as a DSH bundle with the telemetry rows and a verify script for the DSH desktop app (Windows-tested). |

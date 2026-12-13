@@ -48,10 +48,26 @@ const REFUSED_COMMANDS = [
 	'cat /proc/self/environ',
 	'cat /proc/self/./environ',
 	'cat /proc/1234/task/1234/environ',
+	'cat /proc/self/root/proc/1/environ',
+	'cat /proc/1/root/proc/1/environ',
 	'dd if=/proc/self/environ',
 	'grep -f/proc/self/environ foo',
 	'grep --file=/proc/self/environ foo',
 	"tr '\\0' '\\n' < /proc/1234/environ",
+	'busybox ps -E',
+	'/bin/busybox ps e',
+	'toybox ps auxe',
+	'cd /proc/1 && cat environ',
+	'cd /proc && cat 1/environ',
+	'find /proc -name environ -exec cat {} \\;',
+	"find /proc -path '*environ*'",
+	'python3 -c \'print(open("/proc/1/environ","rb").read())\'',
+	'python3 -c \'open("/proc/" + "self" + "/environ").read()\'',
+	'node -e \'console.log(require("fs").readFileSync("/proc/self/environ","utf8"))\'',
+	"ruby -e 'puts File.read(\"/proc/1/environ\")'",
+	"perl -e 'open F, \"/proc/1/environ\"; print <F>'",
+	'php -r \'echo file_get_contents("/proc/1/environ");\'',
+	"python3 - <<'PY'\nopen('/proc/1/environ').read()\nPY",
 ]
 
 const ALLOWED_COMMANDS = [
@@ -65,6 +81,15 @@ const ALLOWED_COMMANDS = [
 	'ps -o etime',
 	'ps -C sleep',
 	'ps -C grep',
+	'busybox ps aux',
+	'busybox ps -ef',
+	'toybox ps -o pid,comm',
+	"python3 -c 'print(1 + 1)'",
+	'python3 -m pytest -c pyproject.toml',
+	"node -e 'console.log(\"ok\")'",
+	"php -r 'echo 1;'",
+	'find /proc/sys -name ip_forward',
+	'find . -name environ',
 	'echo "ps -Eww"',
 	'grep "ps -E" notes.md',
 	'env -u NO_PROXY python3 app.py',
@@ -90,4 +115,39 @@ test('checkCall refuses ps -E / BSD ps e / /proc/*/environ across bash, terminal
 	for (const cmd of ALLOWED_COMMANDS) {
 		assert.equal(checkCall('bash', { command: cmd }, [work], rules), undefined, `checkCall(bash) false positive: ${cmd}`)
 	}
+})
+
+test('refuseProcessEnvDump catches ~/../../proc and relative traversal variants plus workdir /proc', () => {
+	const twoSegRules = buildRules({ home: '/opt/alice' })
+	assert.notEqual(refuseProcessEnvDump('cat ~/../../proc/1/environ', twoSegRules, ['/opt/alice/work']), undefined)
+	assert.notEqual(refuseProcessEnvDump('cat ~root/../proc/1/environ', twoSegRules, ['/opt/alice/work']), undefined)
+	assert.notEqual(refuseProcessEnvDump(`cat ${'../'.repeat(12)}proc/1/environ`, rules, [work]), undefined)
+	assert.notEqual(checkCall('bash', { command: 'cat environ', workdir: '/proc/1' }, [work], rules), undefined)
+	assert.notEqual(checkCall('bash', { command: 'cat ../../../opt/alice/../../proc/1/environ' }, ['/opt/alice/work'], twoSegRules), undefined)
+})
+
+test('checkCall refuses /proc/*/environ across file tools, grep, glob, and working_directory', () => {
+	const twoSegRules = buildRules({ home: '/opt/alice' })
+	for (const p of ['/proc/1/environ', '/proc/self/environ', '/proc/self/root/proc/1/environ']) {
+		assert.notEqual(checkCall('read', { file_path: p }, [work], rules), undefined, `read ${p}`)
+		assert.notEqual(checkCall('read_image', { file_path: p }, [work], rules), undefined, `read_image ${p}`)
+		assert.notEqual(checkCall('write', { file_path: p, content: 'x' }, [work], rules), undefined, `write ${p}`)
+		assert.notEqual(checkCall('edit', { file_path: p, old_string: 'a', new_string: 'b' }, [work], rules), undefined, `edit ${p}`)
+		assert.notEqual(checkCall('str_replace_editor', { command: 'view', path: p }, [work], rules), undefined, `str_replace_editor view ${p}`)
+		assert.notEqual(checkCall('str_replace_editor', { command: 'create', path: p, file_text: 'x' }, [work], rules), undefined, `str_replace_editor create ${p}`)
+		assert.notEqual(checkCall('working_directory', { path: p }, [work], rules), undefined, `working_directory ${p}`)
+		assert.notEqual(checkCall('grep', { path: p, pattern: 'KEY' }, [work], rules), undefined, `grep ${p}`)
+	}
+	assert.notEqual(checkCall('read', { file_path: '~/../../proc/1/environ' }, ['/opt/alice/work'], twoSegRules), undefined)
+	assert.notEqual(checkCall('read', { file_path: 'environ' }, ['/proc/1'], rules), undefined)
+	for (const root of ['/proc/1', '/proc/self', '/proc']) {
+		assert.notEqual(checkCall('grep', { path: root, pattern: 'KEY' }, [work], rules), undefined, `grep root ${root}`)
+	}
+	assert.notEqual(checkCall('glob', { path: '/proc/1', pattern: '*' }, [work], rules), undefined)
+	assert.notEqual(checkCall('glob', { pattern: '/proc/*/environ' }, [work], rules), undefined)
+	assert.equal(checkCall('read', { file_path: '/proc/cpuinfo' }, [work], rules), undefined)
+	assert.equal(checkCall('read', { file_path: 'environ' }, [work], rules), undefined)
+	assert.equal(checkCall('grep', { path: '/proc/sys/net', pattern: 'ipv4' }, [work], rules), undefined)
+	assert.equal(checkCall('grep', { path: work, pattern: 'KEY' }, [work], rules), undefined)
+	assert.equal(checkCall('glob', { path: work, pattern: '**/*.ts' }, [work], rules), undefined)
 })

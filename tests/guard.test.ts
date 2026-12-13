@@ -914,13 +914,23 @@ test('status.json reports protectWrite patterns and noEscalation', () => {
 	assert.equal(status.version, '0.2.0')
 })
 
-test('dump: configList and configFlag read a row config', async () => {
-	const { configFlag, configList } = await import('../src/dump.ts')
+test('dump: configList, configFlag, and guardConfigWarnings read a row config', async () => {
+	const { configFlag, configList, guardConfigWarnings } = await import('../src/dump.ts')
 	const row = ["- id: dsh-hardening-kit", "  name: '/x/lib/index.js'", '  config:', '    noEscalation: true', '    protectWrite:', "      - '/w/**/AGENTS.md'", '      - /w/memory/**', '    redact: true'].join('\n')
 	assert.deepEqual(configList(row, 'protectWrite'), ['/w/**/AGENTS.md', '/w/memory/**'])
 	assert.deepEqual(configList(row, 'extraRoots'), [])
 	assert.equal(configFlag(row, 'noEscalation'), true)
 	assert.equal(configFlag(row, 'protectSelf'), undefined)
+	assert.equal(configFlag('  blockPrivateFetch:false', 'blockPrivateFetch'), false)
+	assert.equal(configFlag('  fetchGuard: false # disabled', 'fetchGuard'), false)
+	assert.deepEqual(guardConfigWarnings(row), [])
+	const weakened = ['  onFailure:warn', '  blockPrivateFetch:false', '  fetchGuard: false # off', '  blockGuiAutomation:false'].join('\n')
+	assert.deepEqual(guardConfigWarnings(weakened), [
+		'hard failures are only logged',
+		'identity headers are not stripped',
+		'web_fetch can reach loopback and private network addresses',
+		'commands can drive OS GUI/Accessibility input',
+	])
 })
 
 // The default macOS volume treats `ſ` (long s) as `s`, `ß` as `ss` and NFC and NFD spellings as one name;
@@ -1590,11 +1600,22 @@ test('refusePrivateFetch and checkCall: loopback, private, link-local, internal,
 		'http://192.168.1.1/',
 		'http://[::1]:3080/',
 		'http://[::]/',
+		'http://[::127.0.0.1]/',
+		'http://[::192.168.0.1]/',
 		'http://[::ffff:127.0.0.1]/',
 		'http://[::ffff:169.254.169.254]/',
+		'http://[::ffff:0:127.0.0.1]/',
 		'http://[64:ff9b::127.0.0.1]/',
+		'http://[64:ff9b:1::1.1.1.1]/',
+		'http://[2002:a9fe:a9fe::]/',
+		'http://[2002:7f00:1::]/',
+		'http://[2001:0:4136:45ea::c0a8:101]/',
+		'http://[2001:0:4136:45ea::80ff:fffe]/',
+		'http://[::5efe:a01:101]/',
+		'http://[2606:4700::200:5efe:192.168.1.1]/',
 		'http://[fc00::1]/',
 		'http://[fe80::1]/',
+		'http://[fec0::1]/',
 		'file:///etc/passwd',
 	]
 	for (const url of blocked) {
@@ -1606,6 +1627,7 @@ test('refusePrivateFetch and checkCall: loopback, private, link-local, internal,
 		'https://example.com/docs',
 		'https://1.1.1.1/',
 		'https://[2606:4700:4700::1111]/',
+		'https://[2002:0101:0101::]/',
 	]
 	for (const url of allowed) {
 		assert.equal(refusePrivateFetch(url), undefined, `expected refusePrivateFetch to allow ${url}`)
@@ -1615,6 +1637,8 @@ test('refusePrivateFetch and checkCall: loopback, private, link-local, internal,
 	assert.equal(parseConfig({ blockPrivateFetch: false }).blockPrivateFetch, false)
 	assert.equal(parseConfig({}).blockPrivateFetch, true)
 	assert.throws(() => parseConfig({ blockPrivateFetch: 'yes' }), /blockPrivateFetch/)
+	assert.equal(mount().status().blockPrivateFetch, true)
+	assert.equal(mount({ config: { blockPrivateFetch: false } }).status().blockPrivateFetch, false)
 })
 
 test('extraRoots protects a single file from reads, command reads, and parent-folder grep', () => {

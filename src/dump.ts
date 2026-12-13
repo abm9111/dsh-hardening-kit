@@ -88,8 +88,33 @@ export function configList(rowText: string, key: string): string[] {
 
 /** A `true` or `false` set on `key:` in a row's own lines; `undefined` when the key is absent or holds anything else. */
 export function configFlag(rowText: string, key: string): boolean | undefined {
-	const value = rowText.split('\n').map((line) => keyPattern(key).exec(line)?.[2]?.trim()).find((found) => found !== undefined)
+	const value = rowText
+		.split('\n')
+		.map((line) => keyPattern(key).exec(line)?.[2]?.replace(/\s+#.*$/, '').trim())
+		.find((found) => found !== undefined)
 	return value === 'true' ? true : value === 'false' ? false : undefined
+}
+
+const WEAK_CONFIG_FLAGS: ReadonlyArray<readonly [string, string]> = [
+	['guardTraces', 'agent transcripts are readable'],
+	['redact', 'secrets in tool results reach the model'],
+	['fetchGuard', 'identity headers are not stripped'],
+	['protectSelf', 'the guard and DSH profiles are writable by the session'],
+	['blockPrivateFetch', 'web_fetch can reach loopback and private network addresses'],
+	['blockGuiAutomation', 'commands can drive OS GUI/Accessibility input'],
+]
+
+/** Weakening settings found in a `dsh-hardening-kit` config block; empty when all enabled defaults hold. */
+export function guardConfigWarnings(rowText: string): string[] {
+	const weak: string[] = []
+	if (/^\s*onFailure:\s*['"]?warn['"]?(?:\s+#.*)?$/m.test(rowText)) weak.push('hard failures are only logged')
+	for (const [key, why] of WEAK_CONFIG_FLAGS) {
+		if (configFlag(rowText, key) === false) weak.push(why)
+	}
+	const layers = /^\s*layers:\s*\[([^\]]*)\]/m.exec(rowText)?.[1]
+	if (layers !== undefined && !['pre', 'guard', 'execute'].every((layer) => new RegExp(`\\b${layer}\\b`).test(layers))) weak.push('not all three layers are mounted')
+	else if (layers === undefined && /^\s*layers:/m.test(rowText)) weak.push('the layers setting could not be read')
+	return weak
 }
 
 /** The permission preset new sessions start in, when the dump states one. */

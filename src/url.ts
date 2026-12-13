@@ -108,6 +108,10 @@ function expandIPv6(rawHost: string): readonly number[] | undefined {
 	return [...left, ...new Array<number>(missing).fill(0), ...right]
 }
 
+function ipv4FromGroups(hi: number, lo: number): IPv4 {
+	return [hi >> 8, hi & 0xff, lo >> 8, lo & 0xff]
+}
+
 function checkIPv6(rawHost: string): string | undefined {
 	const groups = expandIPv6(rawHost)
 	if (groups === undefined) return 'unrecognized IPv6 host'
@@ -118,12 +122,21 @@ function checkIPv6(rawHost: string): string | undefined {
 	if (loopback) return '::1 (loopback)'
 	if ((g0 & 0xfe00) === 0xfc00) return 'fc00::/7 (unique local IPv6)'
 	if ((g0 & 0xffc0) === 0xfe80) return 'fe80::/10 (link-local IPv6)'
+	if ((g0 & 0xffc0) === 0xfec0) return 'fec0::/10 (deprecated site-local IPv6)'
 	if ((g0 & 0xff00) === 0xff00) return 'ff00::/8 (multicast IPv6)'
+	if (g0 === 0x0064 && g1 === 0xff9b && g2 === 0x0001) return '64:ff9b:1::/48 (local-use NAT64)'
+	if (g0 === 0x2001 && g1 === 0x0000) return '2001::/32 (Teredo tunnel IPv6)'
+	if (g0 === 0x2002) {
+		const why = isPrivateIPv4(ipv4FromGroups(g1, g2))
+		if (why !== undefined) return why
+	}
 	const isMapped4 = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0xffff
+	const isCompat4 = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0
+	const isTranslated4 = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0xffff && g5 === 0
 	const isNat64 = g0 === 0x0064 && g1 === 0xff9b && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0
-	if (isMapped4 || isNat64) {
-		const embedded: IPv4 = [g6 >> 8, g6 & 0xff, g7 >> 8, g7 & 0xff]
-		return isPrivateIPv4(embedded) ?? undefined
+	const isIsatap = (g4 & 0xfcff) === 0 && g5 === 0x5efe
+	if (isMapped4 || isCompat4 || isTranslated4 || isNat64 || isIsatap) {
+		return isPrivateIPv4(ipv4FromGroups(g6, g7)) ?? undefined
 	}
 	return undefined
 }

@@ -39,7 +39,7 @@ import { installNetfence, netfenceProtectPaths, parseNetfence, resolveNetfence, 
 import { fileURLToPath } from 'node:url'
 import { refuseGuiAutomation } from './gui-automation.ts'
 import { buildRules, canonical, expandHome, fold, globPrefix, refuseCommand, refuseCommandPaths, refuseFile, refuseSearchRoot, resolveCandidates, type GuardRules } from './paths.ts'
-import { refuseProcessEnvDump } from './process-env.ts'
+import { refuseProcEnvironFile, refuseProcEnvironSearchRoot, refuseProcessEnvDump } from './process-env.ts'
 import { MARKER_PREFIX, type GitleaksRule } from './redact.ts'
 import { compileProtectWrite, matchesAny } from './protect-write.ts'
 import { Redactor } from './redactor.ts'
@@ -148,6 +148,8 @@ export interface GuardStatus {
 	readonly noEscalation: boolean
 	/** Whether commands that download or clone straight to disk are refused (config `downloadRoute`). */
 	readonly downloadRoute: boolean
+	/** Whether `web_fetch` calls targeting loopback, private, link-local, or internal addresses are refused. */
+	readonly blockPrivateFetch: boolean
 	/** `srt` when `dsh-guarded --sandbox` started DSH under sandbox-runtime; `srt-open-loopback` with local binding on. */
 	sandbox: SandboxMode
 	failure?: string
@@ -332,7 +334,7 @@ export function checkCall(tool: string, rawArgs: unknown, cwds: readonly string[
 	if (FILE_TOOLS.has(tool)) {
 		for (const field of ['file_path', 'path']) {
 			const path = text(args, field)
-			const why = path === undefined ? undefined : (adrift(path) ?? refuseFile(path, cwds, rules))
+			const why = path === undefined ? undefined : (adrift(path) ?? refuseFile(path, cwds, rules) ?? refuseProcEnvironFile(path, cwds, rules))
 			if (path !== undefined && why !== undefined) return refusal(tool, path, why)
 		}
 		return undefined
@@ -349,14 +351,14 @@ export function checkCall(tool: string, rawArgs: unknown, cwds: readonly string[
 		const literal = /^[^*?[{]*\//.exec(pattern)?.[0]
 		if ((prefix === undefined || pattern !== pattern.trim()) && literal !== undefined && !isAbsolute(literal)) roots.push(`${roots[0] ?? '.'}/${literal}`)
 		for (const root of roots) {
-			const why = adrift(root) ?? refuseSearchRoot(root, cwds, rules)
+			const why = adrift(root) ?? refuseSearchRoot(root, cwds, rules) ?? refuseProcEnvironSearchRoot(root, cwds, rules)
 			if (why !== undefined) return refusal(tool, root, why)
 		}
 		return undefined
 	}
 	if (tool === 'working_directory') {
 		const path = text(args, 'path') ?? text(args, 'directory')
-		const why = path === undefined ? undefined : (adrift(path) ?? refuseFile(path, cwds, rules))
+		const why = path === undefined ? undefined : (adrift(path) ?? refuseFile(path, cwds, rules) ?? refuseProcEnvironFile(path, cwds, rules))
 		return path !== undefined && why !== undefined ? refusal(tool, path, why) : undefined
 	}
 	if (tool === 'web_fetch' && policy.blockPrivateFetch !== false) {
@@ -394,7 +396,7 @@ export function checkCall(tool: string, rawArgs: unknown, cwds: readonly string[
 			const download = command === undefined || route === undefined ? undefined : refuseDownload(command, route, rules, commandCwds, undefined, known)
 			if (download !== undefined && route !== undefined) return downloadRefusal(tool, download, route)
 		}
-		const why = workdir === undefined ? undefined : refuseFile(workdir, known, rules)
+		const why = workdir === undefined ? undefined : (refuseFile(workdir, known, rules) ?? refuseProcEnvironFile(workdir, known, rules))
 		if (workdir !== undefined && why !== undefined) return refusal(tool, workdir, why)
 	}
 	return undefined
@@ -443,7 +445,7 @@ export function apply(ctx: GuardContext, raw?: unknown, hooks: GuardHooks = {}):
 	const status: GuardStatus = {
 		name, version: VERSION, pid: process.pid, startedAt: new Date().toISOString(), updatedAt: new Date().toISOString(), state: 'starting',
 		layers: [], selfTest: 'pending', degraded: [], fetchGuard: 'off', netfence: 'off', redaction: 'off', redactRules: 0,
-		protectWrite: config.protectWrite.length, noEscalation: config.noEscalation, downloadRoute: config.downloadRoute !== undefined,
+		protectWrite: config.protectWrite.length, noEscalation: config.noEscalation, downloadRoute: config.downloadRoute !== undefined, blockPrivateFetch: config.blockPrivateFetch,
 		sandbox: sandboxMode(process.env['DSH_HARDENING_SANDBOX']),
 		counts: { pre: 0, guard: 0, execute: 0, refused: 0, asked: 0, redacted: 0, withheld: 0, fenced: 0 },
 	}
@@ -511,7 +513,7 @@ export function apply(ctx: GuardContext, raw?: unknown, hooks: GuardHooks = {}):
 		holder[slot] = mine
 		const beat = setInterval(() => { if (holder[slot] === mine) writeStatus(); else clearInterval(beat) }, config.heartbeatMs)
 		beat.unref()
-		console.error(`dsh-hardening-kit: active (${rules.subpaths.length} folders, ${rules.files.length} files, traces ${config.guardTraces ? 'on' : 'off'}, web_fetch ask "${config.fetchAsk}", layers ${status.layers.join('+')}, self-test ${status.selfTest}, fetch guard ${status.fetchGuard}, netfence ${status.netfence}, redaction ${status.redaction}, sandbox ${status.sandbox}, self-protection ${protect.length > 0 ? 'on' : 'off'}, download route ${config.downloadRoute === undefined ? 'off' : 'on'})`)
+		console.error(`dsh-hardening-kit: active (${rules.subpaths.length} folders, ${rules.files.length} files, traces ${config.guardTraces ? 'on' : 'off'}, web_fetch ask "${config.fetchAsk}", layers ${status.layers.join('+')}, self-test ${status.selfTest}, fetch guard ${status.fetchGuard}, netfence ${status.netfence}, redaction ${status.redaction}, sandbox ${status.sandbox}, self-protection ${protect.length > 0 ? 'on' : 'off'}, download route ${config.downloadRoute === undefined ? 'off' : 'on'}, private fetch ${config.blockPrivateFetch ? 'blocked' : 'allowed'})`)
 	}
 	const deadline = setTimeout(() => {
 		if (!armed) {

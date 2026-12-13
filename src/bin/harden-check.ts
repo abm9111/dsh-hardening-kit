@@ -15,7 +15,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { runCanary, type CanaryResult } from '../canary.ts'
-import { configFlag, configList, defaultPreset, defaultPresetSandbox, findRows, parseRows, unlistedUploaders, type Row } from '../dump.ts'
+import { configFlag, configList, defaultPreset, defaultPresetSandbox, findRows, guardConfigWarnings, parseRows, unlistedUploaders, type Row } from '../dump.ts'
 
 type Level = 'PASS' | 'WARN' | 'FAIL'
 interface Check { readonly id: string; readonly level: Level; readonly detail: string }
@@ -37,12 +37,8 @@ const guards = findRows(rows, 'dsh-hardening-kit')
 const live = guards.filter((row) => row.state === 'enabled')
 add('guard-mounted', live.length > 0 ? 'PASS' : 'FAIL', live.length > 0 ? `enabled (${live[0]?.name})` : guards.length > 0 ? 'the row exists but is switched off or conditional' : 'no dsh-hardening-kit row in this profile')
 for (const row of live) {
-	const weak = [['onFailure: warn', 'hard failures are only logged'], ['guardTraces: false', 'agent transcripts are readable'], ['redact: false', 'secrets in tool results reach the model'], ['fetchGuard: false', 'identity headers are not stripped'], ['protectSelf: false', 'the guard and DSH profiles are writable by the session'], ['blockPrivateFetch: false', 'web_fetch can reach loopback and private network addresses'], ['blockGuiAutomation: false', 'commands can drive OS GUI/Accessibility input']].filter(([needle]) => row.text.includes(needle ?? ''))
-	// layers: only a list that leaves one of the three out weakens the guard (an explicit full list is fine).
-	const layers = /^\s*layers:\s*\[([^\]]*)\]/m.exec(row.text)?.[1]
-	if (layers !== undefined && !['pre', 'guard', 'execute'].every((layer) => new RegExp(`\\b${layer}\\b`).test(layers))) weak.push(['layers:', 'not all three layers are mounted'])
-	else if (layers === undefined && /^\s*layers:/m.test(row.text)) weak.push(['layers:', 'the layers setting could not be read'])
-	add('guard-config', weak.length === 0 ? 'PASS' : 'WARN', weak.length === 0 ? 'defaults (fail closed, three layers)' : weak.map(([, why]) => why).join('; '))
+	const weak = guardConfigWarnings(row.text)
+	add('guard-config', weak.length === 0 ? 'PASS' : 'WARN', weak.length === 0 ? 'defaults (fail closed, three layers)' : weak.join('; '))
 }
 
 // Static: telemetry and uploads
@@ -67,7 +63,7 @@ for (const [name, what] of riders) {
 }
 if (deepseekRoutes.length > 0) {
 	// No profile row turns these headers off; the kit's fetch guard strips them (on unless `fetchGuard: false`).
-	const stripping = live.some((row) => !row.text.includes('fetchGuard: false'))
+	const stripping = live.some((row) => configFlag(row.text, 'fetchGuard') !== false)
 	add('deepseek-identity-headers', stripping ? 'PASS' : 'WARN', stripping
 		? 'the kit\'s fetch guard strips x-deepseek-harness-* headers and dsh_* fields from DeepSeek API requests'
 		: 'DeepSeek API requests carry x-deepseek-harness-user-id and -session-id headers: mount the kit with fetchGuard on, or disable the DeepSeek routes')
