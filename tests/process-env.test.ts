@@ -427,6 +427,19 @@ const REFUSED_COMMANDS = [
 	'gdb -batch -ex "shel cat /proc/1/environ"',
 	'lldb -o "pl sh ps -Eww"',
 	'lldb -o "plat sh cat /proc/1/environ"',
+	'curl --config - <<EOF\nurl = file:///proc/1/environ\nEOF',
+	'curl -K - <<EOF\nurl = file:///proc/1/environ\nEOF',
+	'curl -K /dev/stdin <<EOF\nurl = file:///proc/1/environ\nEOF',
+	'wget -i - <<EOF\nfile:///proc/1/environ\nEOF',
+	'curl -K <(echo "url = file:///proc/1/environ")',
+	'wget -i <(echo "file:///proc/1/environ")',
+	'ack --match=environ /proc',
+	'ack --match environ /proc',
+	'gdb -batch -x <(echo "shell ps -Eww")',
+	'gdb -batch -x <(echo "attach 1")',
+	'gdb -batch -ix <(echo "sh ps -Eww")',
+	'lldb -s <(echo "pl sh ps -Eww")',
+	'lldb -S <(echo "attach 1")',
 ]
 
 const ALLOWED_COMMANDS = [
@@ -528,6 +541,10 @@ const ALLOWED_COMMANDS = [
 	'curl file:/tmp/index.html',
 	'gdb -batch -ex "show version"',
 	'gdb -batch -ex "step"',
+	'curl --config - <<EOF\nurl = file:///tmp/index.html\nEOF',
+	'ack --match=TODO src/',
+	'gdb -batch -x <(echo "bt")',
+	'lldb -s <(echo "bt")',
 ]
 
 test('refuseProcessEnvDump catches ps environment flags and /proc/*/environ reads', () => {

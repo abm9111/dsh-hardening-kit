@@ -1004,6 +1004,11 @@ function checkRecursiveProcSearch(bin: string, argv: readonly string[], cwds: re
 				i += 1
 			} else if (bin === 'ag' && arg.startsWith('--file-search-regex=')) {
 				sawExplicitPattern = true
+			} else if (bin === 'ack' && arg === '--match') {
+				sawExplicitPattern = true
+				i += 1
+			} else if (bin === 'ack' && arg.startsWith('--match=')) {
+				sawExplicitPattern = true
 			} else if (!arg.includes('=') && GREP_VALUE_LONG.has(arg)) {
 				i += 1
 			}
@@ -1078,6 +1083,22 @@ function hasDebuggerProcRead(text: string): boolean {
 	return false
 }
 
+function collectInsideTexts(commands: readonly SimpleCommand[], seen: Set<SimpleCommand>): string[] {
+	const out: string[] = []
+	for (const child of commands) {
+		if (seen.has(child)) continue
+		seen.add(child)
+		for (const arg of child.argv.slice(1)) out.push(arg)
+		for (const body of child.stdin) out.push(body)
+		for (const redir of child.redirects) {
+			if (redir.op === '<<<') out.push(redir.target)
+		}
+		if (child.inside.length > 0) out.push(...collectInsideTexts(child.inside, seen))
+		if (child.holds.length > 0) out.push(...collectInsideTexts(child.holds, seen))
+	}
+	return out
+}
+
 function hasDebuggerShellBypass(
 	text: string,
 	shellRe: RegExp,
@@ -1086,7 +1107,7 @@ function hasDebuggerShellBypass(
 	debuggerDepth: number,
 ): boolean {
 	if (debuggerDepth >= 2) return false
-	for (const line of text.split(/\r?\n/)) {
+	for (const line of text.split(/\r?\n|\\n/)) {
 		const m = shellRe.exec(line)
 		const shellCmd = m?.[1]?.trim()
 		if (shellCmd === undefined || shellCmd === '') continue
@@ -1130,7 +1151,8 @@ function checkProcessDumpCommand(
 	debuggerDepth = 0,
 ): string | undefined {
 	const argv = cmd.argv
-	const inlineStdin = [...cmd.redirects.filter((r) => r.op === '<<<').map((r) => r.target), ...cmd.stdin]
+	const insideTexts = cmd.inside.length > 0 ? collectInsideTexts(cmd.inside, new Set<SimpleCommand>()) : []
+	const inlineStdin = [...cmd.redirects.filter((r) => r.op === '<<<').map((r) => r.target), ...cmd.stdin, ...insideTexts]
 	if (bin === 'gcore') {
 		const onlyInfo = argv.slice(1).every((arg) => arg === '--help' || arg === '-h' || arg === '--version' || arg === '-v' || arg === '-V')
 		return onlyInfo ? undefined : 'a process-memory dump command (gcore)'
@@ -1473,6 +1495,22 @@ function visitCommands(
 			if (SCRIPT_INTERPRETER_RE.test(effectiveBin)) {
 				const why = checkInterpreterProcEnviron(effectiveBin, effectiveCmd)
 				if (why !== undefined) return why
+			}
+			if (effectiveBin === 'curl' || effectiveBin === 'wget') {
+				const bodyLines: string[] = []
+				for (const body of cmd.stdin) {
+					for (const line of body.split(/\r?\n/)) bodyLines.push(line)
+				}
+				if (cmd.inside.length > 0) {
+					for (const inner of collectInsideTexts(cmd.inside, new Set<SimpleCommand>())) {
+						for (const line of inner.split(/\r?\n/)) bodyLines.push(line)
+					}
+				}
+				for (const line of bodyLines) {
+					if (procCandidates(line).some((candidate) => isProcEnvironPath(candidate, cmdCwds, rules))) {
+						return 'a read of /proc process environment data'
+					}
+				}
 			}
 		}
 		for (const raw of [...cmd.prefix, ...cmd.argv, ...cmd.redirects.map((redir) => redir.target)]) {
