@@ -251,6 +251,29 @@ const REFUSED_COMMANDS = [
 	'find -f/proc -name environ',
 	'cat /proc/1/enviro{m..o}',
 	'cat /proc/1/{d..f}d/0',
+	'cat /[p]roc/1/environ',
+	'cat /pro?/1/environ',
+	'cat /p*c/1/environ',
+	'find /[p]roc -name environ',
+	'rg API /[p]roc',
+	`cat /{proc,${Array.from({ length: 32 }, (_, i) => `x${i}`).join(',')}}/1/environ`,
+	`find /{proc,${Array.from({ length: 32 }, (_, i) => `x${i}`).join(',')}} -name environ`,
+	'cat /{,a}{,b}{,c}{,d}{,p}roc/1/environ',
+	'cat /{,y}{p,x}{r,x}{o,x}{c,x}/1/environ',
+	'cat /$X/proc/1/environ',
+	'cat /${X}/proc/1/environ',
+	'cat /${X}proc/1/environ',
+	'find /$X/proc -name environ',
+	'echo "" | xargs -I{} cat /{}/proc/1/environ',
+	'xargs -a /proc/1/environ echo',
+	'xargs -a/proc/1/environ echo',
+	'xargs --arg-file=/proc/1/environ echo',
+	'xargs -a /proc/1/environ',
+	'cd / && find -- proc/1 -name environ',
+	'cd / && find -H -- proc -name environ',
+	'echo /proc/1 | xargs -I{} cat {}/env*',
+	'echo /proc/1 | xargs -I{} cat {}/[e]nviron',
+	'echo /proc/1 | xargs -I{} cat {}/enviro{m..o}',
 ]
 
 const ALLOWED_COMMANDS = [
@@ -326,6 +349,11 @@ const ALLOWED_COMMANDS = [
 	`echo {${Array.from({ length: 33 }, (_, i) => `a${i}/b${i}`).join(',')}}`,
 	'cat /proc/1/status{a..z}',
 	'(echo /proc | (echo ok); xargs find -name environ <<< src)',
+	'cat /tmp/$DIR/README.md',
+	'cat /tmp/$DIR/environ',
+	'echo /proc/1 | xargs -I{} cat {}/status*',
+	`find /{foo,${Array.from({ length: 32 }, (_, i) => `x${i}`).join(',')}} -name '*.ts'`,
+	'find -- src -name "*.ts"',
 ]
 
 test('refuseProcessEnvDump catches ps environment flags and /proc/*/environ reads', () => {
@@ -335,6 +363,8 @@ test('refuseProcessEnvDump catches ps environment flags and /proc/*/environ read
 	for (const cmd of ALLOWED_COMMANDS) {
 		assert.equal(refuseProcessEnvDump(cmd, rules, [work]), undefined, `unexpected refusal: ${cmd}`)
 	}
+	assert.equal(refuseProcessEnvDump('cat /$DIR/README.md', rules, [work]), undefined)
+	assert.equal(refuseProcessEnvDump('cat /$DIR/environ', rules, [work]), undefined)
 })
 
 test('checkCall refuses ps -E / BSD ps e / /proc/*/environ across bash, terminal_open, and terminal_send', () => {

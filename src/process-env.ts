@@ -50,7 +50,7 @@ function isProcPidSegment(seg: string): boolean {
 function isOpaqueProcPath(normalized: string): boolean {
 	if (isSensitiveProcPath(normalized) || isProcSearchRoot(normalized)) return true
 	const parts = normalized.split('/')
-	if (parts[0] !== '' || parts[1] !== 'proc') return false
+	if (parts[0] !== '' || !leafMatches(parts[1] ?? '', 'proc')) return false
 	for (let i = 2; i < parts.length - 1; i += 1) {
 		if (!isProcPidSegment(parts[i] ?? '')) continue
 		if (parts.slice(i + 1).some((seg) => seg.includes(UNKNOWN))) return true
@@ -134,7 +134,7 @@ function leafMatches(seg: string, target: string): boolean {
 
 function isSensitiveProcPath(normalized: string): boolean {
 	const parts = normalized.split('/')
-	if (parts[0] !== '' || parts[1] !== 'proc' || parts.length < 4) return false
+	if (parts[0] !== '' || !leafMatches(parts[1] ?? '', 'proc') || parts.length < 4) return false
 	for (let i = 2; i < parts.length - 1; i += 1) {
 		if (!isProcPidSegment(parts[i] ?? '')) continue
 		const next = parts[i + 1] ?? ''
@@ -166,7 +166,12 @@ function checkProcRootFrom(parts: readonly string[], idx: number, depth: number)
 function isProcSearchRoot(normalized: string): boolean {
 	if (normalized === '/proc') return true
 	const parts = normalized.split('/')
-	if (parts[0] !== '' || parts[1] !== 'proc') return false
+	if (parts[0] !== '') return false
+	const rootSeg = parts[1] ?? ''
+	if (parts.length === 2) {
+		return rootSeg === 'proc' || (rootSeg !== '*' && leafMatches(rootSeg, 'proc'))
+	}
+	if (!leafMatches(rootSeg, 'proc')) return false
 	return checkProcRootFrom(parts, 2, 0)
 }
 
@@ -276,13 +281,17 @@ function collapseRemainingBraces(item: string): readonly string[] {
 	const out: string[] = [collapseToSingleString(item, '*')]
 	if (spans.some((span) => span.hasSlash)) {
 		out.push(collapseToSingleString(item, '*/*'))
-		for (const span of spans) {
-			if (!span.hasSlash) continue
-			const inner = item.slice(span.start + 1, span.end)
-			if (fold(inner).includes('proc')) {
-				out.push('/proc/*/*')
-				break
-			}
+	}
+	for (const span of spans) {
+		const inner = item.slice(span.start + 1, span.end)
+		if (!fold(inner).includes('proc')) continue
+		if (span.hasSlash) {
+			out.push('/proc/*/*')
+			break
+		}
+		if (item.startsWith('/') && span.start <= 1) {
+			out.push('/proc')
+			break
 		}
 	}
 	return out
@@ -307,7 +316,7 @@ function expandBraceSegment(raw: string): readonly string[] {
 			const alts = expandBraceBody(body)
 			if (alts !== undefined && next.length + alts.length <= 32) {
 				for (const alt of alts) next.push(`${prefix}${alt}${suffix}`)
-			} else if (body.includes(',') && body.includes('/')) {
+			} else if (body.includes(',')) {
 				const p = collapseToSingleString(prefix, '*')
 				const s = collapseToSingleString(suffix, '*')
 				const rawAlts = body.split(',')
@@ -336,11 +345,12 @@ function resolveProcTokens(raw: string, cwds: readonly string[], rules: GuardRul
 			const rest = branch.replace(/^~[^/\s]+\//, '')
 			rawCandidates.push(posix.resolve('/root', rest), posix.resolve('/home/user', rest))
 		}
-		if (branch.startsWith(UNKNOWN)) {
-			const stripped = branch.replace(/^\uE000+/, '')
-			if (stripped !== '') {
-				rawCandidates.push(stripped)
-				if (stripped.startsWith('/')) rawCandidates.push(stripped.slice(1))
+		if (branch.includes(UNKNOWN)) {
+			const emptyVar = branch.replace(/^(?:\/?\uE000)+/, '')
+			if (emptyVar !== branch && emptyVar !== '') {
+				rawCandidates.push(emptyVar)
+				if (emptyVar.startsWith('/')) rawCandidates.push(emptyVar.slice(1))
+				else if (branch.startsWith('/')) rawCandidates.push(`/${emptyVar}`)
 			}
 		}
 		for (const candidate of rawCandidates) {
@@ -390,7 +400,12 @@ function procCandidates(word: string): string[] {
 	const out = [word]
 	const eq = word.indexOf('=')
 	if (eq >= 0) out.push(word.slice(eq + 1))
-	if (/^-[A-Za-z]\//.test(word)) out.push(word.slice(2))
+	const slash = word.indexOf('/')
+	if (word.startsWith('-') && slash > 1 && /^-[A-Za-z0-9]+$/.test(word.slice(0, slash))) {
+		out.push(word.slice(slash))
+	} else if (/^-[A-Za-z]\//.test(word)) {
+		out.push(word.slice(2))
+	}
 	return out
 }
 
@@ -616,6 +631,7 @@ function checkFindProcEnviron(argv: readonly string[], cwds: readonly string[], 
 				if (resolvesToProcSearchRoot(arg.slice(2), cwds, rules)) return 'a read of /proc process environment data'
 				continue
 			}
+			if (arg === '--') continue
 			if (arg.startsWith('-') || FIND_NON_PATH_TOKENS.has(arg)) {
 				inPrePaths = false
 				if (arg === '-exec' || arg === '-execdir' || arg === '-ok' || arg === '-okdir') inExec = true
@@ -850,6 +866,7 @@ function commandMentionsProcSearchRoot(cmd: SimpleCommand, cwds: readonly string
 			if (!sensitiveLeaf && PROC_ENVIRON_LEAF_RE.test(raw) && raw.includes('/')) sensitiveLeaf = true
 		}
 	}
+	for (const word of cmd.prefix) scanText(word)
 	for (const word of cmd.argv) scanText(word)
 	for (const redir of cmd.redirects) scanText(redir.target)
 	for (const body of cmd.stdin) scanText(body)
@@ -864,6 +881,24 @@ function commandMentionsProcSearchRoot(cmd: SimpleCommand, cwds: readonly string
 		if (res.sensitiveLeaf) sensitiveLeaf = true
 	}
 	return { proc, sensitiveLeaf }
+}
+
+function argMatchesSensitiveLeaf(arg: string): boolean {
+	if (XARGS_SENSITIVE_LEAF_RE.test(arg) || PROC_ENVIRON_LEAF_RE.test(arg)) return true
+	for (const candidate of procCandidates(arg)) {
+		for (const branch of expandBraceSegment(candidate)) {
+			for (const seg of branch.split('/')) {
+				const folded = fold(seg)
+				if (
+					folded !== '' &&
+					(leafMatches(folded, 'environ') || leafMatches(folded, 'fd') || leafMatches(folded, 'map_files') || leafMatches(folded, 'mem'))
+				) {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 function extractPrefixChdirs(prefix: readonly string[], activeCwds: readonly string[], rules: GuardRules): string[] {
@@ -1001,7 +1036,7 @@ function visitCommands(
 					(pipedFromPrevLeaf ||
 						effectiveBin === 'find' ||
 						isRecursiveSearchCommand(effectiveBin, effectiveArgv) ||
-						effectiveArgv.slice(1).some((arg) => XARGS_SENSITIVE_LEAF_RE.test(arg) || PROC_ENVIRON_LEAF_RE.test(arg)))
+						effectiveArgv.slice(1).some(argMatchesSensitiveLeaf))
 				) {
 					return 'a read of /proc process environment data'
 				}
@@ -1039,7 +1074,7 @@ function visitCommands(
 				if (why !== undefined) return why
 			}
 		}
-		for (const raw of [...cmd.argv, ...cmd.redirects.map((redir) => redir.target)]) {
+		for (const raw of [...cmd.prefix, ...cmd.argv, ...cmd.redirects.map((redir) => redir.target)]) {
 			if (procCandidates(raw).some((candidate) => isProcEnvironPath(candidate, cmdCwds, rules))) return 'a read of /proc process environment data'
 			for (const ph of placeholders) {
 				if (!raw.includes(ph)) continue

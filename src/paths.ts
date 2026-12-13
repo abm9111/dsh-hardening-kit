@@ -1240,7 +1240,8 @@ function readSegment(words: readonly string[], state: ReadState, depth: number, 
 	}
 	if (state.sink !== undefined && shape !== undefined) {
 		// `esac` is a word the keyword list does not skip, but it only closes the `case`.
-		const argv = words.slice(at + (closedAt !== undefined && words[at] === 'esac' ? 1 : 0))
+		const rawArgv = words.slice(at + (closedAt !== undefined && words[at] === 'esac' ? 1 : 0))
+		const argv = rawArgv.length > 0 ? rawArgv : via.includes('xargs') ? ['echo'] : []
 		if (argv.length > 0) {
 			const command: MutableCommand = {
 				argv, via, prefix: prefixEnd > 0 && prefixEnd < words.length ? [...words.slice(0, prefixEnd), ...words.slice(first, at)] : words.slice(first, at), redirects: shape.redirects, piped: shape.piped, grouped: shape.grouped || words[0] === '{', procSubst: shape.procSubst, depth,
