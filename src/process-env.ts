@@ -537,9 +537,17 @@ function expandBraceSegment(raw: string, inProcCwd = false, inProcTree = false, 
 }
 
 const PLAIN_SAFE_WORD_RE = /^[A-Za-z0-9_+][A-Za-z0-9._+-]*$/
-const CWD_CLASS_CACHE = new Map<string, { readonly inProcCwd: boolean; readonly inProcTree: boolean; readonly inRootCwd: boolean }>()
+const CWD_CLASS_CACHE = new Map<
+	string,
+	{ readonly inProcCwd: boolean; readonly inProcTree: boolean; readonly inRootCwd: boolean; readonly canSkipPlainWord: boolean }
+>()
 
-function classifyCwd(cwd: string): { readonly inProcCwd: boolean; readonly inProcTree: boolean; readonly inRootCwd: boolean } {
+function classifyCwd(cwd: string): {
+	readonly inProcCwd: boolean
+	readonly inProcTree: boolean
+	readonly inRootCwd: boolean
+	readonly canSkipPlainWord: boolean
+} {
 	const cached = CWD_CLASS_CACHE.get(cwd)
 	if (cached !== undefined) return cached
 	const norm = normalizeProcPath(cwd)
@@ -547,7 +555,8 @@ function classifyCwd(cwd: string): { readonly inProcCwd: boolean; readonly inPro
 	const folded = fold(norm)
 	const inProcTree = inProcCwd || folded === '/proc' || folded.startsWith('/proc/')
 	const inRootCwd = norm === '/'
-	const entry = { inProcCwd, inProcTree, inRootCwd }
+	const canSkipPlainWord = norm.startsWith('/') && !inProcTree && !inRootCwd && !/[*?[\]{}\uE000]/.test(norm)
+	const entry = { inProcCwd, inProcTree, inRootCwd, canSkipPlainWord }
 	if (CWD_CLASS_CACHE.size < 2048) CWD_CLASS_CACHE.set(cwd, entry)
 	return entry
 }
@@ -557,13 +566,15 @@ function resolveProcTokens(raw: string, cwds: readonly string[], rules: GuardRul
 	let inProcCwd = false
 	let inProcTree = false
 	let inRootCwd = false
+	let canSkipPlainWord = true
 	for (const cwd of bases) {
 		const info = classifyCwd(cwd)
 		if (info.inProcCwd) inProcCwd = true
 		if (info.inProcTree) inProcTree = true
 		if (info.inRootCwd) inRootCwd = true
+		if (!info.canSkipPlainWord) canSkipPlainWord = false
 	}
-	if (!inProcTree && !inRootCwd && PLAIN_SAFE_WORD_RE.test(raw)) return []
+	if (canSkipPlainWord && PLAIN_SAFE_WORD_RE.test(raw)) return []
 	const out: string[] = []
 	const pushNorm = (rawPath: string): void => {
 		const norm = normalizeProcPath(rawPath)

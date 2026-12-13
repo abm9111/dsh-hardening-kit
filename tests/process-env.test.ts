@@ -529,6 +529,11 @@ const REFUSED_COMMANDS = [
 	'env --split-string=cat <(echo "attach 1") | gdb -batch',
 	'env -S "cat" <(printf "url=file:///proc/1/environ\\n") | curl -K -',
 	'env -S "echo ok; cat" <(echo "attach 1") | gdb -batch',
+	'cd /* && rg API 1',
+	'cd /* && find 1',
+	'cd /* && rg API self',
+	'cd /p*/1/root/2 && cat environ',
+	'cd /[p]roc/1/root/2 && cat environ',
 ]
 
 const ALLOWED_COMMANDS = [
