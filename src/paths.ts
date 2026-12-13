@@ -539,6 +539,7 @@ function readCommand(text: string, state: ReadState, depth: number): string | un
 	let opened: HereDoc[] = []
 	let groupOpen = false
 	let procSubst = false
+	let wordInProcSubst: MutableCommand[] = []
 	const owed: HereDoc[] = []
 	const groups: Group[] = []
 	let closed: { readonly start: number; readonly end: number; readonly piped: boolean } | undefined
@@ -554,11 +555,16 @@ function readCommand(text: string, state: ReadState, depth: number): string | un
 				}
 			}
 			else {
-				redirects.push({ fd: waiting.fd, op: waiting.op, target: current })
+				redirects.push(
+					wordInProcSubst.length > 0
+						? { fd: waiting.fd, op: waiting.op, target: current, procSubstIn: wordInProcSubst }
+						: { fd: waiting.fd, op: waiting.op, target: current },
+				)
 				if (waiting.op === '<<' || waiting.op === '<<-') opened.push({ fd: waiting.fd, delim: current, strip: waiting.op === '<<-', quoted: escaped })
 				waiting = undefined
 			}
 		}
+		wordInProcSubst = []
 		current = ''
 		started = false
 		escaped = false
@@ -645,7 +651,9 @@ function readCommand(text: string, state: ReadState, depth: number): string | un
 		if (sink !== undefined && (c === '<' || c === '>' || (c === '&' && text[i + 1] === '>'))) {
 			// `<(cmd)` and `>(cmd)` run the command and stand for a path.
 			if (c !== '&' && text[i + 1] === '(') {
+				const before = frame.length
 				const [value, end] = parenSubstitution(text, i + 1, state, depth, frame)
+				if (c === '<') wordInProcSubst.push(...frame.slice(before))
 				add(value)
 				procSubst = true
 				i = end
@@ -1526,7 +1534,7 @@ export function refuseCommand(command: string, rules: GuardRules): string | unde
 }
 
 /** One redirection of a simple command: `2> f` is fd `2`, op `>`, target `f`; `&> f` has fd `` and op `&>`. */
-export interface Redirect { readonly fd: string; readonly op: string; readonly target: string }
+export interface Redirect { readonly fd: string; readonly op: string; readonly target: string; readonly procSubstIn?: readonly SimpleCommand[] }
 
 /**
  * One simple command as the reader sees it, for a rule that judges a command by what it runs and not by the paths it names.

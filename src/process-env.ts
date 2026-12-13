@@ -1163,21 +1163,18 @@ function extractStdinRedirects(cmd: SimpleCommand): string[] {
 	return out
 }
 
-function hasStdinProcessSubst(cmd: SimpleCommand): boolean {
-	return (
-		cmd.procSubst &&
-		cmd.inside.length > 0 &&
-		cmd.redirects.some((r) => (r.op === '<' || r.op === '<>') && (r.fd === '' || r.fd === '0'))
-	)
-}
-
 function extractGroupStdinStream(grp: SimpleCommand): PipeTextStream {
 	const direct = extractStdinRedirects(grp)
-	const hasProc = hasStdinProcessSubst(grp)
-	if (direct.length === 0 && !hasProc) return EMPTY_PIPE_TEXTS
+	const procSubstCmds: SimpleCommand[] = []
+	for (const r of grp.redirects) {
+		if ((r.op === '<' || r.op === '<>') && (r.fd === '' || r.fd === '0') && r.procSubstIn !== undefined) {
+			procSubstCmds.push(...r.procSubstIn)
+		}
+	}
+	if (direct.length === 0 && procSubstCmds.length === 0) return EMPTY_PIPE_TEXTS
 	const acc = createAccumulator()
 	if (direct.length > 0) appendStreamToAccumulator(acc, { texts: direct, truncated: false })
-	if (hasProc) appendStreamToAccumulator(acc, collectInsideTexts(grp.inside, new Set<SimpleCommand>()))
+	if (procSubstCmds.length > 0) appendStreamToAccumulator(acc, collectInsideTexts(procSubstCmds, new Set<SimpleCommand>()))
 	return { texts: acc.emitted, truncated: acc.truncated }
 }
 
@@ -1239,7 +1236,7 @@ function catReadsStdin(args: readonly string[]): boolean {
 			afterDash = true
 			continue
 		}
-		if (isStdinPath(arg)) return true
+		if (isStdinPath(arg) || arg === UNKNOWN) return true
 		if (afterDash || !arg.startsWith('-')) hasFileOperand = true
 	}
 	return !hasFileOperand
@@ -1574,7 +1571,7 @@ function visitCommands(
 	const groupsStartingAt = new Map<SimpleCommand, SimpleCommand[]>()
 	for (let k = unvisited.length - 1; k >= 0; k -= 1) {
 		const candidate = unvisited[k]
-		if (candidate?.argv[0] !== GROUP) continue
+		if (candidate?.argv[0] !== GROUP || ownedHere.has(candidate)) continue
 		const rawFirst = candidate.holds[0]
 		if (rawFirst === undefined) continue
 		const startIdx = indexInUnvisited.get(rawFirst)
@@ -1583,6 +1580,8 @@ function visitCommands(
 				? nextVisible[startIdx]
 				: candidate.holds.find((c) => !ownedHere.has(c) && !visited.has(c))
 		if (firstHeld === undefined || firstHeld === candidate) continue
+		const firstIdx = indexInUnvisited.get(firstHeld)
+		if (firstIdx !== undefined && firstIdx >= k) continue
 		const list = groupsStartingAt.get(firstHeld)
 		if (list !== undefined) list.push(candidate)
 		else groupsStartingAt.set(firstHeld, [candidate])

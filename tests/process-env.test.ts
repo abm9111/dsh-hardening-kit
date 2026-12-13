@@ -511,6 +511,10 @@ const REFUSED_COMMANDS = [
 	'echo "attach 1" | { cat; } 3< <(echo "bt") | gdb -batch',
 	"printf '%*s%s\\n' 0 'url=file:///proc/' '1/environ' | curl -K -",
 	"printf '%*.*s%s\\n' 0 18 'url=file:///proc/' '1/environ' | curl -K -",
+	'echo "attach 1" | cat - $( (true) <<< "bt" ) | gdb -batch',
+	'echo "attach 1" | tee $( (true) <<< "bt" ) | gdb -batch',
+	'echo "attach 1" | { cat; } < /dev/stdin 2> >(grep -v bt) | gdb -batch',
+	'echo "attach 1" | { cat $(true); } | gdb -batch',
 ]
 
 const ALLOWED_COMMANDS = [
@@ -629,6 +633,10 @@ const ALLOWED_COMMANDS = [
 	'echo "attach 1" | ((cat)) <<< "bt" | gdb -batch ./a.out',
 	'echo "attach 1" | { cat; } < <(echo "bt") | gdb -batch ./a.out',
 	'{ gdb -batch ./a.out; } < <(echo "bt")',
+	'echo $( (true) <<< "attach 1" ); gdb -batch',
+	'bash -c "(true) <<< \\"attach 1\\""; gdb -batch ./a.out',
+	'{ gdb -batch ./a.out; } < /dev/null 2> >(grep -v "attach 1")',
+	'{ gdb -batch ./a.out; } < <(echo "bt") 2> >(grep -v "attach 1")',
 ]
 
 test('refuseProcessEnvDump catches ps environment flags and /proc/*/environ reads', () => {
