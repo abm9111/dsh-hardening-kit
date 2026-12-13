@@ -1,5 +1,5 @@
 import { posix } from 'node:path'
-import { expandHome, fold, readCommands, resolveCandidates, stripFirmlink, stripOpenPrefixes, type GuardRules, type SimpleCommand } from './paths.ts'
+import { expandHome, fold, readCommands, resolveCandidates, stripFirmlink, stripOpenPrefixes, UNKNOWN, type GuardRules, type SimpleCommand } from './paths.ts'
 
 const PS_VALUE_SHORT = new Set(['p', 'o', 'O', 'u', 'U', 'G', 'g', 't', 's', 'k'])
 const PS_VALUE_LONG = new Set([
@@ -21,11 +21,11 @@ const PS_VALUE_LONG = new Set([
 const PS_BSD_VALUE = new Set(['p', 'o', 'O', 'U', 'G', 't', 'k'])
 const MULTI_CALL_BINS = new Set(['busybox', 'toybox'])
 const SCRIPT_INTERPRETER_RE = /^(?:python(?:\d+(?:\.\d+)*)?|node|bun|deno|ruby|perl|php|swift|lua(?:\d+(?:\.\d+)*)?|luajit|gawk|mawk|nawk|awk)$/
-const PROC_PID = '(?:\\d+|self|thread-self|[^/]*[*?\\[][^/]*)'
+const PROC_PID = `(?:\\d+|self|thread-self|[^/]*[*?\\[${UNKNOWN}][^/]*)`
 const PROC_ENVIRON_RE = new RegExp(`^\\/proc\\/(?:.+\\/)?${PROC_PID}(?:\\/task\\/${PROC_PID})?\\/environ$`)
 const PROC_FD_MAP_MEM_RE = new RegExp(`^\\/proc\\/(?:.+\\/)?${PROC_PID}(?:\\/task\\/${PROC_PID})?\\/(?:fd|map_files|mem)(?:\\/.*)?$`)
 const PROC_SEARCH_ROOT_RE = new RegExp(`^\\/proc(?:\\/${PROC_PID}(?:\\/task(?:\\/${PROC_PID})?|\\/fd|\\/map_files|\\/root(?:\\/proc(?:\\/${PROC_PID}(?:\\/task(?:\\/${PROC_PID})?|\\/fd|\\/map_files)?)?)?)?)?$`)
-const INLINE_PROC_ENVIRON_RE = /\/proc\/[^\s"'`),;\\]*\/(?:environ|fd|map_files|mem)(?:\b|\/)/i
+const INLINE_PROC_ENVIRON_RE = /\/proc\/[^"'`;\\\r\n]{1,80}\/(?:environ|fd|map_files|mem)(?:\b|\/)/i
 const INLINE_PROC_LITERAL_RE = /(?:["'`]|\[\[)\/proc(?:\/|["'`]|\]\])/i
 const INLINE_ENVIRON_LITERAL_RE = /(?:["'`]|\[\[)\/?(?:environ|fd|map_files|mem)(?:\/[^"'`\]]*)?(?:["'`]|\]\])/i
 

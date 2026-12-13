@@ -557,6 +557,21 @@ function readCommand(text: string, state: ReadState, depth: number): string | un
 		if ((++state.ticks & 255) === 0 && Date.now() > state.until) throw new TooSlow()
 		const c = text[i] ?? ''
 		if (quote === "'") { if (c === "'") quote = ''; else add(c); continue }
+		if (quote === '' && c === '$' && text[i + 1] === "'") {
+			const [value, end] = readAnsiCQuote(text, i + 2, state)
+			started = true
+			escaped = true
+			add(value)
+			i = end
+			continue
+		}
+		if (quote === '' && c === '$' && text[i + 1] === '"') {
+			quote = '"'
+			started = true
+			escaped = true
+			i++
+			continue
+		}
 		if (c === '\\') {
 			const next = text[i + 1]
 			if (next === undefined) continue
@@ -751,6 +766,61 @@ function substitute(inner: string, end: number, state: ReadState, depth: number,
 	return [value, end]
 }
 
+const ANSI_C_ESCAPES: Readonly<Record<string, string>> = {
+	a: '\x07', b: '\b', e: '\x1b', E: '\x1b', f: '\f', n: '\n', r: '\r', t: '\t', v: '\v',
+	"'": "'", '"': '"', '\\': '\\', '?': '?',
+}
+
+/** Decode bash/zsh ANSI-C `$'...'` starting after `$'`; returns `[decoded, endIndex]`. */
+function readAnsiCQuote(text: string, from: number, state: ReadState): [string, number] {
+	let out = ''
+	let truncated = false
+	const emit = (ch: string): void => {
+		spend(state, ch.length)
+		if (!truncated) {
+			out += ch
+			if (out.length > LIMIT * 2) throw new TooLarge()
+		}
+	}
+	const emitCode = (cp: number): void => {
+		if (cp === 0) { truncated = true; return }
+		if (cp >= 0 && cp <= 0x10ffff) emit(String.fromCodePoint(cp))
+	}
+	for (let j = from; j < text.length; j++) {
+		if ((++state.ticks & 255) === 0 && Date.now() > state.until) throw new TooSlow()
+		const c = text[j] ?? ''
+		if (c === "'") return [out, j]
+		if (c !== '\\') { emit(c); continue }
+		const next = text[j + 1]
+		if (next === undefined) { emit('\\'); return [out, text.length] }
+		if (Object.hasOwn(ANSI_C_ESCAPES, next)) {
+			emit(ANSI_C_ESCAPES[next] ?? next)
+			j++
+			continue
+		}
+		if (next === 'x') {
+			const hex = /^[0-9a-fA-F]{1,2}/.exec(text.slice(j + 2, j + 4))?.[0]
+			if (hex !== undefined) { emitCode(Number.parseInt(hex, 16)); j += 1 + hex.length; continue }
+		} else if (next === 'u') {
+			const hex = /^[0-9a-fA-F]{1,4}/.exec(text.slice(j + 2, j + 6))?.[0]
+			if (hex !== undefined) { emitCode(Number.parseInt(hex, 16)); j += 1 + hex.length; continue }
+		} else if (next === 'U') {
+			const hex = /^[0-9a-fA-F]{1,8}/.exec(text.slice(j + 2, j + 10))?.[0]
+			if (hex !== undefined) { emitCode(Number.parseInt(hex, 16)); j += 1 + hex.length; continue }
+		} else if (next >= '0' && next <= '7') {
+			const oct = /^[0-7]{1,3}/.exec(text.slice(j + 1, j + 4))?.[0]
+			if (oct !== undefined) { emitCode(Number.parseInt(oct, 8) & 0xff); j += oct.length; continue }
+		} else if (next === 'c') {
+			const ctrl = text[j + 2]
+			if (ctrl === '\\' && text[j + 3] === '\\') { emitCode(0x1c); j += 3; continue }
+			if (ctrl !== undefined) { emitCode(ctrl.toUpperCase().charCodeAt(0) ^ 0x40); j += 2; continue }
+		}
+		emit(`\\${next}`)
+		j++
+	}
+	return [out, text.length]
+}
+
 /**
  * The index of the `)` that closes the `(` at `open`, or the end of the text when none does. Read with the shell's own
  * quoting: a `)` inside `'...'`, `"..."`, backquotes, after a backslash, in a comment or ending a `case` pattern does not close it
@@ -764,6 +834,7 @@ function closingParen(text: string, open: number, state: ReadState, nest = 0): n
 	for (let i = open; i < text.length; i++) {
 		if ((++state.ticks & 255) === 0 && Date.now() > state.until) throw new TooSlow()
 		const c = text[i] ?? ''
+		if (c === '$' && text[i + 1] === "'") { i = readAnsiCQuote(text, i + 2, state)[1]; wordStart = false; continue }
 		if (c === "'") { const end = text.indexOf("'", i + 1); i = end < 0 ? text.length : end; wordStart = false; continue }
 		if (c === '\\') { i++; wordStart = false; continue }
 		if (c === '"') { i = closingQuote(text, i + 1, state, nest); wordStart = false; continue }

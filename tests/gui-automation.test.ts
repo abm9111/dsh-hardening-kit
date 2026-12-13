@@ -56,6 +56,11 @@ const REFUSED_COMMANDS = [
 	"swift -e 'AXUIElementPerformAction(elem, kAXPressAction)'",
 	'node -e \'require("robotjs").keyTap("enter")\'',
 	'node -e \'import("@nut-tree/nut-js")\'',
+	"$'cliclick' c:1,2",
+	"$'xdotool' click 1",
+	"bash -c $'cliclick c:1,2'",
+	'$"cliclick" c:1,2',
+	"$'\\x63liclick' c:1,2",
 ]
 
 const ALLOWED_COMMANDS = [
