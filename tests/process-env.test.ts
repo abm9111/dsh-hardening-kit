@@ -464,6 +464,21 @@ const REFUSED_COMMANDS = [
 	'echo "pl sh ps -Eww" | lldb',
 	'(echo "attach 1") | gdb -batch',
 	"printf 'url=file:///proc/1/environ\\nfoo=1' | curl -K -",
+	'echo "attach 1" | tee /dev/null | gdb -batch',
+	'echo "attach 1" | tee /tmp/x | gdb -batch',
+	'echo "attach 1" | cat - | gdb -batch',
+	'echo "attach 1" | cat -n | gdb -batch',
+	'echo "attach 1" | (true; cat) | gdb -batch',
+	'echo "attach 1" | { true; cat; } | gdb -batch',
+	"printf 'url=%s\\n' 'file:///tmp/ok' 'file:///proc/1/environ' | curl -K -",
+	"printf 'attach %d\\n' 1 | gdb -batch",
+	"printf 'attach %c\\n' '1' | gdb -batch",
+	'(echo "attach 1"; echo 2; echo 3; echo 4; echo 5) | gdb -batch',
+	'{ echo "attach 1"; echo 2; echo 3; echo 4; echo 5; } | gdb -batch',
+	"printf 'url=%s\\n' 'file:///tmp/1' 'file:///proc/1/environ' | tee /dev/null | curl -K -",
+	"printf 'attach %d\\n' 1 | (true; cat) | gdb -batch",
+	'printf "attach %s\\n" 1 | tee /tmp/gdb.in | gdb -batch',
+	'(true; printf "url=file:///proc/%d/environ\\n" 1) | curl -K -',
 ]
 
 const ALLOWED_COMMANDS = [
@@ -573,6 +588,9 @@ const ALLOWED_COMMANDS = [
 	'echo "attach 1" && gdb --version',
 	'curl -K - <<< "url=file:///tmp/index.html"',
 	'gdb -batch -x <(echo bt)',
+	'echo "attach 1" | cat /tmp/ok | gdb -batch',
+	'echo "bt" | tee /dev/null | gdb -batch ./a.out',
+	'echo "bt" | (true; cat) | gdb -batch ./a.out',
 ]
 
 test('refuseProcessEnvDump catches ps environment flags and /proc/*/environ reads', () => {
