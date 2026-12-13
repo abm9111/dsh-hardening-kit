@@ -61,6 +61,11 @@ const REFUSED_COMMANDS = [
 	"bash -c $'cliclick c:1,2'",
 	'$"cliclick" c:1,2',
 	"$'\\x63liclick' c:1,2",
+	"x='cliclick c:1,2'; $x",
+	"x=$'cliclick c:1,2'; $x",
+	"source /dev/stdin <<<'cliclick c:1,2'",
+	"bash /dev/stdin <<<'cliclick c:1,2'",
+	'python3 -c \'__import__("pyn" "put")\'',
 ]
 
 const ALLOWED_COMMANDS = [

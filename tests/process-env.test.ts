@@ -113,6 +113,20 @@ const REFUSED_COMMANDS = [
 	'dd if=/proc/$$/mem',
 	'find /proc/$$ -name environ',
 	'cat /proc/$(echo 1)/environ',
+	"x='cat /proc/1/environ'; $x",
+	"x='ps -E'; $x",
+	"x=$'cat /proc/1/environ'; $x",
+	"IFS=:; x='ps:-E'; $x",
+	"x='cat /proc/1/environ'; y=$x; $y",
+	"python3 -c 'open(\"/pro\" \"c/1/environ\").read()'",
+	"python3 -c 'open(\"/proc/\" \"self/environ\").read()'",
+	"python3 -c 'open(\"/proc\" \"/self/environ\").read()'",
+	"python3 -c 'open(b\"/pro\" b\"c/1/environ\").read()'",
+	". /dev/stdin <<<'cat /proc/1/environ'",
+	"source /dev/stdin <<<'cat /proc/1/environ'",
+	". /dev/fd/0 <<'EOF'\ncat /proc/1/environ\nEOF",
+	"bash /dev/stdin <<<'cat /proc/1/environ'",
+	"sh /proc/self/fd/0 <<<'ps -E'",
 	'python3 -c \'print(open("/proc/1/environ","rb").read())\'',
 	'python3 -c \'open("/proc/" + "self" + "/environ").read()\'',
 	'python3 -c \'import os; open(f"/proc/{os.getpid()}/environ","rb").read()\'',
@@ -163,6 +177,9 @@ const ALLOWED_COMMANDS = [
 	'grep -r ipv4 /proc/sys/net',
 	'cat /proc/1/status',
 	'cat /proc/$$/status',
+	'source ./env.sh',
+	'. ./setup.sh',
+	'x=\'ps -E\'; echo "$x"',
 	'echo "$\'ps\' -E"',
 	'python3 -c \'import os; print(open("/proc/cpuinfo").read(), os.environ.get("HOME"))\'',
 	'python3 -c \'print("/proc/cpuinfo", "foo/environ")\'',
@@ -188,6 +205,9 @@ test('checkCall refuses ps -E / BSD ps e / /proc/*/environ across bash, terminal
 	assert.notEqual(checkCall('terminal_open', { command: 'ps -Eww' }, [work], rules), undefined)
 	assert.notEqual(checkCall('terminal_send', { text: 'cat /proc/self/environ' }, [work], rules), undefined)
 	assert.notEqual(refuseProcessEnvDump(`${'$(echo '.repeat(25)}ps${')'.repeat(25)}`, rules, [work]), undefined)
+	for (const tail of ['cat /proc/1/environ', 'ps -Eww', 'cliclick c:1,2']) {
+		assert.notEqual(checkCall('bash', { command: `#${'A'.repeat(65_536)}\n${tail}` }, [work], rules), undefined, `64 KiB pad bypassed ${tail}`)
+	}
 	for (const cmd of ALLOWED_COMMANDS) {
 		assert.equal(checkCall('bash', { command: cmd }, [work], rules), undefined, `checkCall(bash) false positive: ${cmd}`)
 	}

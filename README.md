@@ -217,8 +217,8 @@ home); each became a unit test and a rule-2 check. A model run is a sample, not 
 ## Limits
 
 - Without `--sandbox`, commands are not confined: rules 2 and 6 read the command text, so a path built any other way
-  at run time (`cd` into a folder and then a relative name, an encoded name, a script) is not seen, only the first
-  64 KiB of a command is read (a command that cannot be read within 750 ms, or that expands past about 1 MiB of text in all, is refused), and a command can send data
+  at run time (`cd` into a folder and then a relative name, an encoded name, a script) is not seen, commands longer
+  than 64 KiB are refused (split the command; a command that cannot be read within 750 ms, or that expands past about 1 MiB of text in all, is refused), and a command can send data
   out. Reading an unset variable as home can refuse an ordinary command such as `grep -r TODO $SRC` when `SRC` comes
   from the environment (or even `echo "$f $g"`), or `grep -r TODO $(git rev-parse --show-toplevel)` (the output of `$(...)` is unknown and read
   as home the same way). The older literal check reads the whole text, comments included. With it, the
@@ -276,7 +276,7 @@ home); each became a unit test and a rule-2 check. A model run is a sample, not 
   registry on another host (`pip install --index-url https://other.example/simple name`), and a command typed into a
   terminal in several `terminal_send` calls (each call is read alone) are not seen. The text filters allowed after a
   downloader are read by their words, so `sed` with a replacement that holds `w ` or `W ` or a lone `e` (`s/a/e /`) is refused as the
-  command it resembles, and an `xargs` that has no command of its own (`curl ... | xargs`) is not seen. Only the first 64 KiB of a command is read. The
+  command it resembles, and an `xargs` that has no command of its own (`curl ... | xargs`) is not seen. Commands longer than 64 KiB are refused (split the command). The
   one-liner tripwire trips on the word and not on the call (`urllib.parse` counts as `urllib`). Pair it with something
   that enforces: the sandbox runner for commands, and the route you name for the files.
 - More that `downloadRoute` reads by its words and so misses or over-reads (each is pinned by a test, so a change shows up as a red

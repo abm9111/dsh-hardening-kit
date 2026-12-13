@@ -10,11 +10,13 @@ const OSASCRIPT_UI_RE =
 const SYNTHETIC_INPUT_API_RE =
 	/\b(?:cgeventcreatekeyboardevent|cgeventcreatemouseevent|cgeventpost(?:topid)?|cgeventkeyboardsetunicodestring|axuielementperformaction|axpress|pyautogui|pynput|robotjs|nut-js)\b|@nut-tree/i
 
-/** Collapse simple adjacent string-literal concatenations (`"Sys" & "tem"` or `'Sys' + 'tem'`). */
+/** Collapse simple adjacent string-literal concatenations (`"Sys" & "tem"`, `'Sys' + 'tem'`, or Python `"pyn" "put"`). */
 function collapseStringConcat(text: string): string {
 	let current = text
 	for (let pass = 0; pass < 16; pass += 1) {
-		const next = current.replace(/"\s*[&+]\s*"|'\s*[&+]\s*'/g, '')
+		const next = current
+			.replace(/["']\s*(?:[&+.]|\.\.)\s*(?:[rbuRBU]{1,2})?["']/g, '')
+			.replace(/(?<=[^=:,([\s])["']\s*(?:[rbuRBU]{1,2})?["']/g, '')
 		if (next === current) break
 		current = next
 	}

@@ -1157,8 +1157,9 @@ test('hostile command text is read quickly, and a command that cannot be read is
 	assert.match(refuseDownload(deep, route, rules, [work])?.what ?? '', /too complex to read/)
 	assert.match(refuseDownload(`bash <<EOF\n${nest(4)}\nEOF`, route, rules, [work])?.what ?? '', /too complex to read/, 'a here-document that a shell reads is nested one level deeper')
 	assert.equal(refuseDownload(`bash <<EOF\n${nest(2)}\nEOF`, route, rules, [work]), undefined)
-	// Only the first 64 KiB is read (the same limit as the path rules): a download after it is not seen.
-	assert.equal(ask(`${'# pad\n'.repeat(12_000)}curl -O ${URL_A}`), undefined)
+	// Commands longer than the 64 KiB cap fail closed (a padded prefix cannot hide a trailing command).
+	assert.notEqual(ask(`${'# pad\n'.repeat(12_000)}curl -O ${URL_A}`), undefined)
+	assert.match(refuseDownload(`${'# pad\n'.repeat(12_000)}curl -O ${URL_A}`, route, rules, [work])?.what ?? '', /too complex to read/)
 	assert.notEqual(ask(`${'# pad\n'.repeat(1000)}curl -O ${URL_A}`), undefined)
 })
 

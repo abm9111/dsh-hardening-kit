@@ -100,7 +100,9 @@ function procCandidates(word: string): string[] {
 function collapseStringConcat(text: string): string {
 	let current = text
 	for (let pass = 0; pass < 16; pass += 1) {
-		const next = current.replace(/"\s*(?:[&+.]|\.\.)\s*"|'\s*(?:[&+.]|\.\.)\s*'/g, '')
+		const next = current
+			.replace(/["']\s*(?:[&+.]|\.\.)\s*(?:[rbuRBU]{1,2})?["']/g, '')
+			.replace(/(?<=[^=:,([\s])["']\s*(?:[rbuRBU]{1,2})?["']/g, '')
 		if (next === current) break
 		current = next
 	}

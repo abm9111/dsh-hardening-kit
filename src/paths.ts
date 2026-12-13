@@ -350,15 +350,16 @@ export function refuseSearchRoot(path: string, cwds: readonly string[], rules: G
  * `env`, `timeout`) is refused when a folder it names holds a store; the pattern argument of grep-like tools is not
  * read as a folder. A glob is matched against the stores the way the shell matches it (`*` does not match `.ssh`).
  * Values-file names are left to the file tools. A path built any other way at run time (`cd` then a relative name, an
- * encoded name, a script) is not seen; only the first 64 KiB is read, and a command that cannot be read within
+ * encoded name, a script) is not seen; a command longer than 64 KiB or one that cannot be read within
  * 750 ms is refused. Only an OS sandbox (`dsh-guarded --sandbox`) confines commands.
  * @param command - the command text.
  * @param cwds - working folders a relative word may resolve against (the call's `workdir` first, when it has one).
  */
 export function refuseCommandPaths(command: string, cwds: readonly string[], rules: GuardRules, searchRoots = true, deadlineMs = DEADLINE_MS): string | undefined {
+	if (command.length > LIMIT) return TOO_LARGE
 	const state: ReadState = { until: Date.now() + deadlineMs, seen: new Set(), vars: new Map(), cwds, rules, searchRoots, work: 0, ticks: 0, segmentTmpdir: false }
 	try {
-		return readCommand(command.length > LIMIT ? command.slice(0, LIMIT) : command, state, 0)
+		return readCommand(command, state, 0)
 	} catch (error) {
 		if (error instanceof TooLarge) return TOO_LARGE
 		if (error instanceof TooSlow) return TOO_SLOW
@@ -450,6 +451,21 @@ export const GROUP = '{group}'
 const shellQuote = (word: string): string => `'${word.replace(/'/g, "'\\''")}'`
 /** Shells that run a program read from their standard input. */
 const STDIN_SHELLS = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh', 'fish'])
+const STDIN_PATHS = new Set(['-', '/dev/stdin', '/dev/fd/0', '/proc/self/fd/0', '/proc/thread-self/fd/0'])
+
+function isStdinPath(word: string | undefined): boolean {
+	if (word === undefined) return false
+	if (word === '-') return true
+	return STDIN_PATHS.has(fold(word.replace(/\/+/g, '/')))
+}
+
+function ifsPattern(state: ReadState): RegExp | undefined {
+	const ifs = state.vars.get('IFS')
+	if (ifs === undefined || ifs === UNSET || ifs === UNKNOWN) return /[ \t\n]+/
+	if (ifs === '') return undefined
+	const escaped = ifs.slice(0, 32).replace(/[-\\^[\]]/g, '\\$&')
+	return new RegExp(`[${escaped}]+`)
+}
 
 /**
  * What a shell's arguments carry: `code` when an option carried `c` (`-c`, `-lc`, `-ceo pipefail`), and the first word that is not an
@@ -583,7 +599,22 @@ function readCommand(text: string, state: ReadState, depth: number): string | un
 		}
 		if (c === '$' || c === '`') {
 			const [value, end] = expand(text, i, state, depth, frame)
-			add(value)
+			const isAssignRhs =
+				/^[A-Za-z_][A-Za-z0-9_]*=/.test(current) &&
+				words.every((w) => /^[A-Za-z_][A-Za-z0-9_]*=/.test(w) || ['export', 'local', 'declare', 'readonly', 'typeset'].includes(basename(w)) || w.startsWith('-'))
+			const splitter = quote === '' && waiting === undefined && !isAssignRhs ? ifsPattern(state) : undefined
+			if (splitter?.test(value)) {
+				const parts = value.split(splitter)
+				for (let k = 0; k < parts.length - 1; k++) {
+					const part = parts[k] ?? ''
+					if (part !== '') add(part)
+					pushWord()
+				}
+				const tail = parts[parts.length - 1] ?? ''
+				if (tail !== '') add(tail)
+			} else {
+				add(value)
+			}
 			i = end
 			continue
 		}
@@ -1147,12 +1178,17 @@ function readSegment(words: readonly string[], state: ReadState, depth: number, 
 				const command = rest.slice(k + 1)
 				script = command.length === 0 ? undefined : command.length === 1 ? command[0] : command.map(shellQuote).join(' ')
 			} else script = shellScript(rest) ?? (flag < 0 ? undefined : words.slice(at + flag + 2).find((word) => !word.startsWith('-')))
-			// A shell with no `-c` and no script file reads its program from standard input (`bash`, `bash -s`, `bash -`).
-			readsScript = STDIN_SHELLS.has(name) && flag < 0 && (plain.length === 0 || plain[0] === '-' || rest.includes('-s'))
+			// A shell with no `-c` and no script file reads its program from standard input (`bash`, `bash -s`, `bash -`, `bash /dev/stdin`).
+			readsScript = STDIN_SHELLS.has(name) && flag < 0 && (plain.length === 0 || isStdinPath(plain[0]) || rest.includes('-s'))
 			if (script !== undefined) {
 				const why = readHeld(script)
 				if (why !== undefined) return why
 			}
+			break
+		}
+		if (name === 'source' || name === '.') {
+			const operand = words.slice(at + 1).find((word) => word !== '--')
+			readsScript = isStdinPath(operand)
 			break
 		}
 		if (name === 'cd' || name === 'pushd' || name === 'popd') {
@@ -1457,15 +1493,16 @@ export interface SimpleCommand {
 }
 
 /**
- * Every simple command in `command`, in the order the reader meets them, or `undefined` when the text is nested too deeply
- * or a word is too long to read, or the read takes more than a few hundred milliseconds or more than 16 times the 64 KiB cap in all
- * (the caller decides what that means; the path rules refuse). Only the first 64 KiB is read. `deadlineMs` is for tests.
+ * Every simple command in `command`, in the order the reader meets them, or `undefined` when the command exceeds the
+ * 64 KiB cap, is nested too deeply, a word is too long, or the read takes more than a few hundred milliseconds or more
+ * than 16 times the 64 KiB cap in all (the caller decides what that means; the path rules refuse). `deadlineMs` is for tests.
  */
 export function readCommands(command: string, rules: GuardRules, cwds: readonly string[], deadlineMs = DEADLINE_MS): readonly SimpleCommand[] | undefined {
+	if (command.length > LIMIT) return undefined
 	const sink: Sink = { out: [] }
 	const state: ReadState = { until: Date.now() + deadlineMs, seen: new Set(), vars: new Map(), cwds, rules, searchRoots: false, sink, work: 0, ticks: 0, segmentTmpdir: false }
 	try {
-		readCommand(command.length > LIMIT ? command.slice(0, LIMIT) : command, state, 0)
+		readCommand(command, state, 0)
 		return sink.out
 	} catch (error) {
 		if (error instanceof TooLarge || error instanceof TooSlow) return undefined
