@@ -387,6 +387,137 @@ function forEachTopLevelAlt(inner: string, visit: (alt: string) => void): void {
 	visit(inner.slice(start))
 }
 
+function clampDepth(d: number): number {
+	return Math.max(-16, Math.min(16, d))
+}
+
+function splitTopLevelSlashes(expr: string): readonly string[] {
+	const out: string[] = []
+	let depth = 0
+	let start = 0
+	for (let i = 0; i < expr.length; i += 1) {
+		const ch = expr[i]
+		if (ch === '{') depth += 1
+		else if (ch === '}' && depth > 0) depth -= 1
+		else if (ch === '/' && depth === 0) {
+			out.push(expr.slice(start, i))
+			start = i + 1
+		}
+	}
+	out.push(expr.slice(start))
+	return out
+}
+
+function computeExprDepths(expr: string, depthLimit = 8): ReadonlySet<number> {
+	if (!expr.includes('/')) {
+		if (!expr.includes('{')) {
+			if (expr === '' || expr === '.') return new Set([0])
+			if (expr === '..') return new Set([-1])
+			return new Set([1])
+		}
+		const out = new Set<number>()
+		const { mask, hasNormal } = scanDotMask(expr)
+		if ((mask & 3) !== 0) out.add(0)
+		if ((mask & 4) !== 0) out.add(-1)
+		if (hasNormal || mask === 0) out.add(1)
+		return out
+	}
+	if (!expr.includes('{')) {
+		if (!expr.includes('.')) {
+			let segs = 0
+			for (const seg of expr.split('/')) {
+				if (seg !== '') segs += 1
+			}
+			return new Set([segs === 0 ? 0 : Math.min(16, segs)])
+		}
+		const norm = posix.normalize(expr)
+		if (norm === '.' || norm === '/') return new Set([0])
+		const segs = norm.split('/')
+		let ups = 0
+		let downs = 0
+		for (const seg of segs) {
+			if (seg === '' || seg === '.') continue
+			if (seg === '..' && downs === 0) ups += 1
+			else downs += 1
+		}
+		return new Set([clampDepth(downs - ups)])
+	}
+	const topSegs = splitTopLevelSlashes(expr)
+	if (topSegs.length > 1) {
+		let acc = new Set<number>([0])
+		for (const seg of topSegs) {
+			if (seg === '') continue
+			const segDepths = computeExprDepths(seg, depthLimit - 1)
+			const next = new Set<number>()
+			for (const a of acc) {
+				for (const b of segDepths) next.add(clampDepth(a + b))
+			}
+			acc = next
+		}
+		return acc
+	}
+	if (depthLimit <= 0) return new Set([-1, 0, 1, 2])
+	const outer = findOuterBraceSpans(expr)
+	if (outer.length === 0) {
+		const norm = posix.normalize(expr)
+		if (norm === '.' || norm === '/') return new Set([0])
+		const segs = norm.split('/')
+		let ups = 0
+		let downs = 0
+		for (const seg of segs) {
+			if (seg === '' || seg === '.') continue
+			if (seg === '..' && downs === 0) ups += 1
+			else downs += 1
+		}
+		return new Set([clampDepth(downs - ups)])
+	}
+	if (outer.length === 1) {
+		const span = outer[0]
+		if (span === undefined) return new Set([1])
+		const inner = expr.slice(span.start + 1, span.end)
+		const pre = expr.slice(0, span.start)
+		const suf = expr.slice(span.end + 1)
+		const out = new Set<number>()
+		if (pre === '' && suf === '') {
+			forEachTopLevelAlt(inner, (alt) => {
+				for (const d of computeExprDepths(alt, depthLimit - 1)) out.add(d)
+			})
+			return out.size > 0 ? out : new Set([1])
+		}
+		const hasPre = pre.length > 0
+		const hasSuf = suf.length > 0
+		forEachTopLevelAlt(inner, (alt) => {
+			if (!alt.includes('/')) {
+				if (/^\.*$/.test(pre) && /^\.*$/.test(suf)) {
+					for (const d of computeExprDepths(`${pre}${alt}${suf}`, 0)) out.add(d)
+				} else {
+					out.add(1)
+				}
+				return
+			}
+			const addPre = hasPre && alt.startsWith('/') ? 1 : 0
+			const addSuf = hasSuf && alt.endsWith('/') ? 1 : 0
+			for (const d of computeExprDepths(alt, depthLimit - 1)) {
+				out.add(clampDepth(d + addPre + addSuf))
+			}
+		})
+		return out.size > 0 ? out : new Set([1])
+	}
+	let acc = new Set<number>([expr.startsWith('/') ? 0 : 1])
+	for (const span of outer) {
+		const sub = computeExprDepths(expr.slice(span.start, span.end + 1), depthLimit - 1)
+		const next = new Set<number>()
+		for (const a of acc) {
+			for (const b of sub) {
+				next.add(clampDepth(a + b))
+				next.add(clampDepth(a + b - 1))
+			}
+		}
+		acc = next
+	}
+	return acc
+}
+
 function analyzeBraceSpan(item: string, span: OuterBraceSpan): AnalyzedBraceSpan {
 	const inner = item.slice(span.start + 1, span.end)
 	const foldedInner = fold(inner)
@@ -414,69 +545,13 @@ function analyzeBraceSpan(item: string, span: OuterBraceSpan): AnalyzedBraceSpan
 		if (hasNormal) depthSet.add(1)
 	} else {
 		forEachTopLevelAlt(inner, (alt) => {
-			if (alt === '' || alt === '.') {
-				depthSet.add(0)
-				return
-			}
-			if (alt === '..') {
-				depthSet.add(-1)
-				return
-			}
-			if (!alt.includes('/')) {
-				if (alt.includes('{') && (alt.includes('.') || alt.includes(','))) {
-					const { mask, hasNormal } = scanDotMask(alt)
-					if ((mask & 3) !== 0) depthSet.add(0)
-					if ((mask & 4) !== 0) depthSet.add(-1)
-					if (hasNormal || mask === 0) depthSet.add(1)
-				} else {
-					depthSet.add(1)
+			for (const d of computeExprDepths(alt, 8)) depthSet.add(d)
+			if (extraAlts.length < 4 && alt.includes('/') && alt.includes('..')) {
+				const probeAlt = alt.includes('{') ? collapseToSingleString(alt, '*') : alt
+				const normAlt = posix.normalize(probeAlt)
+				if (normAlt.startsWith('../') && hasSensitiveLeafSeg(normAlt)) {
+					extraAlts.push(normAlt)
 				}
-				return
-			}
-			if (!alt.includes('{')) {
-				if (!alt.includes('.')) {
-					let segs = 0
-					for (const seg of alt.split('/')) {
-						if (seg !== '') segs += 1
-					}
-					depthSet.add(segs === 0 ? 0 : Math.min(16, segs))
-					return
-				}
-				const normAlt = posix.normalize(alt)
-				if (normAlt === '.' || normAlt === '/') {
-					depthSet.add(0)
-				} else {
-					const segs = normAlt.split('/')
-					let ups = 0
-					let downs = 0
-					for (const seg of segs) {
-						if (seg === '' || seg === '.') continue
-						if (seg === '..' && downs === 0) ups += 1
-						else downs += 1
-					}
-					depthSet.add(Math.max(-16, Math.min(16, downs - ups)))
-					if (ups > 0 && downs > 0 && extraAlts.length < 4 && hasSensitiveLeafSeg(normAlt)) {
-						extraAlts.push(normAlt)
-					}
-				}
-			} else {
-				let count = 0
-				for (const tok of alt.split(/[/{},]+/)) {
-					if (tok === '..') count += 1
-				}
-				if (count > 0) {
-					depthSet.add(-1)
-					depthSet.add(-Math.min(16, count))
-				}
-				let downs = 0
-				for (const seg of collapseToSingleString(alt, '*').split('/')) {
-					if (seg !== '') downs += 1
-				}
-				if (downs > 0) {
-					depthSet.add(Math.min(16, downs))
-					if (downs > 1) depthSet.add(1)
-				}
-				if (posix.normalize(alt.replace(/[{}]/g, '').replace(/,/g, '')) === '.') depthSet.add(0)
 			}
 		})
 	}
@@ -528,25 +603,65 @@ function collapseRemainingBraces(item: string): readonly string[] {
 		out.add('/proc/*/*')
 	}
 	emitWith(minDepth)
-	if (spans.some((span) => span.depths.length > 1)) {
+	const multiIndices: number[] = []
+	for (let idx = 0; idx < spans.length; idx += 1) {
+		const span = spans[idx]
+		if (span !== undefined && span.depths.length > 1) multiIndices.push(idx)
+	}
+	if (multiIndices.length > 0) {
 		emitWith(maxDepth)
 		if (spans.some((span) => minDepth(span) < 0 && minNonNeg(span) >= 0)) {
 			emitWith(minNonNeg)
 		}
-		let sweepBudget = 32
-		for (let idx = 0; idx < spans.length && sweepBudget > 0; idx += 1) {
-			const span = spans[idx]
-			if (span === undefined || span.depths.length <= 1) continue
-			for (const d of span.depths) {
-				if (sweepBudget <= 0) break
-				if (d !== minDepth(span)) {
-					emitWith((other, otherIdx) => (otherIdx === idx ? d : minDepth(other)))
-					sweepBudget -= 1
+		const emitDepthDp = (
+			activeIndices: readonly number[],
+			reverseOrder: boolean,
+			baseline: (span: AnalyzedBraceSpan) => number,
+		): void => {
+			const capped = activeIndices.slice(0, 32)
+			const MAX_SUM = 32
+			let dp = new Map<number, readonly number[]>([[0, []]])
+			for (const spanIdx of capped) {
+				const span = spans[spanIdx]
+				if (span === undefined) continue
+				const choices = reverseOrder ? [...span.depths].reverse() : span.depths
+				const next = new Map<number, readonly number[]>()
+				for (const [sum, witness] of dp) {
+					for (const d of choices) {
+						const total = Math.max(-MAX_SUM, Math.min(MAX_SUM, sum + d))
+						if (!next.has(total)) next.set(total, [...witness, d])
+					}
 				}
-				if (sweepBudget > 0 && spans.length > 1 && d !== maxDepth(span)) {
-					emitWith((other, otherIdx) => (otherIdx === idx ? d : maxDepth(other)))
-					sweepBudget -= 1
-				}
+				dp = next
+			}
+			const indexPos = new Map<number, number>()
+			for (let pos = 0; pos < capped.length; pos += 1) {
+				const idx = capped[pos]
+				if (idx !== undefined) indexPos.set(idx, pos)
+			}
+			for (const witness of dp.values()) {
+				emitWith((span, idx) => {
+					const pos = indexPos.get(idx)
+					return pos !== undefined ? (witness[pos] ?? baseline(span)) : baseline(span)
+				})
+			}
+		}
+		emitDepthDp(multiIndices, false, minDepth)
+		if (multiIndices.length > 1) emitDepthDp(multiIndices, true, maxDepth)
+		const literalProcAt = fold(item).indexOf('proc')
+		if (literalProcAt >= 0) {
+			const postProcMulti = multiIndices.filter((idx) => (spans[idx]?.start ?? -1) > literalProcAt)
+			if (postProcMulti.length > 0 && postProcMulti.length < multiIndices.length) {
+				emitDepthDp(postProcMulti, false, minDepth)
+			}
+		}
+		if (hasPlainProc) {
+			const nonProcMulti = multiIndices.filter((idx) => {
+				const s = spans[idx]
+				return s !== undefined && !(!s.hasSlash && s.hasProc)
+			})
+			if (nonProcMulti.length > 0 && nonProcMulti.length < multiIndices.length) {
+				emitDepthDp(nonProcMulti, false, minDepth)
 			}
 		}
 	}
@@ -1287,25 +1402,26 @@ function visitCommands(
 	let envLegacyPs = legacyPsEnv
 	const activeCwds = [...(cwds.length > 0 ? cwds : [rules.home])]
 	const pipeByDepth = new Map<number, { proc: boolean; leaf: boolean }>()
-	let groupPipeProc = false
-	let groupPipeLeaf = false
-	let groupPipeEnd: SimpleCommand | undefined
+	const groupPipeStack: { readonly proc: boolean; readonly leaf: boolean; readonly end: SimpleCommand }[] = []
 	for (let idx = 0; idx < unvisited.length; idx += 1) {
 		const cmd = unvisited[idx]
 		if (cmd === undefined || ownedHere.has(cmd) || visited.has(cmd)) continue
 		visited.add(cmd)
 		const prevDepth = pipeByDepth.get(cmd.depth) ?? { proc: false, leaf: false }
-		if (cmd.grouped && groupPipeEnd === undefined) {
-			groupPipeProc = prevDepth.proc || inheritedPipeProc
-			groupPipeLeaf = prevDepth.leaf || inheritedPipeLeaf
+		if (cmd.grouped) {
+			const top = groupPipeStack[groupPipeStack.length - 1]
+			const incomingProc = cmd.piped ? prevDepth.proc : (top?.proc ?? inheritedPipeProc)
+			const incomingLeaf = cmd.piped ? prevDepth.leaf : (top?.leaf ?? inheritedPipeLeaf)
 			for (let k = unvisited.length - 1; k > idx; k -= 1) {
 				const candidate = unvisited[k]
 				if (candidate?.argv[0] === GROUP && candidate.holds[0] === cmd) {
-					groupPipeEnd = candidate
-					break
+					groupPipeStack.push({ proc: incomingProc, leaf: incomingLeaf, end: candidate })
 				}
 			}
 		}
+		const groupTop = groupPipeStack[groupPipeStack.length - 1]
+		const groupPipeProc = groupTop?.proc ?? false
+		const groupPipeLeaf = groupTop?.leaf ?? false
 		const pipedFromPrevProc = (cmd.piped ? prevDepth.proc : groupPipeProc) || ((inheritedInXargs || !cmd.piped) && inheritedPipeProc)
 		const pipedFromPrevLeaf = (cmd.piped ? prevDepth.leaf : groupPipeLeaf) || ((inheritedInXargs || !cmd.piped) && inheritedPipeLeaf)
 		const prefixChdirs = extractPrefixChdirs(cmd.prefix, activeCwds, rules)
@@ -1410,14 +1526,12 @@ function visitCommands(
 			inXargs,
 		)
 		if (held !== undefined) return held
-		if ((groupPipeEnd !== undefined && cmd === groupPipeEnd) || (groupPipeEnd === undefined && first === GROUP)) {
-			groupPipeProc = false
-			groupPipeLeaf = false
-			groupPipeEnd = undefined
+		while (groupPipeStack[groupPipeStack.length - 1]?.end === cmd) {
+			groupPipeStack.pop()
 		}
 		pipeByDepth.set(cmd.depth, {
-			proc: cmdMentions.proc || (cmd.piped && prevDepth.proc),
-			leaf: cmdMentions.sensitiveLeaf || (cmd.piped && prevDepth.leaf),
+			proc: cmdMentions.proc || pipedFromPrevProc,
+			leaf: cmdMentions.sensitiveLeaf || pipedFromPrevLeaf,
 		})
 	}
 	return undefined

@@ -563,25 +563,30 @@ function readCommand(text: string, state: ReadState, depth: number): string | un
 		started = false
 		escaped = false
 	}
-	const endSegment = (): string | undefined => {
+	const endSegment = (): { readonly why: string | undefined; readonly emitted: boolean } => {
 		pushWord()
+		let emitted = false
 		// A `( ... )` that closed just before is recorded now, so the redirections written after it (`(a; b) > f`) belong to it.
 		if (sink !== undefined && closed !== undefined) {
 			spend(state, closed.end - closed.start)
 			sink.out.push({ argv: [GROUP], via: [], prefix: [], redirects: words.length === 0 ? redirects : [], piped: false, grouped: false, procSubst: false, depth, inside: [], holds: sink.out.slice(closed.start, closed.end), stdin: [], readsScript: false, legacyPsEnv: false })
 			closed = undefined
+			emitted = true
 		}
 		const segment = words
 		const shape: Shape | undefined = sink === undefined ? undefined : { redirects, piped: lastEnd === '|', grouped: groupOpen, procSubst, inside: frame.splice(0), docs: opened, groups }
 		state.segmentTmpdir = false
-		if (words.length > 0) groupOpen = false
 		procSubst = false
 		owed.push(...opened)
 		words = []
 		redirects = []
 		opened = []
 		waiting = undefined
-		return segment.length === 0 ? undefined : readSegment(segment, state, depth, shape)
+		const outBefore = sink?.out.length ?? 0
+		const why = segment.length === 0 ? undefined : readSegment(segment, state, depth, shape)
+		if (sink !== undefined && sink.out.length > outBefore) emitted = true
+		if (segment.length > 0 && (sink === undefined || emitted)) groupOpen = false
+		return { why, emitted }
 	}
 	const add = (value: string): void => {
 		spend(state, value.length)
@@ -663,20 +668,21 @@ function readCommand(text: string, state: ReadState, depth: number): string | un
 			if (sink !== undefined && (c === '|' || c === '&') && text[i + 1] === c) { end = c + c; i++ }
 			else if (sink !== undefined && c === '|' && text[i + 1] === '&') i++
 			const empty = !started && words.length === 0
-			const why = endSegment()
+			const { why, emitted } = endSegment()
 			if (why !== undefined) return why
 			if (sink !== undefined) {
 				if (c === '\n' && owed.length > 0) i = readHereDocs(text, i + 1, owed, state, depth)
 				// A bracket opens a group, and its closing bracket closes the last one a bracket opened (a `)` after a `case` pattern closes nothing).
 				if (c === '(') groups.push({ start: sink.out.length, paren: true })
 				else if (c === ')' && groups.length > 0 && groups[groups.length - 1]?.paren === true) {
+					groupOpen = false
 					const group = groups.pop()
 					if (group !== undefined) closed = { start: group.start, end: sink.out.length }
 				}
 				// A newline or an opening bracket right after a pipe or `&&` goes on with the list; anything else ends the pipeline.
 				// A bracket that opens right after a pipe opens a group the pipe feeds.
 				if (empty && c === '(' && lastEnd === '|') groupOpen = true
-				if (!(empty && (c === '\n' || c === '(') && (lastEnd === '|' || lastEnd === '||' || lastEnd === '&&'))) lastEnd = end
+				if (!(empty && (c === '\n' || c === '(') && (lastEnd === '|' || lastEnd === '||' || lastEnd === '&&')) && !(groupOpen && lastEnd === '|' && c !== ')' && !emitted)) lastEnd = end
 			}
 			continue
 		}
@@ -688,7 +694,7 @@ function readCommand(text: string, state: ReadState, depth: number): string | un
 		if (/\s/.test(c) || c === '<' || c === '>') { pushWord(); continue }
 		add(c)
 	}
-	return endSegment()
+	return endSegment().why
 }
 
 /** The value a `$...` or backquote at `at` stands for, and the index of its last character. */

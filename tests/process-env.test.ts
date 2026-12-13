@@ -339,6 +339,21 @@ const REFUSED_COMMANDS = [
 	'echo /proc/1 | xargs -I{} sh -c \'true | python3 -c "open(sys.argv[1] + \\"/en\\" + \\"viron\\")" "$1"\' _ {}',
 	"echo /proc/1 | xargs -I{} sh -c 'X=en; true | cat \"${X}viron\"' _ {}",
 	"echo /proc/1 | xargs -I{} sh -c 'true | (true | rg API \"$1\")' _ {}",
+	`cat /proc/1/net/{a/b,${Array.from({ length: 40 }, (_, i) => `x${i}`).join(',')}}/{a/b,${Array.from({ length: 40 }, (_, i) => `y${i}`).join(',')}}/{a/b,${Array.from({ length: 40 }, (_, i) => `z${i}`).join(',')}}/{a/b,${Array.from({ length: 40 }, (_, i) => `w${i}`).join(',')}}/../../../../../../../environ`,
+	`cat /proc/1/net/{a/b/c/d,a/b,${Array.from({ length: 40 }, (_, i) => `x${i}`).join(',')}}/{a/b/c/d,a/b,${Array.from({ length: 40 }, (_, i) => `y${i}`).join(',')}}/{a/b/c/d,a/b,${Array.from({ length: 40 }, (_, i) => `z${i}`).join(',')}}/../../../../../../environ`,
+	`cat /a/{a/b,${Array.from({ length: 40 }, (_, i) => `x${i}`).join(',')}}/../../proc/1/net/{a/b,${Array.from({ length: 40 }, (_, i) => `y${i}`).join(',')}}/../../../environ`,
+	`cat /proc/1/net/{a/{0..35}/../../../..,${Array.from({ length: 520 }, (_, i) => `x${i}`).join(',')}}/1/environ`,
+	`cat /proc/1/net/{a/{0..35}/{0..35}/..,${Array.from({ length: 520 }, (_, i) => `x${i}`).join(',')}}/../../../../1/environ`,
+	`cat /proc/2/net/{../{0..35}/../../1/environ,${Array.from({ length: 520 }, (_, i) => `x${i}`).join(',')}}`,
+	"echo /proc/1 | bash -c 'cat | xargs find -name environ'",
+	"echo /proc/1 | sh -c 'cat | xargs -I{} cat {}/environ'",
+	'echo /proc/1 | (cat) | xargs find -name environ',
+	'echo /proc/1 | { :; cat | xargs rg API; }',
+	'echo /proc/1 | (echo ok; cat) | xargs find -name environ',
+	'(echo /proc/1 | (echo ok; cat) | xargs find -name environ)',
+	'echo /proc/1 | ((cat)) | xargs find -name environ',
+	'echo /proc/1 | (X=1; xargs find -name environ)',
+	"echo /proc/1 | bash -c 'cat' | xargs find -name environ",
 ]
 
 const ALLOWED_COMMANDS = [
@@ -426,6 +441,8 @@ const ALLOWED_COMMANDS = [
 	'COMMAND_MODE=legacy; unset COMMAND_MODE; ps -e',
 	'echo "hi\\nCOMMAND_MODE=legacy\\n" && ps -ef',
 	"echo /proc/1 | xargs -I{} sh -c 'echo ok | cat \"$1/status\"' _ {}",
+	'(echo /proc/1; echo ok) && echo src | xargs find -name environ',
+	'echo /proc/1 | (X=1) && xargs find -name environ <<< src',
 ]
 
 test('refuseProcessEnvDump catches ps environment flags and /proc/*/environ reads', () => {
