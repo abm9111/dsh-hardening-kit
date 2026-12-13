@@ -1,9 +1,11 @@
 {
   "name": "dsh-hardening-kit",
   "version": "0.2.0",
-  "private": true,
   "description": "Fail-closed hardening for DeepSeek Harness: file tools cannot read credential stores or agent transcripts, web_fetch asks before a data-carrying URL leaves, a launcher refuses to start DSH unguarded, and harden-check audits a profile with a planted-key canary",
   "license": "MIT",
+  "publishConfig": {
+    "access": "public"
+  },
   "repository": {
     "type": "git",
     "url": "git+https://github.com/abm9111/dsh-hardening-kit.git"
@@ -23,7 +25,10 @@
   ],
   "type": "module",
   "exports": {
-    ".": "./lib/index.js"
+    ".": {
+      "types": "./lib/index.d.ts",
+      "default": "./lib/index.js"
+    }
   },
   "bin": {
     "dsh-guarded": "./lib/bin/dsh-guarded.js",
@@ -31,6 +36,7 @@
   },
   "files": [
     "lib/**/*.js",
+    "lib/**/*.d.ts",
     "cordis.patch.yml",
     "examples/**",
     "THIRD_PARTY_NOTICES.md"
@@ -50,7 +56,8 @@
     "test:integration": "node --test --test-timeout=300000 'tests-integration/**/*.test.ts'",
     "check": "npm run typecheck && npm run lint && npm test && npm run build",
     "harden-check": "node lib/bin/harden-check.js",
-    "lint": "biome lint"
+    "lint": "biome lint",
+    "prepublishOnly": "npm run check"
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.9",
