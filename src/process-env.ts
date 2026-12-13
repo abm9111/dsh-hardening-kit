@@ -411,17 +411,15 @@ function renderSpans(item: string, spans: readonly AnalyzedBraceSpan[], choose: 
 	return out
 }
 
-function hasSensitiveLeafInItem(item: string, collapsedStar: string, inProcCwd: boolean): boolean {
-	if (hasSensitiveLeafSeg(collapsedStar)) return true
+function hasSensitiveLeafInItem(item: string, collapsedStar: string, collapsedSlashStar: string): boolean {
+	if (hasSensitiveLeafSeg(collapsedStar) || (collapsedSlashStar !== collapsedStar && hasSensitiveLeafSeg(collapsedSlashStar))) return true
 	for (const tok of fold(item).split(/[/,{}\s]+/)) {
 		if (tok === 'environ' || tok === 'fd' || tok === 'map_files' || tok === 'mem') return true
 	}
-	const lastSlash = collapsedStar.lastIndexOf('/')
-	const tail = lastSlash >= 0 ? collapsedStar.slice(lastSlash + 1) : collapsedStar
-	if (item.endsWith('}') && lastSlash >= 0 && (tail.includes('*') || tail.includes('?') || tail.includes('['))) {
-		const beforeTail = collapsedStar.slice(0, lastSlash)
-		if (inProcCwd || fold(beforeTail).includes('proc') || tail === '**') return true
-	}
+	if (collapsedSlashStar.includes('**')) return true
+	const lastSlash = collapsedSlashStar.lastIndexOf('/')
+	const tail = lastSlash >= 0 ? collapsedSlashStar.slice(lastSlash + 1) : collapsedSlashStar
+	if (item.endsWith('}') && lastSlash >= 0 && (tail.includes('*') || tail.includes('?') || tail.includes('['))) return true
 	return false
 }
 
@@ -432,27 +430,31 @@ function collapseRemainingBraces(item: string, inProcCwd = false): readonly stri
 	const collapsedStar = renderSpans(item, spans, () => '*')
 	const out = new Set<string>([collapsedStar])
 	const hasSlashSpan = spans.some((span) => span.hasSlash)
+	const collapsedSlashStar = hasSlashSpan ? renderSpans(item, spans, (span) => (span.hasSlash ? '*/*' : '*')) : collapsedStar
 	if (hasSlashSpan) {
-		out.add(renderSpans(item, spans, (span) => (span.hasSlash ? '*/*' : '*')))
+		out.add(collapsedSlashStar)
 	}
 	const hasPlainProc = spans.some((span) => !span.hasSlash && span.hasProc)
 	if (hasPlainProc) {
 		out.add(renderSpans(item, spans, (span) => (!span.hasSlash && span.hasProc ? 'proc' : '*')))
 	}
+	const segMatchesProc = (pathStr: string): boolean =>
+		pathStr.split('/').some((seg) => {
+			const f = fold(seg)
+			return f !== '' && f !== '*' && leafMatches(f, 'proc')
+		})
 	const mentionsProc =
 		inProcCwd ||
 		hasPlainProc ||
 		spans.some((span) => span.hasProc) ||
 		fold(item).includes('proc') ||
-		collapsedStar.split('/').some((seg) => {
-			const f = fold(seg)
-			return f !== '' && f !== '*' && leafMatches(f, 'proc')
-		})
+		segMatchesProc(collapsedStar) ||
+		(hasSlashSpan && segMatchesProc(collapsedSlashStar))
 	const hasZeroDepth = spans.some((span) => span.hasZeroDepth)
 	const hasDotDot = /(?:^|[/,{}\s])\.\.(?:$|[/,{}\s])/.test(item) || spans.some((span) => span.hasDotDot)
 	if (mentionsProc) {
 		if (hasSlashSpan || hasDotDot || hasZeroDepth || inProcCwd) {
-			if (hasSensitiveLeafInItem(item, collapsedStar, inProcCwd)) out.add('/proc/1/environ')
+			if (hasSensitiveLeafInItem(item, collapsedStar, collapsedSlashStar)) out.add('/proc/1/environ')
 			if (hasSlashSpan || hasDotDot) out.add('/proc')
 		}
 		if (spans.some((span) => span.hasSlash && span.hasProc)) {

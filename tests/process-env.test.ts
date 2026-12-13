@@ -370,6 +370,14 @@ const REFUSED_COMMANDS = [
 	'echo /proc/1 | for x in 1; do cat; done | xargs find -name environ',
 	'echo /proc/1 | case x in x) cat;; esac | xargs find -name environ',
 	'echo /proc/1 | (X=1) | (cat) | xargs find -name environ',
+	`cat /tmp/{../../../pr,${Array.from({ length: 33 }, (_, i) => `x${i}`).join(',')}}{oc/,b}1/environ`,
+	`find /tmp/{../../../pr,${Array.from({ length: 33 }, (_, i) => `x${i}`).join(',')}}{oc/,b}1 -name environ`,
+	`cat /tmp/{../../../pr,${Array.from({ length: 33 }, (_, i) => `x${i}`).join(',')}}{oc/1/enviro,b}n`,
+	`cat /tmp/{../../../p,${Array.from({ length: 33 }, (_, i) => `x${i}`).join(',')}}r{oc/,b}1/environ`,
+	`cat /tmp/{../../../p,${Array.from({ length: 520 }, (_, i) => `x${i}`).join(',')}}r{oc/1/enviro,b}n`,
+	`cat /tmp/p{roc/1/enviro,${Array.from({ length: 520 }, (_, i) => `x${i}`).join(',')}}n`,
+	`cat /tmp/{../../../pr,${Array.from({ length: 33 }, (_, i) => `x${i}`).join(',')}}{oc/1/f,b}{d/0,c}`,
+	`cat /tmp/{../../../pr,${Array.from({ length: 33 }, (_, i) => `x${i}`).join(',')}}{oc/1/f,b}{d/,c}0`,
 ]
 
 const ALLOWED_COMMANDS = [
