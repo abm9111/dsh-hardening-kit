@@ -289,9 +289,14 @@ function collapseRemainingBraces(item: string): readonly string[] {
 			out.push('/proc/*/*')
 			break
 		}
-		if (item.startsWith('/') && span.start <= 1) {
-			out.push('/proc')
-			break
+		const pre = item.slice(0, span.start)
+		const suf = collapseToSingleString(item.slice(span.end + 1), '*/*')
+		if (pre.startsWith('/')) {
+			const normPre = normalizeProcPath(collapseToSingleString(pre, '*'))
+			if (normPre === '/') {
+				out.push(`/proc${suf}`)
+				break
+			}
 		}
 	}
 	return out
@@ -317,11 +322,11 @@ function expandBraceSegment(raw: string): readonly string[] {
 			if (alts !== undefined && next.length + alts.length <= 32) {
 				for (const alt of alts) next.push(`${prefix}${alt}${suffix}`)
 			} else if (body.includes(',')) {
-				const p = collapseToSingleString(prefix, '*')
-				const s = collapseToSingleString(suffix, '*')
+				const p = collapseToSingleString(prefix, '*/*')
+				const s = collapseToSingleString(suffix, '*/*')
 				const rawAlts = body.split(',')
-				if (rawAlts.length * (p.length + s.length) <= 65_536) {
-					for (const alt of rawAlts) next.push(`${p}${collapseToSingleString(alt, '*')}${s}`)
+				if (next.length + rawAlts.length <= 512 && rawAlts.length * (p.length + s.length) <= 65_536) {
+					for (const alt of rawAlts) next.push(`${p}${collapseToSingleString(alt, '*/*')}${s}`)
 				} else {
 					next.push(...collapseRemainingBraces(item))
 				}
@@ -338,6 +343,13 @@ function expandBraceSegment(raw: string): readonly string[] {
 function resolveProcTokens(raw: string, cwds: readonly string[], rules: GuardRules): string[] {
 	const bases = cwds.length > 0 ? cwds : [rules.home]
 	const out: string[] = []
+	const pushNorm = (rawPath: string): void => {
+		const norm = normalizeProcPath(rawPath)
+		out.push(norm)
+		if (norm.includes(UNKNOWN)) {
+			out.push(normalizeProcPath(norm.replaceAll(UNKNOWN, '')))
+		}
+	}
 	for (const branch of expandBraceSegment(raw)) {
 		const expanded = expandHome(branch, rules.home)
 		const rawCandidates = [expanded]
@@ -355,10 +367,10 @@ function resolveProcTokens(raw: string, cwds: readonly string[], rules: GuardRul
 		}
 		for (const candidate of rawCandidates) {
 			if (candidate.startsWith('/')) {
-				out.push(normalizeProcPath(candidate))
+				pushNorm(candidate)
 			} else {
 				for (const cwd of bases) {
-					out.push(normalizeProcPath(posix.resolve(cwd, candidate)))
+					pushNorm(posix.resolve(cwd, candidate))
 				}
 			}
 		}
@@ -400,11 +412,14 @@ function procCandidates(word: string): string[] {
 	const out = [word]
 	const eq = word.indexOf('=')
 	if (eq >= 0) out.push(word.slice(eq + 1))
-	const slash = word.indexOf('/')
-	if (word.startsWith('-') && slash > 1 && /^-[A-Za-z0-9]+$/.test(word.slice(0, slash))) {
-		out.push(word.slice(slash))
-	} else if (/^-[A-Za-z]\//.test(word)) {
-		out.push(word.slice(2))
+	if (word.startsWith('-') && !word.startsWith('--') && word.length > 2) {
+		if (/^-[A-Za-z]/.test(word)) out.push(word.slice(2))
+		const clustered = /^-[A-Za-z0-9]*?[afCD](.+)$/.exec(word)
+		if (clustered?.[1] !== undefined && clustered[1] !== '') out.push(clustered[1])
+		const slash = word.indexOf('/')
+		if (slash > 1 && /^-[A-Za-z0-9]+$/.test(word.slice(0, slash))) {
+			out.push(word.slice(slash))
+		}
 	}
 	return out
 }
@@ -883,17 +898,29 @@ function commandMentionsProcSearchRoot(cmd: SimpleCommand, cwds: readonly string
 	return { proc, sensitiveLeaf }
 }
 
+function trimQuotes(tok: string): string {
+	let start = 0
+	let end = tok.length
+	while (start < end && (tok[start] === '"' || tok[start] === "'" || tok[start] === '`')) start += 1
+	while (end > start && (tok[end - 1] === '"' || tok[end - 1] === "'" || tok[end - 1] === '`')) end -= 1
+	return tok.slice(start, end)
+}
+
 function argMatchesSensitiveLeaf(arg: string): boolean {
 	if (XARGS_SENSITIVE_LEAF_RE.test(arg) || PROC_ENVIRON_LEAF_RE.test(arg)) return true
-	for (const candidate of procCandidates(arg)) {
-		for (const branch of expandBraceSegment(candidate)) {
-			for (const seg of branch.split('/')) {
-				const folded = fold(seg)
-				if (
-					folded !== '' &&
-					(leafMatches(folded, 'environ') || leafMatches(folded, 'fd') || leafMatches(folded, 'map_files') || leafMatches(folded, 'mem'))
-				) {
-					return true
+	for (const rawTok of arg.split(/[\s;|&()<>]+/)) {
+		const tok = trimQuotes(rawTok)
+		if (tok === '') continue
+		for (const candidate of procCandidates(tok)) {
+			for (const branch of expandBraceSegment(candidate)) {
+				for (const rawSeg of branch.split('/')) {
+					const folded = fold(trimQuotes(rawSeg))
+					if (
+						folded !== '' &&
+						(leafMatches(folded, 'environ') || leafMatches(folded, 'fd') || leafMatches(folded, 'map_files') || leafMatches(folded, 'mem'))
+					) {
+						return true
+					}
 				}
 			}
 		}

@@ -274,7 +274,7 @@ home); each became a unit test and a rule-2 check. A model run is a sample, not 
   registry on another host (`pip install --index-url https://other.example/simple name`), and a command typed into a
   terminal in several `terminal_send` calls (each call is read alone) are not seen. The text filters allowed after a
   downloader are read by their words, so `sed` with a replacement that holds `w ` or `W ` or a lone `e` (`s/a/e /`) is refused as the
-  command it resembles, and an `xargs` that has no command of its own (`curl ... | xargs`) is not seen. Commands longer than 64 KiB are refused (split the command). The
+  command it resembles. Commands longer than 64 KiB are refused (split the command). The
   one-liner tripwire trips on the word and not on the call (`urllib.parse` counts as `urllib`). Pair it with something
   that enforces: the sandbox runner for commands, and the route you name for the files.
 - More that `downloadRoute` reads by its words and so misses or over-reads (each is pinned by a test, so a change shows up as a red

@@ -1378,6 +1378,7 @@ test('regression: unfolded home, model workdir, /tmp symlink, and mktemp bypasse
 		[`D="/etc"; X="$(D=/tmp)"; curl -o "$D/passwd" ${URL_A}`, 'curl'],
 		[`env -i sh -c 'curl -o "\${HOME:-/etc}/passwd" ${URL_A}'`, 'curl'],
 		[`D="/etc"; D=/tmp true; curl -o "$D/passwd" ${URL_A}`, 'curl'],
+		[`curl ${URL_A} | xargs`, 'curl'],
 	])
 	assert.notEqual(checkCall('bash', { command: `curl -o "\${PWD:-/tmp}/pwn" ${URL_A}` }, [home], rules, [], on), undefined)
 	allowed([

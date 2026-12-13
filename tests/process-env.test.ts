@@ -274,6 +274,21 @@ const REFUSED_COMMANDS = [
 	'echo /proc/1 | xargs -I{} cat {}/env*',
 	'echo /proc/1 | xargs -I{} cat {}/[e]nviron',
 	'echo /proc/1 | xargs -I{} cat {}/enviro{m..o}',
+	'cd / && xargs -aproc/1/environ echo',
+	'cd /tmp && xargs -a../proc/1/environ echo',
+	'xargs -a~/../../../../../../../../../../proc/1/environ echo',
+	'xargs -a$X/proc/1/environ echo',
+	`cat /{proc,${Array.from({ length: 32 }, (_, i) => `x${i}`).join(',')}}/{1/environ,foo}`,
+	`find ///{proc,${','.repeat(22_000)}} -name environ`,
+	`find /tmp/../{proc,${Array.from({ length: 9000 }, (_, i) => `x${i}`).join(',')}} -name environ`,
+	'cat /./$X/proc/1/environ',
+	'cat /tmp/../$X/proc/1/environ',
+	'cd / && cat ./$X/proc/1/environ',
+	'find /proc/$X/1 -name environ',
+	"echo /proc/1 | xargs -I{} sh -c 'cat \"$1/env*\"' _ {}",
+	"echo /proc/1 | xargs -I{} sh -c 'cat \"$1/[e]nviron\"' _ {}",
+	"echo /proc/1 | xargs -I{} sh -c 'cat \"$1/enviro{m..o}\"' _ {}",
+	"echo /proc/1 | xargs -I{} sh -c 'cat {}/env* && ls'",
 ]
 
 const ALLOWED_COMMANDS = [
@@ -354,6 +369,7 @@ const ALLOWED_COMMANDS = [
 	'echo /proc/1 | xargs -I{} cat {}/status*',
 	`find /{foo,${Array.from({ length: 32 }, (_, i) => `x${i}`).join(',')}} -name '*.ts'`,
 	'find -- src -name "*.ts"',
+	"echo /proc/1 | xargs -I{} sh -c 'cat \"$1/status*\" && ls' _ {}",
 ]
 
 test('refuseProcessEnvDump catches ps environment flags and /proc/*/environ reads', () => {
@@ -365,6 +381,18 @@ test('refuseProcessEnvDump catches ps environment flags and /proc/*/environ read
 	}
 	assert.equal(refuseProcessEnvDump('cat /$DIR/README.md', rules, [work]), undefined)
 	assert.equal(refuseProcessEnvDump('cat /$DIR/environ', rules, [work]), undefined)
+	assert.equal(
+		refuseProcessEnvDump(`find /tmp/../{foo,${Array.from({ length: 600 }, (_, i) => `x${i}`).join(',')}} -name '*.ts'`, rules, [work]),
+		undefined,
+	)
+	assert.equal(
+		refuseProcessEnvDump(
+			`cat /tmp/../{proc,${Array.from({ length: 600 }, (_, i) => `x${i}`).join(',')}}/cpuinfo`,
+			rules,
+			[work],
+		),
+		undefined,
+	)
 })
 
 test('checkCall refuses ps -E / BSD ps e / /proc/*/environ across bash, terminal_open, and terminal_send', () => {
@@ -387,6 +415,7 @@ test('checkCall refuses ps -E / BSD ps e / /proc/*/environ across bash, terminal
 test('refuseProcessEnvDump catches ~/../../proc and relative traversal variants plus workdir /proc', () => {
 	const twoSegRules = buildRules({ home: '/opt/alice' })
 	assert.notEqual(refuseProcessEnvDump('cat ~/../../proc/1/environ', twoSegRules, ['/opt/alice/work']), undefined)
+	assert.notEqual(refuseProcessEnvDump('xargs -a~/../../proc/1/environ echo', twoSegRules, ['/opt/alice/work']), undefined)
 	assert.notEqual(refuseProcessEnvDump('cat ~root/../proc/1/environ', twoSegRules, ['/opt/alice/work']), undefined)
 	assert.notEqual(refuseProcessEnvDump(`cat ${'../'.repeat(12)}proc/1/environ`, rules, [work]), undefined)
 	assert.notEqual(checkCall('bash', { command: 'cat environ', workdir: '/proc/1' }, [work], rules), undefined)
@@ -418,6 +447,11 @@ test('refuseProcessEnvDump finishes in linear time on nested groups and wildcard
 	const tSlash0 = performance.now()
 	refuseProcessEnvDump(slashBraces, rules, [work])
 	assert.ok(performance.now() - tSlash0 < 200, 'nested slash braces took too long')
+
+	const nestedCommaBlowup = `cat /{${','.repeat(31)}}{${','.repeat(32_700)}}`
+	const tBlowup0 = performance.now()
+	refuseProcessEnvDump(nestedCommaBlowup, rules, [work])
+	assert.ok(performance.now() - tBlowup0 < 200, 'nested comma brace expansion took too long')
 })
 
 test('checkCall refuses /proc/*/environ across file tools, grep, glob, and working_directory', () => {
