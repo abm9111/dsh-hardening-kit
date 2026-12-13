@@ -1,0 +1,47 @@
+# Publish dsh-hardening-kit to npm via GitHub Actions Trusted Publishing (OIDC + Sigstore provenance).
+# No NPM_TOKEN secret is used: link this workflow as a Trusted Publisher on npmjs.com before triggering.
+name: publish
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+permissions:
+  contents: read
+  id-token: write
+concurrency:
+  group: npm-publish
+  cancel-in-progress: false
+jobs:
+  npm-publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with: { node-version: 26 }
+      - name: Verify ref matches release policy
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          pkg_version=$(node -p "require('./package.json').version")
+          if [ "$EVENT_NAME" = "push" ]; then
+            expected="v${pkg_version}"
+            if [ "$REF_NAME" != "$expected" ]; then
+              echo "::error::Tag ${REF_NAME} does not match package.json version ${pkg_version} (expected ${expected})"
+              exit 1
+            fi
+          elif [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+              echo "::error::Manual publish must run from refs/heads/main (got ${GITHUB_REF})"
+              exit 1
+            fi
+          fi
+          echo "Verified ${EVENT_NAME} for dsh-hardening-kit@${pkg_version} (npm $(npm --version))"
+      - run: npm ci --ignore-scripts
+      - run: npm run check
+      - name: Publish to npm with provenance (OIDC)
+        run: npm publish --provenance --access public
