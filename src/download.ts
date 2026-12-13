@@ -77,12 +77,20 @@ function lookedUp(cmd: SimpleCommand): string | undefined {
 	return undefined
 }
 
+const EMPTY_ARGS: readonly string[] = []
+
 function resolve(cmd: SimpleCommand): Call | undefined {
 	// The reader has already looked through the prefixes (`env`, `sudo`, `time`, `nohup`, `setsid`, `taskset`, `chronic`, ...).
 	const first = cmd.argv[0]
 	if (first === undefined) return undefined
 	const tool = onlyUnknown(first) ? lookedUp(cmd) ?? nameOf(first) : nameOf(first)
-	return { tool, args: cmd.argv.slice(1), cmd, xargs: cmd.via.includes('xargs'), replaces: xargsReplaces(cmd.prefix) }
+	return {
+		tool,
+		args: cmd.argv.length <= 1 ? EMPTY_ARGS : cmd.argv.slice(1),
+		cmd,
+		xargs: cmd.via.length > 0 && cmd.via.includes('xargs'),
+		replaces: cmd.prefix.length > 0 && xargsReplaces(cmd.prefix),
+	}
 }
 
 /** Whether the `xargs` in a command's prefix was given a replacement string (`-I{}`, `-I %`, `-rI {}`, `-0I {}`, `-i`, `-J %`, `--replace=@`). */
@@ -819,17 +827,33 @@ const JUDGE_MS = 750
  * found. The first command found wins; the rest of the text is not repeated. A command too large, too deeply nested or too slow
  * to read is a hit (the path rules refuse such text too), and so is any failure while reading: this rule fails closed.
  */
-export function refuseDownload(command: string, route: DownloadRoute, rules: GuardRules, cwds: readonly string[], deadlineMs = JUDGE_MS, allowedWorkspaces: readonly string[] = cwds): DownloadHit | undefined {
+export function refuseDownload(
+	command: string,
+	route: DownloadRoute,
+	rules: GuardRules,
+	cwds: readonly string[],
+	deadlineMs = JUDGE_MS,
+	allowedWorkspaces: readonly string[] = cwds,
+	preparsed?: readonly SimpleCommand[] | null | undefined,
+): DownloadHit | undefined {
 	try {
-		return judge(command, route, rules, cwds, deadlineMs, allowedWorkspaces)
+		return judge(command, route, rules, cwds, deadlineMs, allowedWorkspaces, preparsed)
 	} catch {
 		return { what: TOO_COMPLEX }
 	}
 }
 
-function judge(command: string, route: DownloadRoute, rules: GuardRules, cwds: readonly string[], deadlineMs: number, allowedWorkspaces: readonly string[]): DownloadHit | undefined {
+function judge(
+	command: string,
+	route: DownloadRoute,
+	rules: GuardRules,
+	cwds: readonly string[],
+	deadlineMs: number,
+	allowedWorkspaces: readonly string[],
+	preparsed?: readonly SimpleCommand[] | null | undefined,
+): DownloadHit | undefined {
 	const started = Date.now()
-	const commands = readCommands(command, rules, cwds, deadlineMs)
+	const commands = preparsed === undefined ? readCommands(command, rules, cwds, deadlineMs) : (preparsed ?? undefined)
 	if (commands === undefined) return { what: TOO_COMPLEX }
 	const enabled = new Set(route.commands)
 	const calls = commands.map(resolve)
@@ -843,19 +867,25 @@ function judge(command: string, route: DownloadRoute, rules: GuardRules, cwds: r
 	for (const [index, cmd] of commands.entries()) {
 		if (calls[index]?.replaces === true) markReplaced(cmd)
 	}
-	const resolvedCalls = calls.map((call, index) => {
-		const cmd = commands[index]
-		return call !== undefined && cmd !== undefined && replaced.has(cmd) && !call.replaces ? { ...call, replaces: true } : call
-	})
+	const resolvedCalls = replaced.size === 0
+		? calls
+		: calls.map((call, index) => {
+			const cmd = commands[index]
+			return call !== undefined && cmd !== undefined && replaced.has(cmd) && !call.replaces ? { ...call, replaces: true } : call
+		})
 	const anyDirChange = resolvedCalls.some((call) => call?.tool === 'cd' || call?.tool === 'pushd' || call?.tool === 'popd') || commands.some((cmd) => prefixChangesDir(cmd.prefix))
-	const callOf = new Map<SimpleCommand, Call | undefined>()
-	for (const [index, cmd] of commands.entries()) callOf.set(cmd, resolvedCalls[index])
+	let callOf: Map<SimpleCommand, Call | undefined> | undefined
 	const fetcherOf = (call: Call | undefined): string | undefined => {
 		const group = call === undefined ? undefined : groupOf(call)?.group
 		return group !== undefined && FETCHERS.has(group) && enabled.has(group) ? group : undefined
 	}
 	/** The first curl or wget among commands that a substitution, a script or a group holds. */
 	const fetcherIn = (list: readonly SimpleCommand[]): string | undefined => {
+		if (list.length === 0) return undefined
+		if (callOf === undefined) {
+			callOf = new Map<SimpleCommand, Call | undefined>()
+			for (const [index, cmd] of commands.entries()) callOf.set(cmd, resolvedCalls[index])
+		}
 		for (const held of list) {
 			const found = fetcherOf(callOf.get(held))
 			if (found !== undefined) return found
@@ -878,7 +908,8 @@ function judge(command: string, route: DownloadRoute, rules: GuardRules, cwds: r
 		const inside = fetcherIn(cmd.inside)
 		// A command whose words or script hold a download (`echo "$(curl ...)"`, `bash -c 'curl ...'`, `( curl ...; true )`) passes it on to what the pipe feeds.
 		const carried = own === undefined ? inside ?? fetcherIn(cmd.holds) : undefined
-		downloads.set(cmd.depth, earlier ?? own ?? carried)
+		const nextDownload = earlier ?? own ?? carried
+		if (nextDownload !== undefined || downloads.has(cmd.depth)) downloads.set(cmd.depth, nextDownload)
 		const grouped = groupOf(call)
 		if (grouped !== undefined && enabled.has(grouped.group)) {
 			const what = ownHit(grouped.group, grouped.args, call, cwds, allowedWorkspaces, rules, anyDirChange, grouped.launcher)

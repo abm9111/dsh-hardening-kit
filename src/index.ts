@@ -38,7 +38,7 @@ import { DEFAULT_BLOCKED_HOSTS, installFetchGuard, type FetchHolder } from './fe
 import { installNetfence, netfenceProtectPaths, parseNetfence, resolveNetfence, type NetfenceConfig, type ResolvedNetfence, type SubprocessServiceLike } from './netfence.ts'
 import { fileURLToPath } from 'node:url'
 import { refuseGuiAutomation } from './gui-automation.ts'
-import { buildRules, canonical, expandHome, fold, globPrefix, refuseCommand, refuseCommandPaths, refuseFile, refuseSearchRoot, resolveCandidates, type GuardRules } from './paths.ts'
+import { buildRules, canonical, expandHome, fold, globPrefix, readCommands, refuseCommand, refuseCommandPaths, refuseFile, refuseSearchRoot, resolveCandidates, type GuardRules, type SimpleCommand } from './paths.ts'
 import { refuseProcEnvironFile, refuseProcEnvironSearchRoot, refuseProcessEnvDump } from './process-env.ts'
 import { MARKER_PREFIX, type GitleaksRule } from './redact.ts'
 import { compileProtectWrite, matchesAny } from './protect-write.ts'
@@ -394,18 +394,29 @@ export function checkCall(tool: string, rawArgs: unknown, cwds: readonly string[
 			if (hit !== undefined) return refusal(tool, hit, 'a credential store or agent transcript')
 			const why = command === undefined ? undefined : refuseCommandPaths(command, commandCwds, rules)
 			if (command !== undefined && why !== undefined) return refusal(tool, command.length > 120 ? `${command.slice(0, 117)}...` : command, `a command with a path that leads to ${why}`)
-			if (policy.blockProcessEnv !== false) {
-				const envDump = command === undefined ? undefined : refuseProcessEnvDump(command, rules, commandCwds)
-				if (command !== undefined && envDump !== undefined) return refusal(tool, command.length > 120 ? `${command.slice(0, 117)}...` : command, envDump)
+			if (command !== undefined) {
+				const route = policy.downloadRoute
+				const needCommands = policy.blockProcessEnv !== false || policy.blockGuiAutomation !== false || route !== undefined
+				let preparsed: readonly SimpleCommand[] | null | undefined
+				if (needCommands) {
+					try {
+						preparsed = readCommands(command, rules, commandCwds) ?? null
+					} catch {
+						preparsed = null
+					}
+				}
+				if (policy.blockProcessEnv !== false) {
+					const envDump = refuseProcessEnvDump(command, rules, commandCwds, preparsed)
+					if (envDump !== undefined) return refusal(tool, command.length > 120 ? `${command.slice(0, 117)}...` : command, envDump)
+				}
+				if (policy.blockGuiAutomation !== false) {
+					const guiAuto = refuseGuiAutomation(command, rules, commandCwds, preparsed)
+					if (guiAuto !== undefined) return `dsh-hardening-kit: "${tool}" refused: ${command.length > 120 ? `${command.slice(0, 117)}...` : command} is ${guiAuto}. Ask the user to interact with OS dialogs directly.`
+				}
+				// Opt-in: a download or a clone straight to disk goes through the scanned route (see download.ts).
+				const download = route === undefined ? undefined : refuseDownload(command, route, rules, commandCwds, undefined, known, preparsed)
+				if (download !== undefined && route !== undefined) return downloadRefusal(tool, download, route)
 			}
-			if (policy.blockGuiAutomation !== false) {
-				const guiAuto = command === undefined ? undefined : refuseGuiAutomation(command, rules, commandCwds)
-				if (command !== undefined && guiAuto !== undefined) return `dsh-hardening-kit: "${tool}" refused: ${command.length > 120 ? `${command.slice(0, 117)}...` : command} is ${guiAuto}. Ask the user to interact with OS dialogs directly.`
-			}
-			// Opt-in: a download or a clone straight to disk goes through the scanned route (see download.ts).
-			const route = policy.downloadRoute
-			const download = command === undefined || route === undefined ? undefined : refuseDownload(command, route, rules, commandCwds, undefined, known)
-			if (download !== undefined && route !== undefined) return downloadRefusal(tool, download, route)
 		}
 		const why = workdir === undefined ? undefined : (refuseFile(workdir, known, rules) ?? (policy.blockProcessEnv !== false ? refuseProcEnvironSearchRoot(workdir, known, rules) : undefined))
 		if (workdir !== undefined && why !== undefined) return refusal(tool, workdir, why)

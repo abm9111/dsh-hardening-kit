@@ -242,10 +242,14 @@ function visitCommands(commands: readonly SimpleCommand[], visited: Set<SimpleCo
 				if (why !== undefined) return why
 			}
 		}
-		const inside = visitCommands(cmd.inside, visited)
-		if (inside !== undefined) return inside
-		const held = visitCommands(cmd.holds, visited)
-		if (held !== undefined) return held
+		if (cmd.inside.length > 0) {
+			const inside = visitCommands(cmd.inside, visited)
+			if (inside !== undefined) return inside
+		}
+		if (cmd.holds.length > 0) {
+			const held = visitCommands(cmd.holds, visited)
+			if (held !== undefined) return held
+		}
 	}
 	return undefined
 }
@@ -255,8 +259,13 @@ function visitCommands(commands: readonly SimpleCommand[], visited: Set<SimpleCo
  * `ydotool`, `wtype`, `dotool`, `xte`, or inline `CGEvent`/`AXUIElement`/`pyautogui`/`pynput` calls).
  * A text tripwire matching `paths.ts` command parsing.
  */
-export function refuseGuiAutomation(command: string, rules: GuardRules, cwds: readonly string[]): string | undefined {
-	const commands = readCommands(command, rules, cwds)
+export function refuseGuiAutomation(
+	command: string,
+	rules: GuardRules,
+	cwds: readonly string[],
+	preparsed?: readonly SimpleCommand[] | null | undefined,
+): string | undefined {
+	const commands = preparsed === undefined ? readCommands(command, rules, cwds) : (preparsed ?? undefined)
 	if (commands === undefined) return 'a command too complex or large to check for OS GUI automation'
 	return visitCommands(commands, new Set<SimpleCommand>())
 }

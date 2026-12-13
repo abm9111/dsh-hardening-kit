@@ -561,6 +561,14 @@ function classifyCwd(cwd: string): {
 	return entry
 }
 
+function cwdsCanSkipPlainWord(cwds: readonly string[], rules: GuardRules): boolean {
+	const bases = cwds.length > 0 ? cwds : [rules.home]
+	for (const cwd of bases) {
+		if (!classifyCwd(cwd).canSkipPlainWord) return false
+	}
+	return true
+}
+
 function resolveProcTokens(raw: string, cwds: readonly string[], rules: GuardRules): string[] {
 	const bases = cwds.length > 0 ? cwds : [rules.home]
 	let inProcCwd = false
@@ -1122,6 +1130,13 @@ interface PipeTextStream {
 }
 
 const EMPTY_PIPE_TEXTS: PipeTextStream = { texts: [], truncated: false }
+const EMPTY_STRINGS: readonly string[] = []
+const EMPTY_MENTIONS: { readonly proc: boolean; readonly sensitiveLeaf: boolean } = { proc: false, sensitiveLeaf: false }
+const EMPTY_PIPE_STATE: { readonly proc: boolean; readonly leaf: boolean; readonly texts: PipeTextStream } = {
+	proc: false,
+	leaf: false,
+	texts: EMPTY_PIPE_TEXTS,
+}
 
 interface TextAccumulator {
 	emitted: string[]
@@ -1422,17 +1437,19 @@ function commandMentionsProcSearchRoot(
 	cwds: readonly string[],
 	rules: GuardRules,
 	visited: Set<SimpleCommand> | undefined,
-	memo: Map<SimpleCommand, { proc: boolean; sensitiveLeaf: boolean }>,
-): { proc: boolean; sensitiveLeaf: boolean } {
+	memo: Map<SimpleCommand, { readonly proc: boolean; readonly sensitiveLeaf: boolean }>,
+	canSkipPlainWord = false,
+): { readonly proc: boolean; readonly sensitiveLeaf: boolean } {
 	const cached = memo.get(cmd)
 	if (cached !== undefined) return cached
-	if (visited?.has(cmd) === true) return { proc: false, sensitiveLeaf: false }
+	if (visited?.has(cmd) === true) return EMPTY_MENTIONS
 	const hasChildren = cmd.inside.length > 0 || cmd.holds.length > 0
 	const nextVisited = visited ?? (hasChildren ? new Set<SimpleCommand>() : undefined)
 	nextVisited?.add(cmd)
 	let proc = false
 	let sensitiveLeaf = false
 	const scanText = (text: string): void => {
+		if (canSkipPlainWord && PLAIN_SAFE_WORD_RE.test(text)) return
 		if (!sensitiveLeaf && PROC_ENVIRON_LEAF_RE.test(text) && text.includes('/proc')) sensitiveLeaf = true
 		for (const raw of text.replace(/\\n/g, ' ').split(/\s+/)) {
 			if (raw !== '' && procCandidates(raw).some((candidate) => resolvesToProcSearchRoot(candidate, cwds, rules))) {
@@ -1446,14 +1463,20 @@ function commandMentionsProcSearchRoot(
 	for (const redir of cmd.redirects) scanText(redir.target)
 	for (const body of cmd.stdin) scanText(body)
 	for (const child of cmd.inside) {
-		const res = commandMentionsProcSearchRoot(child, cwds, rules, nextVisited, memo)
+		const res = commandMentionsProcSearchRoot(child, cwds, rules, nextVisited, memo, canSkipPlainWord)
 		if (res.proc) proc = true
 		if (res.sensitiveLeaf) sensitiveLeaf = true
 	}
 	for (const child of cmd.holds) {
-		const res = commandMentionsProcSearchRoot(child, cwds, rules, nextVisited, memo)
+		const res = commandMentionsProcSearchRoot(child, cwds, rules, nextVisited, memo, canSkipPlainWord)
 		if (res.proc) proc = true
 		if (res.sensitiveLeaf) sensitiveLeaf = true
+	}
+	if (!proc && !sensitiveLeaf) {
+		if (hasChildren || cmd.argv.length > 1 || cmd.prefix.length > 0 || cmd.redirects.length > 0 || cmd.stdin.length > 0) {
+			memo.set(cmd, EMPTY_MENTIONS)
+		}
+		return EMPTY_MENTIONS
 	}
 	const result = { proc, sensitiveLeaf }
 	memo.set(cmd, result)
@@ -1573,10 +1596,12 @@ function visitCommands(
 	debuggerDepth = 0,
 	deadline = performance.now() + 750,
 ): string | undefined {
-	const unvisited = commands.filter((cmd) => !visited.has(cmd))
+	const unvisited = visited.size === 0 ? commands : commands.filter((cmd) => !visited.has(cmd))
 	if (unvisited.length === 0) return undefined
 	const ownedHere = new Set<SimpleCommand>()
+	let hasGroup = false
 	for (const cmd of unvisited) {
+		if (cmd.argv[0] === GROUP) hasGroup = true
 		for (const child of cmd.inside) ownedHere.add(child)
 		if (cmd.argv[0] !== GROUP) {
 			for (const child of cmd.holds) ownedHere.add(child)
@@ -1584,37 +1609,42 @@ function visitCommands(
 	}
 	let envLegacyPs = legacyPsEnv
 	const activeCwds = [...(cwds.length > 0 ? cwds : [rules.home])]
-	const mentionsMemo = new Map<SimpleCommand, { proc: boolean; sensitiveLeaf: boolean }>()
-	const pipeByDepth = new Map<number, { proc: boolean; leaf: boolean; texts: PipeTextStream }>()
-	const indexInUnvisited = new Map<SimpleCommand, number>()
-	for (let i = 0; i < unvisited.length; i += 1) {
-		const c = unvisited[i]
-		if (c !== undefined) indexInUnvisited.set(c, i)
-	}
-	const nextVisible: (SimpleCommand | undefined)[] = new Array<SimpleCommand | undefined>(unvisited.length)
-	let lastVis: SimpleCommand | undefined
-	for (let i = unvisited.length - 1; i >= 0; i -= 1) {
-		const c = unvisited[i]
-		if (c !== undefined && !ownedHere.has(c) && !visited.has(c)) lastVis = c
-		nextVisible[i] = lastVis
-	}
-	const groupsStartingAt = new Map<SimpleCommand, SimpleCommand[]>()
-	for (let k = unvisited.length - 1; k >= 0; k -= 1) {
-		const candidate = unvisited[k]
-		if (candidate?.argv[0] !== GROUP || ownedHere.has(candidate)) continue
-		const rawFirst = candidate.holds[0]
-		if (rawFirst === undefined) continue
-		const startIdx = indexInUnvisited.get(rawFirst)
-		const firstHeld =
-			startIdx !== undefined
-				? nextVisible[startIdx]
-				: candidate.holds.find((c) => !ownedHere.has(c) && !visited.has(c))
-		if (firstHeld === undefined || firstHeld === candidate) continue
-		const firstIdx = indexInUnvisited.get(firstHeld)
-		if (firstIdx !== undefined && firstIdx >= k) continue
-		const list = groupsStartingAt.get(firstHeld)
-		if (list !== undefined) list.push(candidate)
-		else groupsStartingAt.set(firstHeld, [candidate])
+	let activeCwdsCanSkip = cwdsCanSkipPlainWord(activeCwds, rules)
+	const mentionsMemo = new Map<SimpleCommand, { readonly proc: boolean; readonly sensitiveLeaf: boolean }>()
+	const pipeByDepth = new Map<number, { readonly proc: boolean; readonly leaf: boolean; readonly texts: PipeTextStream }>()
+	let nextVisible: (SimpleCommand | undefined)[] | undefined
+	let groupsStartingAt: Map<SimpleCommand, SimpleCommand[]> | undefined
+	if (hasGroup) {
+		const indexInUnvisited = new Map<SimpleCommand, number>()
+		for (let i = 0; i < unvisited.length; i += 1) {
+			const c = unvisited[i]
+			if (c !== undefined) indexInUnvisited.set(c, i)
+		}
+		nextVisible = new Array<SimpleCommand | undefined>(unvisited.length)
+		let lastVis: SimpleCommand | undefined
+		for (let i = unvisited.length - 1; i >= 0; i -= 1) {
+			const c = unvisited[i]
+			if (c !== undefined && !ownedHere.has(c) && !visited.has(c)) lastVis = c
+			nextVisible[i] = lastVis
+		}
+		groupsStartingAt = new Map<SimpleCommand, SimpleCommand[]>()
+		for (let k = unvisited.length - 1; k >= 0; k -= 1) {
+			const candidate = unvisited[k]
+			if (candidate?.argv[0] !== GROUP || ownedHere.has(candidate)) continue
+			const rawFirst = candidate.holds[0]
+			if (rawFirst === undefined) continue
+			const startIdx = indexInUnvisited.get(rawFirst)
+			const firstHeld =
+				startIdx !== undefined
+					? nextVisible[startIdx]
+					: candidate.holds.find((c) => !ownedHere.has(c) && !visited.has(c))
+			if (firstHeld === undefined || firstHeld === candidate) continue
+			const firstIdx = indexInUnvisited.get(firstHeld)
+			if (firstIdx !== undefined && firstIdx >= k) continue
+			const list = groupsStartingAt.get(firstHeld)
+			if (list !== undefined) list.push(candidate)
+			else groupsStartingAt.set(firstHeld, [candidate])
+		}
 	}
 	const groupPipeStack: GroupPipeFrame[] = []
 	for (let idx = 0; idx < unvisited.length; idx += 1) {
@@ -1622,10 +1652,10 @@ function visitCommands(
 			return 'a command too complex or large to check for process-environment reads'
 		}
 		const cmd = unvisited[idx]
-		if (cmd === undefined || ownedHere.has(cmd) || visited.has(cmd)) continue
+		if (cmd === undefined || (ownedHere.size > 0 && ownedHere.has(cmd)) || visited.has(cmd)) continue
 		visited.add(cmd)
-		const prevDepth = pipeByDepth.get(cmd.depth) ?? { proc: false, leaf: false, texts: EMPTY_PIPE_TEXTS }
-		const openingGroups = groupsStartingAt.get(cmd)
+		const prevDepth = pipeByDepth.get(cmd.depth) ?? EMPTY_PIPE_STATE
+		const openingGroups = groupsStartingAt?.get(cmd)
 		let openedWithStdinOverride = false
 		if (openingGroups !== undefined) {
 			for (const grp of openingGroups) {
@@ -1657,27 +1687,35 @@ function visitCommands(
 		const pipedFromPrevProc = (usePipePrev ? prevDepth.proc : groupPipeProc) || ((inheritedInXargs || !receivesPipe) && inheritedPipeProc)
 		const pipedFromPrevLeaf = (usePipePrev ? prevDepth.leaf : groupPipeLeaf) || ((inheritedInXargs || !receivesPipe) && inheritedPipeLeaf)
 		const pipedFromPrevStream = usePipePrev ? prevDepth.texts : (groupTop?.texts ?? EMPTY_PIPE_TEXTS)
-		const prefixChdirs = extractPrefixChdirs(cmd.prefix, activeCwds, rules)
+		const prefixChdirs = cmd.prefix.length === 0 ? EMPTY_STRINGS : extractPrefixChdirs(cmd.prefix, activeCwds, rules)
 		const cmdCwds = prefixChdirs.length > 0 ? [...prefixChdirs, ...activeCwds] : activeCwds
+		const cmdCwdsCanSkip = prefixChdirs.length === 0 ? activeCwdsCanSkip : activeCwdsCanSkip && cwdsCanSkipPlainWord(prefixChdirs, rules)
 		const cmdMentions = commandMentionsProcSearchRoot(
 			cmd,
 			cmdCwds,
 			rules,
 			undefined,
-			prefixChdirs.length === 0 ? mentionsMemo : new Map<SimpleCommand, { proc: boolean; sensitiveLeaf: boolean }>(),
+			prefixChdirs.length === 0 ? mentionsMemo : new Map<SimpleCommand, { readonly proc: boolean; readonly sensitiveLeaf: boolean }>(),
+			cmdCwdsCanSkip,
 		)
-		const prefixLegacy = cmd.prefix.some((w) => /^(?:command_mode=legacy|ps_personality=bsd)$/i.test(w))
+		const prefixLegacy = cmd.prefix.length > 0 && cmd.prefix.some((w) => /^(?:command_mode=legacy|ps_personality=bsd)$/i.test(w))
 		const cmdLegacyPs = envLegacyPs || prefixLegacy || cmd.legacyPsEnv === true
-		const inXargs = inheritedInXargs || cmd.via.includes('xargs')
+		const inXargs = inheritedInXargs || (cmd.via.length > 0 && cmd.via.includes('xargs'))
 		const placeholders = inXargs
 			? [...new Set([...inheritedXargsPlaceholders, ...extractXargsPlaceholders(cmd.prefix)])]
 			: inheritedXargsPlaceholders
 		const first = cmd.argv[0]
+		let effectiveArgv: readonly string[] = cmd.argv
+		let effectiveBin = ''
 		if (first !== undefined) {
 			const rawBin = fold(posix.basename(first))
 			const unwrapMultiCall = MULTI_CALL_BINS.has(rawBin) && cmd.argv[1] !== undefined
-			const effectiveArgv = unwrapMultiCall ? cmd.argv.slice(1) : cmd.argv
-			const effectiveBin = unwrapMultiCall ? fold(posix.basename(effectiveArgv[0] ?? '')) : rawBin
+			if (unwrapMultiCall) {
+				effectiveArgv = cmd.argv.slice(1)
+				effectiveBin = fold(posix.basename(effectiveArgv[0] ?? ''))
+			} else {
+				effectiveBin = rawBin
+			}
 			const effectiveCmd = unwrapMultiCall ? { ...cmd, argv: effectiveArgv } : cmd
 			if (inXargs) {
 				if (cmdCwds.some((cwd) => isProcSearchRoot(normalizeProcPath(cwd)))) {
@@ -1715,6 +1753,7 @@ function visitCommands(
 						const norm = normalizeProcPath(target)
 						if (!activeCwds.includes(norm)) {
 							activeCwds.push(norm)
+							if (activeCwdsCanSkip && !classifyCwd(norm).canSkipPlainWord) activeCwdsCanSkip = false
 							mentionsMemo.clear()
 						}
 					}
@@ -1750,6 +1789,7 @@ function visitCommands(
 			}
 		}
 		const checkRawToken = (raw: string): string | undefined => {
+			if (cmdCwdsCanSkip && placeholders.length === 0 && PLAIN_SAFE_WORD_RE.test(raw)) return undefined
 			for (const candidate of procCandidates(raw)) {
 				if (isProcEnvironPath(candidate, cmdCwds, rules)) return 'a read of /proc process environment data'
 			}
@@ -1776,7 +1816,7 @@ function visitCommands(
 			const hit = checkRawToken(redir.target)
 			if (hit !== undefined) return hit
 		}
-		if (cmd.inside.some((child) => !visited.has(child))) {
+		if (cmd.inside.length > 0 && cmd.inside.some((child) => !visited.has(child))) {
 			const inside = visitCommands(
 				cmd.inside,
 				activeCwds,
@@ -1793,7 +1833,7 @@ function visitCommands(
 			)
 			if (inside !== undefined) return inside
 		}
-		if (cmd.holds.some((child) => !visited.has(child))) {
+		if (cmd.holds.length > 0 && cmd.holds.some((child) => !visited.has(child))) {
 			const heldPipeProc = pipedFromPrevProc || (inXargs && cmdMentions.proc)
 			const heldPipeLeaf = pipedFromPrevLeaf || (inXargs && cmdMentions.sensitiveLeaf)
 			const held = visitCommands(
@@ -1813,40 +1853,45 @@ function visitCommands(
 			if (held !== undefined) return held
 		}
 		let poppedStream: PipeTextStream = EMPTY_PIPE_TEXTS
-		const nextCmd = nextVisible[idx + 1]
-		const nextConsumesPipe =
-			nextCmd !== undefined &&
-			(nextCmd.piped || (groupsStartingAt.get(nextCmd)?.some((g) => g.groupPiped === true) ?? false))
-		while (groupPipeStack[groupPipeStack.length - 1]?.end === cmd) {
-			const popped = groupPipeStack.pop()
-			if (popped !== undefined) {
-				const enclosing = groupPipeStack[groupPipeStack.length - 1]
-				const stolen = enclosing !== undefined && mergeFrameIntoParent(enclosing, popped, !nextConsumesPipe)
-				poppedStream = stolen ? EMPTY_PIPE_TEXTS : { texts: popped.emitted, truncated: popped.truncated }
+		if (groupPipeStack[groupPipeStack.length - 1]?.end === cmd) {
+			const nextCmd = nextVisible?.[idx + 1]
+			const nextConsumesPipe =
+				nextCmd !== undefined &&
+				(nextCmd.piped || (groupsStartingAt?.get(nextCmd)?.some((g) => g.groupPiped === true) ?? false))
+			while (groupPipeStack[groupPipeStack.length - 1]?.end === cmd) {
+				const popped = groupPipeStack.pop()
+				if (popped !== undefined) {
+					const enclosing = groupPipeStack[groupPipeStack.length - 1]
+					const stolen = enclosing !== undefined && mergeFrameIntoParent(enclosing, popped, !nextConsumesPipe)
+					poppedStream = stolen ? EMPTY_PIPE_TEXTS : { texts: popped.emitted, truncated: popped.truncated }
+				}
 			}
 		}
 		let ownStream: PipeTextStream
 		if (cmd.argv[0] !== GROUP) {
-			const unwrappedArgv = unwrapMultiCallArgv(cmd.argv)
-			const outBin = first !== undefined ? fold(posix.basename(unwrappedArgv[0] ?? '')) : ''
-			const outArgs = unwrappedArgv.slice(1)
-			const cmdStdinStream = extractCommandStdinStream(cmd)
-			const hasCmdStdin = cmdStdinStream.texts.length > 0 || cmdStdinStream.truncated
-			const catArgProcStream =
-				outBin === 'cat' && cmd.argProcSubstIn !== undefined && cmd.argProcSubstIn.length > 0
-					? collectInsideTexts(cmd.argProcSubstIn, new Set<SimpleCommand>())
-					: EMPTY_PIPE_TEXTS
-			const hasCatArgProc = catArgProcStream.texts.length > 0 || catArgProcStream.truncated
-			const readsStdin = outBin === 'tee' || (outBin === 'cat' && catReadsStdin(outArgs))
-			const hasPipeInput = pipedFromPrevStream.texts.length > 0 || pipedFromPrevStream.truncated
-			if ((readsStdin && (hasPipeInput || hasCmdStdin)) || hasCatArgProc) {
-				const acc = createAccumulator()
-				if (readsStdin) {
-					if (hasPipeInput) appendStreamToAccumulator(acc, pipedFromPrevStream)
-					if (hasCmdStdin) appendStreamToAccumulator(acc, cmdStdinStream)
+			const outBin = effectiveBin
+			if (outBin === 'tee' || outBin === 'cat') {
+				const outArgs = effectiveArgv.slice(1)
+				const cmdStdinStream = extractCommandStdinStream(cmd)
+				const hasCmdStdin = cmdStdinStream.texts.length > 0 || cmdStdinStream.truncated
+				const catArgProcStream =
+					outBin === 'cat' && cmd.argProcSubstIn !== undefined && cmd.argProcSubstIn.length > 0
+						? collectInsideTexts(cmd.argProcSubstIn, new Set<SimpleCommand>())
+						: EMPTY_PIPE_TEXTS
+				const hasCatArgProc = catArgProcStream.texts.length > 0 || catArgProcStream.truncated
+				const readsStdin = outBin === 'tee' || catReadsStdin(outArgs)
+				const hasPipeInput = pipedFromPrevStream.texts.length > 0 || pipedFromPrevStream.truncated
+				if ((readsStdin && (hasPipeInput || hasCmdStdin)) || hasCatArgProc) {
+					const acc = createAccumulator()
+					if (readsStdin) {
+						if (hasPipeInput) appendStreamToAccumulator(acc, pipedFromPrevStream)
+						if (hasCmdStdin) appendStreamToAccumulator(acc, cmdStdinStream)
+					}
+					if (hasCatArgProc) appendStreamToAccumulator(acc, catArgProcStream)
+					ownStream = { texts: acc.emitted, truncated: acc.truncated }
+				} else {
+					ownStream = extractCommandDirectTexts(cmd)
 				}
-				if (hasCatArgProc) appendStreamToAccumulator(acc, catArgProcStream)
-				ownStream = { texts: acc.emitted, truncated: acc.truncated }
 			} else {
 				ownStream = extractCommandDirectTexts(cmd)
 			}
@@ -1857,11 +1902,13 @@ function visitCommands(
 		} else {
 			ownStream = poppedStream
 		}
-		pipeByDepth.set(cmd.depth, {
-			proc: cmdMentions.proc || pipedFromPrevProc,
-			leaf: cmdMentions.sensitiveLeaf || pipedFromPrevLeaf,
-			texts: ownStream,
-		})
+		const nextProc = cmdMentions.proc || pipedFromPrevProc
+		const nextLeaf = cmdMentions.sensitiveLeaf || pipedFromPrevLeaf
+		if (!nextProc && !nextLeaf && ownStream === EMPTY_PIPE_TEXTS) {
+			if (prevDepth !== EMPTY_PIPE_STATE) pipeByDepth.set(cmd.depth, EMPTY_PIPE_STATE)
+		} else {
+			pipeByDepth.set(cmd.depth, { proc: nextProc, leaf: nextLeaf, texts: ownStream })
+		}
 	}
 	return undefined
 }
@@ -1870,8 +1917,13 @@ function visitCommands(
  * Refuse commands that dump another process's environment variables (`ps -E`, BSD `ps e`/`auxe`, or
  * reading `/proc/<pid>/environ`). A text tripwire matching `paths.ts` command parsing.
  */
-export function refuseProcessEnvDump(command: string, rules: GuardRules, cwds: readonly string[]): string | undefined {
-	const commands = readCommands(command, rules, cwds)
+export function refuseProcessEnvDump(
+	command: string,
+	rules: GuardRules,
+	cwds: readonly string[],
+	preparsed?: readonly SimpleCommand[] | null | undefined,
+): string | undefined {
+	const commands = preparsed === undefined ? readCommands(command, rules, cwds) : (preparsed ?? undefined)
 	if (commands === undefined) return 'a command too complex or large to check for process-environment reads'
 	return visitCommands(commands, cwds, rules, new Set<SimpleCommand>(), false, LEGACY_STANDALONE_ASSIGN_RE.test(command), false, false, [], false)
 }

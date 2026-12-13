@@ -160,7 +160,13 @@ export function canonical(path: string): string {
  * `SS` and not into itself.
  */
 export function fold(text: string): string {
-	return text.normalize('NFD').toLowerCase().toUpperCase().toLowerCase()
+	let hasUpper = false
+	for (let i = 0; i < text.length; i += 1) {
+		const code = text.charCodeAt(i)
+		if (code > 0x7f) return text.normalize('NFD').toLowerCase().toUpperCase().toLowerCase()
+		if (code >= 0x41 && code <= 0x5a) hasUpper = true
+	}
+	return hasUpper ? text.toLowerCase() : text
 }
 
 /** Comparison key of a canonical path: the real location, folded. */

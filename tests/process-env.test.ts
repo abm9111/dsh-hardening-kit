@@ -4,7 +4,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, test } from 'node:test'
 import { checkCall, parseConfig } from '../src/index.ts'
-import { buildRules } from '../src/paths.ts'
+import { parseDownloadRoute, refuseDownload } from '../src/download.ts'
+import { refuseGuiAutomation } from '../src/gui-automation.ts'
+import { buildRules, fold, readCommands } from '../src/paths.ts'
 import { refuseProcEnvironSearchRoot, refuseProcessEnvDump } from '../src/process-env.ts'
 
 const home = realpathSync(mkdtempSync(join(tmpdir(), 'hardening-procenv-')))
@@ -896,4 +898,40 @@ test('hasGdbAttach handles repeated /proc/ prefixes in linear time without backt
 	assert.ok(performance.now() - t0 < 100, 'gdb repeated /proc/ scan took too long')
 	assert.notEqual(refuseProcessEnvDump("gdb -batch -ex 'dump memory out /proc/1/mem 0 1'", rules, [work]), undefined)
 	assert.equal(refuseProcessEnvDump("gdb -batch -ex 'echo /proc/mem'", rules, [work]), undefined)
+})
+
+test('preparsed commands fail closed on null and match direct parse parity across guards', () => {
+	const route = parseDownloadRoute({ message: 'fetch it with `scanned-fetch get <url>`' })
+	assert.ok(route !== undefined)
+	assert.match(refuseProcessEnvDump('echo ok', rules, [work], null) ?? '', /too complex or large/)
+	assert.match(refuseGuiAutomation('echo ok', rules, [work], null) ?? '', /too complex or large/)
+	assert.match(refuseDownload('echo ok', route, rules, [work], undefined, [work], null)?.what ?? '', /too complex to read/)
+
+	for (const cmd of [
+		'echo ok',
+		'{ echo /proc/1/environ; } | xargs cat',
+		'osascript -e "tell application \\"System Events\\" to keystroke \\"x\\""',
+		'curl -O https://example.com/file.tar.gz',
+	]) {
+		const preparsed = readCommands(cmd, rules, [work])
+		assert.ok(preparsed !== undefined)
+		assert.equal(refuseProcessEnvDump(cmd, rules, [work], preparsed), refuseProcessEnvDump(cmd, rules, [work]))
+		assert.equal(refuseGuiAutomation(cmd, rules, [work], preparsed), refuseGuiAutomation(cmd, rules, [work]))
+		assert.deepEqual(
+			refuseDownload(cmd, route, rules, [work], undefined, [work], preparsed),
+			refuseDownload(cmd, route, rules, [work], undefined, [work]),
+		)
+	}
+})
+
+test('fold ASCII fast path matches NFD case folding exhaustively', () => {
+	for (let code = 0; code <= 127; code += 1) {
+		const ch = String.fromCharCode(code)
+		assert.equal(fold(ch), ch.normalize('NFD').toLowerCase().toUpperCase().toLowerCase())
+	}
+	assert.equal(fold('AbC_123/XyZ'), 'abc_123/xyz')
+	assert.equal(fold('\u1e9e'), 'ss')
+	assert.equal(fold('\u00df'), 'ss')
+	assert.equal(fold('\u017f'), 's')
+	assert.equal(fold('e\u0301'), fold('\u00e9'))
 })
