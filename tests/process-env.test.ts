@@ -378,6 +378,21 @@ const REFUSED_COMMANDS = [
 	`cat /tmp/p{roc/1/enviro,${Array.from({ length: 520 }, (_, i) => `x${i}`).join(',')}}n`,
 	`cat /tmp/{../../../pr,${Array.from({ length: 33 }, (_, i) => `x${i}`).join(',')}}{oc/1/f,b}{d/0,c}`,
 	`cat /tmp/{../../../pr,${Array.from({ length: 33 }, (_, i) => `x${i}`).join(',')}}{oc/1/f,b}{d/,c}0`,
+	`find /tmp/{.,${Array.from({ length: 520 }, (_, i) => `x${i}`).join(',')}}./proc -name environ`,
+	`find /tmp/.{.,${Array.from({ length: 520 }, (_, i) => `x${i}`).join(',')}}/proc -name environ`,
+	`find /tmp/{.,${Array.from({ length: 33 }, (_, i) => `x${i}`).join(',')}}.{,y}/proc -name environ`,
+	`rg API /tmp/{.,${Array.from({ length: 33 }, (_, i) => `x${i}`).join(',')}}.{,y}/proc`,
+	`echo /tmp/{.,${Array.from({ length: 520 }, (_, i) => `x${i}`).join(',')}}./proc | xargs find -name environ`,
+	`find /{,${Array.from({ length: 520 }, (_, i) => `x${i}`).join(',')}}/proc -name environ`,
+	`cat /tmp/{{../../pr,${Array.from({ length: 33 }, (_, i) => `x${i}`).join(',')}}{oc,b},y}/1/environ`,
+	`cat /tmp/{{../../pr,${Array.from({ length: 33 }, (_, i) => `x${i}`).join(',')}}{oc/1/environ,b},y}`,
+	`find /tmp/{{../../pr,${Array.from({ length: 33 }, (_, i) => `x${i}`).join(',')}}{oc,b},y} -name environ`,
+	`cat /tmp/{{{../../pr,${Array.from({ length: 33 }, (_, i) => `x${i}`).join(',')}}{oc,b},z},y}/1/environ`,
+	`cat /tmp/{{../../p*,${Array.from({ length: 33 }, (_, i) => `x${i}`).join(',')}},y}/1/environ`,
+	`cat /tmp/{../../../*,${Array.from({ length: 520 }, (_, i) => `x${i}`).join(',')}}/1/environ`,
+	`find /tmp/{../../../*,${Array.from({ length: 520 }, (_, i) => `x${i}`).join(',')}} -name environ`,
+	`cat /tmp/{{../../pr,${Array.from({ length: 33 }, (_, i) => `x${i}`).join(',')}}{oc/1/f,b}{d/,c},y}0`,
+	`cat /tmp/{../../../proc/1/f?,${Array.from({ length: 520 }, (_, i) => `x${i}`).join(',')}}/0`,
 ]
 
 const ALLOWED_COMMANDS = [
@@ -640,4 +655,12 @@ test('blockProcessEnv config option defaults true, validates boolean, and toggle
 	assert.equal(checkCall('bash', { command: 'echo ok', workdir: '/proc/1' }, [work], rules, [], off), undefined)
 	assert.notEqual(checkCall('read', { file_path: '~/.secrets/x' }, [work], rules, [], off), undefined)
 	assert.notEqual(checkCall('bash', { command: 'lldb -p 1' }, [work], rules, [], { blockProcessEnv: true }), undefined)
+})
+
+test('hasGdbAttach handles repeated /proc/ prefixes in linear time without backtracking', () => {
+	const t0 = performance.now()
+	assert.equal(refuseProcessEnvDump(`gdb -batch -ex '${'/proc/'.repeat(10_000)}'`, rules, [work]), undefined)
+	assert.ok(performance.now() - t0 < 100, 'gdb repeated /proc/ scan took too long')
+	assert.notEqual(refuseProcessEnvDump("gdb -batch -ex 'dump memory out /proc/1/mem 0 1'", rules, [work]), undefined)
+	assert.equal(refuseProcessEnvDump("gdb -batch -ex 'echo /proc/mem'", rules, [work]), undefined)
 })

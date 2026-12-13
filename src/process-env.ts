@@ -242,6 +242,7 @@ interface AnalyzedBraceSpan extends OuterBraceSpan {
 	readonly hasProc: boolean
 	readonly hasZeroDepth: boolean
 	readonly hasDotDot: boolean
+	readonly hasInnerConcat: boolean
 }
 
 interface DotMaskFrame {
@@ -278,20 +279,6 @@ function findOuterBraceSpans(item: string): readonly OuterBraceSpan[] {
 		}
 	}
 	return valid
-}
-
-function collapseToSingleString(item: string, slashReplacement: string): string {
-	const spans = findOuterBraceSpans(item)
-	if (spans.length === 0) return item
-	let out = ''
-	let cursor = 0
-	for (const span of spans) {
-		out += item.slice(cursor, span.start)
-		out += span.hasSlash ? slashReplacement : '*'
-		cursor = span.end + 1
-	}
-	out += item.slice(cursor)
-	return out
 }
 
 function dotMaskCombine(a: number, b: number): number {
@@ -354,38 +341,24 @@ function hasSensitiveLeafSeg(pathStr: string): boolean {
 	return false
 }
 
-function forEachTopLevelAlt(inner: string, visit: (alt: string) => void): void {
-	let depth = 0
-	let start = 0
-	for (let i = 0; i < inner.length; i += 1) {
-		const ch = inner[i]
-		if (ch === '{') depth += 1
-		else if (ch === '}' && depth > 0) depth -= 1
-		else if (ch === ',' && depth === 0) {
-			visit(inner.slice(start, i))
-			start = i + 1
-		}
-	}
-	visit(inner.slice(start))
-}
+const INNER_BRACE_CONCAT_RE = /(?:}{|[^\s,/{]\{|\}[^\s,/}])/
 
 function analyzeBraceSpan(item: string, span: OuterBraceSpan): AnalyzedBraceSpan {
 	const inner = item.slice(span.start + 1, span.end)
 	const foldedInner = fold(inner)
+	const hasInnerConcat = INNER_BRACE_CONCAT_RE.test(inner)
 	let hasProc = foldedInner.includes('proc')
-	if (!hasProc && /[p*?[]/.test(foldedInner)) {
-		forEachTopLevelAlt(inner, (alt) => {
-			if (hasProc || alt === '') return
-			if (!alt.includes('*') && !alt.includes('?') && !alt.includes('[') && !alt.includes('{')) return
-			const probe = alt.includes('{') ? collapseToSingleString(alt, '*') : alt
-			for (const seg of probe.split('/')) {
-				const f = fold(seg)
-				if (f !== '' && f !== '*' && f !== '**' && f.length <= 16 && leafMatches(f, 'proc')) {
-					hasProc = true
-					break
-				}
+	if (!hasProc) {
+		for (const tok of foldedInner.split(/[/,{}\s]+/)) {
+			if (tok === '') continue
+			if (tok === '*' || (tok.length <= 16 && leafMatches(tok, 'proc'))) {
+				hasProc = true
+				break
 			}
-		})
+		}
+	}
+	if (!hasProc && hasInnerConcat && /[p*?[]|\.\./.test(foldedInner)) {
+		hasProc = true
 	}
 	let hasZeroDepth = false
 	let hasDotDot = false
@@ -394,7 +367,7 @@ function analyzeBraceSpan(item: string, span: OuterBraceSpan): AnalyzedBraceSpan
 		hasZeroDepth = (mask & 3) !== 0
 		hasDotDot = (mask & 4) !== 0
 	}
-	return { ...span, hasProc, hasZeroDepth, hasDotDot }
+	return { ...span, hasProc, hasZeroDepth, hasDotDot, hasInnerConcat }
 }
 
 function renderSpans(item: string, spans: readonly AnalyzedBraceSpan[], choose: (span: AnalyzedBraceSpan, idx: number) => string): string {
@@ -411,12 +384,25 @@ function renderSpans(item: string, spans: readonly AnalyzedBraceSpan[], choose: 
 	return out
 }
 
-function hasSensitiveLeafInItem(item: string, collapsedStar: string, collapsedSlashStar: string): boolean {
+function hasSensitiveLeafInItem(
+	item: string,
+	spans: readonly AnalyzedBraceSpan[],
+	collapsedStar: string,
+	collapsedSlashStar: string,
+): boolean {
 	if (hasSensitiveLeafSeg(collapsedStar) || (collapsedSlashStar !== collapsedStar && hasSensitiveLeafSeg(collapsedSlashStar))) return true
 	for (const tok of fold(item).split(/[/,{}\s]+/)) {
-		if (tok === 'environ' || tok === 'fd' || tok === 'map_files' || tok === 'mem') return true
+		if (tok === '') continue
+		if (
+			tok === '*' ||
+			(tok.length <= 16 &&
+				(leafMatches(tok, 'environ') || leafMatches(tok, 'fd') || leafMatches(tok, 'map_files') || leafMatches(tok, 'mem')))
+		) {
+			return true
+		}
 	}
 	if (collapsedSlashStar.includes('**')) return true
+	if (spans.some((span) => span.hasSlash && span.hasInnerConcat)) return true
 	const lastSlash = collapsedSlashStar.lastIndexOf('/')
 	const tail = lastSlash >= 0 ? collapsedSlashStar.slice(lastSlash + 1) : collapsedSlashStar
 	if (item.endsWith('}') && lastSlash >= 0 && (tail.includes('*') || tail.includes('?') || tail.includes('['))) return true
@@ -454,8 +440,8 @@ function collapseRemainingBraces(item: string, inProcCwd = false): readonly stri
 	const hasDotDot = /(?:^|[/,{}\s])\.\.(?:$|[/,{}\s])/.test(item) || spans.some((span) => span.hasDotDot)
 	if (mentionsProc) {
 		if (hasSlashSpan || hasDotDot || hasZeroDepth || inProcCwd) {
-			if (hasSensitiveLeafInItem(item, collapsedStar, collapsedSlashStar)) out.add('/proc/1/environ')
-			if (hasSlashSpan || hasDotDot) out.add('/proc')
+			if (hasSensitiveLeafInItem(item, spans, collapsedStar, collapsedSlashStar)) out.add('/proc/1/environ')
+			out.add('/proc')
 		}
 		if (spans.some((span) => span.hasSlash && span.hasProc)) {
 			out.add('/proc/*/*')
@@ -958,7 +944,19 @@ function checkRecursiveProcSearch(bin: string, argv: readonly string[], cwds: re
 
 const GDB_BINS = new Set(['gdb', 'gdb-multiarch', 'cgdb'])
 const GDB_VALUE_FLAGS = new Set(['-x', '--command', '-cd', '-d', '--directory', '-se', '-s', '--symbols', '-e', '--exec', '-c', '--core', '-b'])
-const GDB_ATTACH_RE = /\b(?:attach|gcore)\b|\/proc\/[^\s"'`]*\/mem\b/i
+const GDB_CMD_ATTACH_RE = /\b(?:attach|gcore)\b/i
+const GDB_MEM_TOKEN_RE = /\/mem\b/i
+
+function hasGdbAttach(text: string): boolean {
+	if (GDB_CMD_ATTACH_RE.test(text)) return true
+	if (!GDB_MEM_TOKEN_RE.test(text)) return false
+	for (const token of text.split(/[\s"'`]+/)) {
+		const lower = token.toLowerCase()
+		const procIdx = lower.indexOf('/proc/')
+		if (procIdx >= 0 && GDB_MEM_TOKEN_RE.test(lower.slice(procIdx + 6))) return true
+	}
+	return false
+}
 const LLDB_ATTACH_RE = /\bprocess\s+attach\b|\battach\b/i
 const XARGS_SENSITIVE_LEAF_RE = /(?:^|\/)(?:environ|fd|map_files|mem)(?:$|\/)/i
 
@@ -982,11 +980,11 @@ function checkProcessDumpCommand(bin: string, cmd: SimpleCommand): string | unde
 			}
 			if (!afterDash && (arg === '-ex' || arg === '--eval-command' || arg === '-iex' || arg === '--init-eval-command')) {
 				const script = argv[i + 1] ?? ''
-				if (GDB_ATTACH_RE.test(script)) return 'a debugger command attaching to a process or dumping memory'
+				if (hasGdbAttach(script)) return 'a debugger command attaching to a process or dumping memory'
 				i += 1
 				continue
 			}
-			if (!afterDash && (arg.startsWith('--eval-command=') || arg.startsWith('--init-eval-command=')) && GDB_ATTACH_RE.test(arg.slice(arg.indexOf('=') + 1))) {
+			if (!afterDash && (arg.startsWith('--eval-command=') || arg.startsWith('--init-eval-command=')) && hasGdbAttach(arg.slice(arg.indexOf('=') + 1))) {
 				return 'a debugger command attaching to a process or dumping memory'
 			}
 			if (!afterDash && GDB_VALUE_FLAGS.has(arg)) { i += 1; continue }
@@ -997,7 +995,7 @@ function checkProcessDumpCommand(bin: string, cmd: SimpleCommand): string | unde
 		if (!hasArgsFlag && second !== undefined && (/^\d+$/.test(second) || second === UNKNOWN)) {
 			return 'a debugger command attaching to a process or dumping memory'
 		}
-		if (inlineStdin.some((body) => GDB_ATTACH_RE.test(body))) {
+		if (inlineStdin.some((body) => hasGdbAttach(body))) {
 			return 'a debugger command attaching to a process or dumping memory'
 		}
 		return undefined
