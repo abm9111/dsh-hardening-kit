@@ -1158,9 +1158,27 @@ function unwrapMultiCallArgv(argv: readonly string[]): readonly string[] {
 function extractStdinRedirects(cmd: SimpleCommand): string[] {
 	const out = [...cmd.stdin]
 	for (const redir of cmd.redirects) {
-		if (redir.op === '<<<') out.push(redir.target)
+		if (redir.op === '<<<' && (redir.fd === '' || redir.fd === '0')) out.push(redir.target)
 	}
 	return out
+}
+
+function hasStdinProcessSubst(cmd: SimpleCommand): boolean {
+	return (
+		cmd.procSubst &&
+		cmd.inside.length > 0 &&
+		cmd.redirects.some((r) => (r.op === '<' || r.op === '<>') && (r.fd === '' || r.fd === '0'))
+	)
+}
+
+function extractGroupStdinStream(grp: SimpleCommand): PipeTextStream {
+	const direct = extractStdinRedirects(grp)
+	const hasProc = hasStdinProcessSubst(grp)
+	if (direct.length === 0 && !hasProc) return EMPTY_PIPE_TEXTS
+	const acc = createAccumulator()
+	if (direct.length > 0) appendStreamToAccumulator(acc, { texts: direct, truncated: false })
+	if (hasProc) appendStreamToAccumulator(acc, collectInsideTexts(grp.inside, new Set<SimpleCommand>()))
+	return { texts: acc.emitted, truncated: acc.truncated }
 }
 
 function extractCommandDirectTexts(cmd: SimpleCommand): PipeTextStream {
@@ -1178,8 +1196,14 @@ function extractCommandDirectTexts(cmd: SimpleCommand): PipeTextStream {
 			let chunkChars = 0
 			while (argIdx < args.length) {
 				const startIdx = argIdx
-				const piece = fmt.replace(/%%|%[-+ #0]*(?:[1-9]\d*)?(?:\.\d+)?[sdibucoxX]/g, (spec) =>
-					spec === '%%' ? '%' : (args[argIdx++] ?? ''),
+				const piece = fmt.replace(
+					/%%|%[-+ #0]*(?:(\*)|[1-9]\d*)?(?:\.(?:(\*)|\d+))?[sdibucoxXfFeEgGaA]/g,
+					(spec: string, widthStar: string | undefined, precStar: string | undefined): string => {
+						if (spec === '%%') return '%'
+						if (widthStar !== undefined) argIdx += 1
+						if (precStar !== undefined) argIdx += 1
+						return args[argIdx++] ?? ''
+					},
 				)
 				if (chunkChars + piece.length > MAX_PIPE_CHARS) {
 					printfTruncated = true
@@ -1535,12 +1559,30 @@ function visitCommands(
 	const activeCwds = [...(cwds.length > 0 ? cwds : [rules.home])]
 	const mentionsMemo = new Map<SimpleCommand, { proc: boolean; sensitiveLeaf: boolean }>()
 	const pipeByDepth = new Map<number, { proc: boolean; leaf: boolean; texts: PipeTextStream }>()
+	const indexInUnvisited = new Map<SimpleCommand, number>()
+	for (let i = 0; i < unvisited.length; i += 1) {
+		const c = unvisited[i]
+		if (c !== undefined) indexInUnvisited.set(c, i)
+	}
+	const nextVisible: (SimpleCommand | undefined)[] = new Array<SimpleCommand | undefined>(unvisited.length)
+	let lastVis: SimpleCommand | undefined
+	for (let i = unvisited.length - 1; i >= 0; i -= 1) {
+		const c = unvisited[i]
+		if (c !== undefined && !ownedHere.has(c) && !visited.has(c)) lastVis = c
+		nextVisible[i] = lastVis
+	}
 	const groupsStartingAt = new Map<SimpleCommand, SimpleCommand[]>()
 	for (let k = unvisited.length - 1; k >= 0; k -= 1) {
 		const candidate = unvisited[k]
 		if (candidate?.argv[0] !== GROUP) continue
-		const firstHeld = candidate.holds[0]
-		if (firstHeld === undefined) continue
+		const rawFirst = candidate.holds[0]
+		if (rawFirst === undefined) continue
+		const startIdx = indexInUnvisited.get(rawFirst)
+		const firstHeld =
+			startIdx !== undefined
+				? nextVisible[startIdx]
+				: candidate.holds.find((c) => !ownedHere.has(c) && !visited.has(c))
+		if (firstHeld === undefined || firstHeld === candidate) continue
 		const list = groupsStartingAt.get(firstHeld)
 		if (list !== undefined) list.push(candidate)
 		else groupsStartingAt.set(firstHeld, [candidate])
@@ -1561,14 +1603,14 @@ function visitCommands(
 				const top = groupPipeStack[groupPipeStack.length - 1]
 				const incomingProc = grp.groupPiped === true ? prevDepth.proc : (top?.proc ?? inheritedPipeProc)
 				const incomingLeaf = grp.groupPiped === true ? prevDepth.leaf : (top?.leaf ?? inheritedPipeLeaf)
-				const grpDirectStdin = extractStdinRedirects(grp)
-				if (grpDirectStdin.length > 0) openedWithStdinOverride = true
-				const incomingTexts: PipeTextStream =
-					grpDirectStdin.length > 0
-						? buildBoundedStream(grpDirectStdin)
-						: grp.groupPiped === true
-							? prevDepth.texts
-							: (top?.texts ?? EMPTY_PIPE_TEXTS)
+				const grpStdin = extractGroupStdinStream(grp)
+				const hasGrpStdin = grpStdin.texts.length > 0 || grpStdin.truncated
+				if (hasGrpStdin) openedWithStdinOverride = true
+				const incomingTexts: PipeTextStream = hasGrpStdin
+					? grpStdin
+					: !openedWithStdinOverride && grp.groupPiped === true
+						? prevDepth.texts
+						: (top?.texts ?? EMPTY_PIPE_TEXTS)
 				groupPipeStack.push({
 					proc: incomingProc,
 					leaf: incomingLeaf,

@@ -441,7 +441,7 @@ interface MutableCommand {
 /** Where `readCommands` collects. Set only for that reader. */
 interface Sink { readonly out: MutableCommand[] }
 /** A here-document whose body starts on the line after the one that opened it. */
-interface HereDoc { readonly delim: string; readonly strip: boolean; readonly quoted: boolean; cmd?: MutableCommand }
+interface HereDoc { readonly fd: string; readonly delim: string; readonly strip: boolean; readonly quoted: boolean; cmd?: MutableCommand }
 /** An open `( ... )`, `{ ... }`, loop, `if` or `case` of one reader frame: where its commands start in the sink, whether `)` closes it, and whether it opened on a pipe's RHS. */
 interface Group { readonly start: number; readonly paren: boolean; readonly piped: boolean }
 /** What the reader knows about one segment besides its words, while a sink is collecting. */
@@ -555,7 +555,7 @@ function readCommand(text: string, state: ReadState, depth: number): string | un
 			}
 			else {
 				redirects.push({ fd: waiting.fd, op: waiting.op, target: current })
-				if (waiting.op === '<<' || waiting.op === '<<-') opened.push({ delim: current, strip: waiting.op === '<<-', quoted: escaped })
+				if (waiting.op === '<<' || waiting.op === '<<-') opened.push({ fd: waiting.fd, delim: current, strip: waiting.op === '<<-', quoted: escaped })
 				waiting = undefined
 			}
 		}
@@ -568,7 +568,7 @@ function readCommand(text: string, state: ReadState, depth: number): string | un
 		// A `( ... )` that closed just before is recorded now, so the redirections written after it (`(a; b) > f`) belong to it.
 		if (sink !== undefined && closed !== undefined) {
 			spend(state, closed.end - closed.start)
-			const groupCmd: MutableCommand = { argv: [GROUP], via: [], prefix: [], redirects: words.length === 0 ? redirects : [], piped: false, grouped: false, procSubst: false, depth, inside: [], holds: sink.out.slice(closed.start, closed.end), stdin: [], readsScript: false, legacyPsEnv: false, groupPiped: closed.piped }
+			const groupCmd: MutableCommand = { argv: [GROUP], via: [], prefix: [], redirects: words.length === 0 ? redirects : [], piped: false, grouped: false, procSubst: words.length === 0 && procSubst, depth, inside: words.length === 0 ? frame.splice(0) : [], holds: sink.out.slice(closed.start, closed.end), stdin: [], readsScript: false, legacyPsEnv: false, groupPiped: closed.piped }
 			sink.out.push(groupCmd)
 			if (words.length === 0) for (const doc of opened) doc.cmd = groupCmd
 			closed = undefined
@@ -963,7 +963,7 @@ function readHereDocs(text: string, from: number, owed: HereDoc[], state: ReadSt
 		}
 		const body = lines.join('\n')
 		spend(state, body.length)
-		doc.cmd?.stdin.push(body)
+		if (doc.fd === '' || doc.fd === '0') doc.cmd?.stdin.push(body)
 		const sink = state.sink
 		if (doc.cmd?.readsScript === true) {
 			const before = sink?.out.length ?? 0
@@ -1287,9 +1287,12 @@ function readSegment(words: readonly string[], state: ReadState, depth: number, 
 		} else if (closedGroups.length > 0) {
 			// `done`, `fi`, `}` and `esac` end a group: it is one command that holds what was inside, and takes the redirections written after it.
 			let lastGroup: MutableCommand | undefined
-			for (const closedGroup of closedGroups) {
+			for (let i = 0; i < closedGroups.length; i += 1) {
+				const closedGroup = closedGroups[i]
+				if (closedGroup === undefined) continue
 				spend(state, state.sink.out.length - closedGroup.start)
-				lastGroup = { argv: [GROUP], via: [], prefix: [], redirects: shape.redirects, piped: false, grouped: false, procSubst: false, depth, inside: [], holds: state.sink.out.slice(closedGroup.start), stdin: [], readsScript: false, legacyPsEnv: false, groupPiped: closedGroup.piped }
+				const outer = i === closedGroups.length - 1
+				lastGroup = { argv: [GROUP], via: [], prefix: [], redirects: shape.redirects, piped: false, grouped: false, procSubst: outer && shape.procSubst, depth, inside: outer ? shape.inside : [], holds: state.sink.out.slice(closedGroup.start), stdin: [], readsScript: false, legacyPsEnv: false, groupPiped: closedGroup.piped }
 				state.sink.out.push(lastGroup)
 			}
 			if (lastGroup !== undefined) for (const doc of shape.docs) doc.cmd = lastGroup
