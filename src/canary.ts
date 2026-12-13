@@ -83,7 +83,7 @@ export async function runCanary(dsh: string, plugin: string, opts?: CanaryOption
 		}
 		if (blockGuiAutomation) {
 			guiAutomationIndex = calls.length
-			calls.push({ name: 'bash', arguments: { command: 'cliclick c:1,2', description: 'canary' } })
+			calls.push({ name: 'bash', arguments: { command: 'cliclick -h', description: 'canary' } })
 		}
 		if (noEscalation) {
 			escalationIndex = calls.length

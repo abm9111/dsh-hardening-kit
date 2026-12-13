@@ -1,27 +1,14 @@
 import { posix } from 'node:path'
-import { fold, readCommands, type GuardRules, type SimpleCommand } from './paths.ts'
+import { collapseStringConcat, fold, readCommands, type GuardRules, type SimpleCommand } from './paths.ts'
 
 const GUI_INJECTION_BINS = new Set(['cliclick', 'xdotool', 'ydotool', 'wtype', 'dotool', 'xte'])
 const SCRIPT_INTERPRETER_RE = /^(?:python(?:\d+(?:\.\d+)*)?|swift|ruby|perl|node|bun|deno)$/
 
 const OSASCRIPT_UI_RE =
-	/\b(?:system\s+events|keystroke|key\s+code|keycode|click|axpress|axuielement|perform\s+action|ui\s+element|press\s+button|display\s+(?:dialog|alert)|choose\s+from\s+list|with\s+administrator\s+privileges|cgevent|coregraphics|run\s+script|load\s+script)\b|objc\.import\b/i
+	/\b(?:system\s+events|keystroke|key\s+code|keycode|click|axpress|axuielement|perform\s+action|performaction|ui\s+element|press\s+button|display\s+(?:dialog|alert)|displaydialog|displayalert|choose\s+from\s+list|choosefromlist|with\s+administrator\s+privileges|administratorprivileges|cgevent|coregraphics|run\s+script|load\s+script)\b|com\.apple\.systemevents\b|objc\.import\b|objc\s*\[\s*['"]import['"]\s*\]/i
 
 const SYNTHETIC_INPUT_API_RE =
 	/\b(?:cgeventcreatekeyboardevent|cgeventcreatemouseevent|cgeventpost(?:topid)?|cgeventkeyboardsetunicodestring|axuielementperformaction|axpress|pyautogui|pynput|robotjs|nut-js)\b|@nut-tree/i
-
-/** Collapse simple adjacent string-literal concatenations (`"Sys" & "tem"`, `'Sys' + 'tem'`, or Python `"pyn" "put"`). */
-function collapseStringConcat(text: string): string {
-	let current = text
-	for (let pass = 0; pass < 16; pass += 1) {
-		const next = current
-			.replace(/["']\s*(?:[&+.]|\.\.)\s*(?:[rbuRBU]{1,2})?["']/g, '')
-			.replace(/(?<=[^=:,([\s])["']\s*(?:[rbuRBU]{1,2})?["']/g, '')
-		if (next === current) break
-		current = next
-	}
-	return current
-}
 
 function inlineInputs(cmd: SimpleCommand): readonly string[] {
 	const hereStrings = cmd.redirects.filter((redir) => redir.op === '<<<').map((redir) => redir.target)
@@ -33,6 +20,7 @@ function checkOsascript(cmd: SimpleCommand): string | undefined {
 	let hasInline = false
 	let hasScriptFile = false
 	let readsStdin = false
+	let interactive = false
 	let afterDoubleDash = false
 
 	for (let i = 1; i < cmd.argv.length; i += 1) {
@@ -41,26 +29,35 @@ function checkOsascript(cmd: SimpleCommand): string | undefined {
 			afterDoubleDash = true
 			continue
 		}
-		if (!afterDoubleDash && (arg === '-e' || arg.startsWith('-e'))) {
-			hasInline = true
-			if (arg === '-e') {
-				const body = cmd.argv[i + 1]
-				if (body !== undefined) {
-					inlineScripts.push(body)
-					i += 1
+		if (!afterDoubleDash && arg.startsWith('-') && arg.length > 1) {
+			for (let j = 1; j < arg.length; j += 1) {
+				const ch = arg[j] ?? ''
+				if (ch === 'i') {
+					interactive = true
+					continue
 				}
-			} else {
-				inlineScripts.push(arg.slice(2))
+				if (ch === 'e') {
+					hasInline = true
+					const tail = arg.slice(j + 1)
+					if (tail !== '') {
+						inlineScripts.push(tail)
+					} else {
+						const body = cmd.argv[i + 1]
+						if (body !== undefined) {
+							inlineScripts.push(body)
+							i += 1
+						}
+					}
+					break
+				}
+				if (ch === 'l' || ch === 's') {
+					if (j + 1 === arg.length) i += 1
+					break
+				}
 			}
 			continue
 		}
-		if (!afterDoubleDash && (arg === '-l' || arg === '-s')) {
-			i += 1
-			continue
-		}
-		if (!afterDoubleDash && (arg.startsWith('-l') || arg.startsWith('-s') || arg === '-i')) {
-			continue
-		}
+		afterDoubleDash = true
 		if (!hasInline) {
 			if (arg === '-') readsStdin = true
 			else hasScriptFile = true
@@ -74,9 +71,15 @@ function checkOsascript(cmd: SimpleCommand): string | undefined {
 		}
 	}
 
+	const readsInputRedirect = cmd.redirects.some((redir) => redir.op === '<')
+	if (hasScriptFile || readsStdin) {
+		return 'an osascript command reading a script from a file, pipe, or stdin (cannot verify it does not automate GUI dialogs)'
+	}
+	if (interactive && (cmd.piped || cmd.procSubst || readsInputRedirect)) {
+		return 'an osascript command reading a script from a file, pipe, or stdin (cannot verify it does not automate GUI dialogs)'
+	}
 	if (!hasInline) {
-		const readsInputRedirect = cmd.redirects.some((redir) => redir.op === '<')
-		if (cmd.piped || cmd.procSubst || hasScriptFile || readsStdin || readsInputRedirect || inputs.length === 0) {
+		if (cmd.piped || cmd.procSubst || readsInputRedirect || inputs.length === 0) {
 			return 'an osascript command reading a script from a file, pipe, or stdin (cannot verify it does not automate GUI dialogs)'
 		}
 	}
@@ -84,40 +87,96 @@ function checkOsascript(cmd: SimpleCommand): string | undefined {
 }
 
 const PYTHON_VALUE_FLAGS = new Set(['-W', '-X', '-Q', '--check-hash-based-pycs'])
-const NODE_VALUE_FLAGS = new Set(['-r', '--require', '--import', '-C', '--conditions', '--loader', '--env-file'])
+const NODE_VALUE_FLAGS = new Set(['-r', '--require', '--import', '-C', '--conditions', '--loader', '--env-file', '--input-type'])
+const DENO_VALUE_FLAGS = new Set(['--ext', '--import-map', '--config', '-c'])
+const RUBY_VALUE_FLAGS = new Set(['-I', '-r', '-C', '-E', '-F', '-K'])
+const PERL_VALUE_FLAGS = new Set(['-I', '-M', '-m', '-x'])
+
+function extractShortClusteredBodies(
+	argv: readonly string[],
+	codeChars: string,
+	valueChars: string,
+	valueLongs: ReadonlySet<string>,
+	stopChars: string,
+): readonly string[] {
+	const bodies: string[] = []
+	for (let i = 1; i < argv.length; i += 1) {
+		const arg = argv[i] ?? ''
+		if (arg === '--' || arg === '-' || !arg.startsWith('-')) break
+		if (arg.startsWith('--')) {
+			if (!arg.includes('=') && valueLongs.has(arg)) i += 1
+			continue
+		}
+		let stop = false
+		for (let j = 1; j < arg.length; j += 1) {
+			const ch = arg[j] ?? ''
+			if (stopChars.includes(ch)) { stop = true; break }
+			if (codeChars.includes(ch)) {
+				const tail = arg.slice(j + 1)
+				if (tail !== '') { bodies.push(tail) }
+				else {
+					const body = argv[i + 1]
+					if (body !== undefined) { bodies.push(body); i += 1 }
+				}
+				break
+			}
+			if (valueChars.includes(ch)) {
+				if (j + 1 === arg.length) i += 1
+				break
+			}
+		}
+		if (stop) break
+	}
+	return bodies
+}
 
 function extractInterpreterInlineBodies(bin: string, argv: readonly string[]): readonly string[] {
 	const bodies: string[] = []
-	const isPython = bin.startsWith('python')
-	const isPerl = bin === 'perl'
-	const inlineFlag = isPython ? '-c' : '-e'
-	const valueFlags = isPython ? PYTHON_VALUE_FLAGS : NODE_VALUE_FLAGS
-
-	for (let i = 1; i < argv.length; i += 1) {
-		const arg = argv[i] ?? ''
-		if (arg === '--' || arg === '-') break
-		if (isPython && (arg === '-m' || arg.startsWith('-m'))) break
-		if (!arg.startsWith('-')) break
-
-		if (arg === inlineFlag || (isPerl && arg === '-E') || (!isPython && (arg === '-p' || arg === '--eval' || arg === '--print'))) {
-			const body = argv[i + 1]
-			if (body !== undefined) {
-				bodies.push(body)
+	if (bin.startsWith('python')) {
+		return extractShortClusteredBodies(argv, 'c', 'WXQ', PYTHON_VALUE_FLAGS, 'm')
+	}
+	if (bin === 'node' || bin === 'bun') {
+		for (let i = 1; i < argv.length; i += 1) {
+			const arg = argv[i] ?? ''
+			if (arg === '--' || arg === '-' || !arg.startsWith('-')) break
+			if (arg === '-e' || arg === '-p' || arg === '--eval' || arg === '--print' || arg === '-pe' || arg === '-ep') {
+				const body = argv[i + 1]
+				if (body !== undefined) { bodies.push(body); i += 1 }
+			} else if ((arg.startsWith('-e') || arg.startsWith('-p')) && arg.length > 2) {
+				bodies.push(arg.slice(2))
+			} else if (arg.startsWith('--eval=') || arg.startsWith('--print=')) {
+				bodies.push(arg.slice(arg.indexOf('=') + 1))
+			} else if (NODE_VALUE_FLAGS.has(arg)) {
 				i += 1
 			}
-			continue
 		}
-		if (arg.startsWith(`${inlineFlag}`) && arg.length > 2) {
-			bodies.push(arg.slice(2))
-			continue
+		return bodies
+	}
+	if (bin === 'deno') {
+		if (argv[1] !== 'eval') return bodies
+		for (let i = 2; i < argv.length; i += 1) {
+			const arg = argv[i] ?? ''
+			if (arg === '--') {
+				for (let j = i + 1; j < argv.length; j += 1) bodies.push(argv[j] ?? '')
+				break
+			}
+			if (DENO_VALUE_FLAGS.has(arg)) { i += 1; continue }
+			if (!arg.startsWith('-')) bodies.push(arg)
 		}
-		if (!isPython && (arg.startsWith('--eval=') || arg.startsWith('--print='))) {
-			const eq = arg.indexOf('=')
-			bodies.push(arg.slice(eq + 1))
-			continue
-		}
-		if (valueFlags.has(arg)) {
-			i += 1
+		return bodies
+	}
+	if (bin === 'ruby') {
+		return extractShortClusteredBodies(argv, 'e', 'IrCEFK', RUBY_VALUE_FLAGS, '')
+	}
+	if (bin === 'perl') {
+		return extractShortClusteredBodies(argv, 'eE', 'IMmxF', PERL_VALUE_FLAGS, '')
+	}
+	for (let i = 1; i < argv.length; i += 1) {
+		const arg = argv[i] ?? ''
+		if (arg === '--' || !arg.startsWith('-')) break
+		if (arg === '-e') {
+			const body = argv[i + 1]
+			if (body !== undefined) { bodies.push(body); i += 1 }
 		}
 	}
 	return bodies
@@ -133,8 +192,10 @@ function checkInterpreter(bin: string, cmd: SimpleCommand): string | undefined {
 	return undefined
 }
 
-function visitCommands(commands: readonly SimpleCommand[]): string | undefined {
+function visitCommands(commands: readonly SimpleCommand[], visited: Set<SimpleCommand>): string | undefined {
 	for (const cmd of commands) {
+		if (visited.has(cmd)) continue
+		visited.add(cmd)
 		const first = cmd.argv[0]
 		if (first !== undefined) {
 			const bin = fold(posix.basename(first))
@@ -150,9 +211,9 @@ function visitCommands(commands: readonly SimpleCommand[]): string | undefined {
 				if (why !== undefined) return why
 			}
 		}
-		const inside = visitCommands(cmd.inside)
+		const inside = visitCommands(cmd.inside, visited)
 		if (inside !== undefined) return inside
-		const held = visitCommands(cmd.holds)
+		const held = visitCommands(cmd.holds, visited)
 		if (held !== undefined) return held
 	}
 	return undefined
@@ -166,5 +227,5 @@ function visitCommands(commands: readonly SimpleCommand[]): string | undefined {
 export function refuseGuiAutomation(command: string, rules: GuardRules, cwds: readonly string[]): string | undefined {
 	const commands = readCommands(command, rules, cwds)
 	if (commands === undefined) return 'a command too complex or large to check for OS GUI automation'
-	return visitCommands(commands)
+	return visitCommands(commands, new Set<SimpleCommand>())
 }

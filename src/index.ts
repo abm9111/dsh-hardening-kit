@@ -398,7 +398,7 @@ export function checkCall(tool: string, rawArgs: unknown, cwds: readonly string[
 			const download = command === undefined || route === undefined ? undefined : refuseDownload(command, route, rules, commandCwds, undefined, known)
 			if (download !== undefined && route !== undefined) return downloadRefusal(tool, download, route)
 		}
-		const why = workdir === undefined ? undefined : (refuseFile(workdir, known, rules) ?? refuseProcEnvironFile(workdir, known, rules))
+		const why = workdir === undefined ? undefined : (refuseFile(workdir, known, rules) ?? refuseProcEnvironSearchRoot(workdir, known, rules))
 		if (workdir !== undefined && why !== undefined) return refusal(tool, workdir, why)
 	}
 	return undefined

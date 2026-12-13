@@ -79,3 +79,17 @@ test('canary: blockGuiAutomation passes on cliclick bash refusal, warns when bas
 	assert.equal(disarmed.ok, false, disarmed.detail)
 	assert.match(disarmed.detail, /blockGuiAutomation/)
 })
+
+test('canary: combined noEscalation, blockPrivateFetch, and blockGuiAutomation prove all three; unreadable tools fail each', async () => {
+	const combined = await run('ok', { noEscalation: true, blockPrivateFetch: true, blockGuiAutomation: true })
+	assert.deepEqual({ ok: combined.ok, warn: combined.warn }, { ok: true, warn: undefined }, combined.detail)
+	assert.match(combined.detail, /loopback web_fetch refused/)
+	assert.match(combined.detail, /GUI automation bash refused/)
+	assert.match(combined.detail, /a bash call asking for sandbox_permissions refused/)
+
+	for (const opt of [{ blockPrivateFetch: true }, { blockGuiAutomation: true }] as const) {
+		const unreadable = await run('unreadable-tools', opt)
+		assert.equal(unreadable.ok, false, unreadable.detail)
+		assert.match(unreadable.detail, /tool list could not be read/)
+	}
+})

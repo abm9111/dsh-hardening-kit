@@ -122,7 +122,13 @@ const REFUSED_COMMANDS = [
 	"python3 -c 'open(\"/proc/\" \"self/environ\").read()'",
 	"python3 -c 'open(\"/proc\" \"/self/environ\").read()'",
 	"python3 -c 'open(b\"/pro\" b\"c/1/environ\").read()'",
+	'python3 -c \'open(f"/pro" f"c/1/environ").read()\'',
+	'python3 -c \'open(fr"/pro" rf"c/1/environ").read()\'',
+	'python3 -c \'open("/pro" F"c/1/environ").read()\'',
 	". /dev/stdin <<<'cat /proc/1/environ'",
+	". /dev/./stdin <<<'cat /proc/1/environ'",
+	"bash /dev/./stdin <<<'cat /proc/1/environ'",
+	". /dev/fd/./0 <<<'cat /proc/1/environ'",
 	"source /dev/stdin <<<'cat /proc/1/environ'",
 	". /dev/fd/0 <<'EOF'\ncat /proc/1/environ\nEOF",
 	"bash /dev/stdin <<<'cat /proc/1/environ'",
@@ -142,6 +148,43 @@ const REFUSED_COMMANDS = [
 	'lua -e \'print(io.open([[/proc/1/environ]]):read([[*a]]))\'',
 	'luajit -e \'print(io.open("/proc/" .. "1" .. "/environ"):read("*a"))\'',
 	"python3 - <<'PY'\nopen('/proc/1/environ').read()\nPY",
+	// Trailing-slash /proc/ bypasses
+	'find /proc/ -name environ -exec cat {} \\;',
+	'find /proc/1/ -type f -exec cat {} +',
+	'grep -r API /proc/1/',
+	'rg API /proc/',
+	'cd /proc/ && find -name environ',
+	'echo /proc/ | xargs find -name environ',
+	'find /proc/1/root/ -name environ',
+	// Legacy ps env bypasses
+	'COMMAND_MODE=legacy ps -eww',
+	'env COMMAND_MODE=legacy ps -e',
+	'COMMAND_MODE=legacy ps -g -E',
+	'PS_PERSONALITY=bsd ps -e',
+	// Clustered interpreter flags & gawk
+	"python3 -uc 'open(\"/proc/1/environ\").read()'",
+	"node -pe 'require(\"fs\").readFileSync(\"/proc/1/environ\")'",
+	"node --input-type module -e 'import fs from \"node:fs\"; fs.readFileSync(\"/proc/1/environ\")'",
+	"perl -ne 'BEGIN { open F, \"/proc/1/environ\"; print <F> }'",
+	"ruby -we 'File.read(\"/proc/1/environ\")'",
+	"php -nr 'echo file_get_contents(\"/proc/1/environ\");'",
+	"gawk -e 'BEGIN { getline x < \"/proc/1/environ\"; print x }'",
+	"gawk --source='BEGIN { getline x < \"/proc/1/environ\"; print x }'",
+	// Implicit-cwd /proc, wrapper chdir, grep -d recurse, xargs formatted leaf, debugger stdin/attached/positional
+	'cd /proc && rg API',
+	'cd /proc/1 && grep -r KEY',
+	'grep -d recurse KEY /proc',
+	'grep --directories=recurse KEY /proc',
+	'env -C /proc/1 cat environ',
+	'env --chdir=/proc/1 cat environ',
+	'sudo -D /proc/1 cat environ',
+	"printf '%s/environ\\n' /proc/1 | xargs cat",
+	"echo /proc/1 | xargs -I{} sh -c 'cat \"$1/environ\"' _ {}",
+	'lldb -p1',
+	'gdb -p$PID',
+	'gdb ./prog 1234',
+	"gdb -batch <<< 'attach 1'",
+	"lldb <<< 'process attach -p 1'",
 ]
 
 const ALLOWED_COMMANDS = [
@@ -186,6 +229,12 @@ const ALLOWED_COMMANDS = [
 	'echo "ps -Eww"',
 	'grep "ps -E" notes.md',
 	'env -u NO_PROXY python3 app.py',
+	'python3 -c \'import json; print(json.dumps({"mem": open("/proc/meminfo").read()}))\'',
+	'node -e \'console.log("mem", require("fs").readFileSync("/proc/meminfo", "utf8"))\'',
+	"rg '/proc' src/",
+	"grep -rn '/proc' README.md",
+	'echo "see /proc docs" && ls src | xargs grep -r TODO',
+	"cd /proc && find /tmp -name '*.log'",
 ]
 
 test('refuseProcessEnvDump catches ps environment flags and /proc/*/environ reads', () => {
@@ -219,7 +268,19 @@ test('refuseProcessEnvDump catches ~/../../proc and relative traversal variants 
 	assert.notEqual(refuseProcessEnvDump('cat ~root/../proc/1/environ', twoSegRules, ['/opt/alice/work']), undefined)
 	assert.notEqual(refuseProcessEnvDump(`cat ${'../'.repeat(12)}proc/1/environ`, rules, [work]), undefined)
 	assert.notEqual(checkCall('bash', { command: 'cat environ', workdir: '/proc/1' }, [work], rules), undefined)
+	assert.notEqual(checkCall('bash', { command: 'rg API', workdir: '/proc/1' }, [work], rules), undefined)
 	assert.notEqual(checkCall('bash', { command: 'cat ../../../opt/alice/../../proc/1/environ' }, ['/opt/alice/work'], twoSegRules), undefined)
+})
+
+test('refuseProcessEnvDump finishes in linear time on nested groups and wildcard /proc segments', () => {
+	const tGroup0 = performance.now()
+	assert.equal(refuseProcessEnvDump(`${'('.repeat(30)}echo ok${')'.repeat(30)}`, rules, [work]), undefined)
+	assert.ok(performance.now() - tGroup0 < 200, 'nested groups took too long')
+
+	const redos = `cat /proc/${'*'.repeat(400)}/root/proc/${'*'.repeat(400)}/task/${'*'.repeat(400)}/x`
+	const tRedos0 = performance.now()
+	refuseProcessEnvDump(redos, rules, [work])
+	assert.ok(performance.now() - tRedos0 < 200, 'wildcard /proc segment took too long')
 })
 
 test('checkCall refuses /proc/*/environ across file tools, grep, glob, and working_directory', () => {

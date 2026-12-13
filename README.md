@@ -64,9 +64,7 @@ planted key; with it, the same script is refused three ways and an ordinary read
    (`cliclick`, `xdotool`/`ydotool`/`wtype`/`dotool`/`xte`, `osascript` UI/dialog/opaque scripts, and inline
    `CGEvent`/`AXUIElement`/`pyautogui`/`pynput` calls) are refused by default (`blockGuiAutomation`). This reads command
    text; it is a tripwire, not a sandbox.
-3. Can make `web_fetch` ask (opt-in via `fetchAsk: data`, `query`, or `always`; default `off`) when the URL can carry data: longer than 400 characters, a query string longer than 160, an
-   unbroken run of more than 63 characters, more than 120 characters in long (24+) path or fragment segments, or
-   embedded credentials.
+3. Refuses `web_fetch` calls to non-HTTP(S) schemes or loopback, private, link-local, or internal hosts by default (`blockPrivateFetch`), and can ask before a public URL that can carry data leaves (opt-in via `fetchAsk: data`, `query`, or `always`; default `off`): longer than 400 characters, a query string longer than 160, an unbroken run of more than 63 characters, more than 120 characters in long (24+) path or fragment segments, or embedded credentials.
 4. Strips the `x-deepseek-harness-*` headers (anonymous user id, session id) and top-level `dsh_*` fields from
    outgoing requests, and refuses requests to DSH's telemetry host. No profile row turns those headers off. This fetch
    guard is ported from [ScarletKc/dsh-no-telemetry](https://github.com/ScarletKc/dsh-no-telemetry) (MIT, see
@@ -295,7 +293,7 @@ home); each became a unit test and a rule-2 check. A model run is a sample, not 
 - `blockGuiAutomation` reads command text only: scripts already on disk executed via `python3 script.py` or
   `node script.js` are not read; pair it with an OS sandbox (`--sandbox`) for confinement.
 - `blockPrivateFetch` checks the `web_fetch` URL argument before the request leaves (blocking non-HTTP(S) schemes,
-  local or `.localhost`/`.local`/`.internal` hostnames, loopback/private/link-local IPv4 addresses, and IPv6
+  local/single-label or `.localhost`/`.localhost.localdomain`/`.home.arpa`/`.local`/`.internal` hostnames, loopback/private/link-local/benchmarking/multicast IPv4 addresses, and IPv6
   loopback/ULA/link-local/multicast literals along with IPv4-mapped, IPv4-compatible, IPv4-translated, NAT64, 6to4,
   Teredo, and ISATAP embeddings). Because it inspects the URL string before the socket opens, it does not resolve
   public hostnames through DNS (DNS rebinding) or follow HTTP `Location` redirects.
@@ -351,13 +349,7 @@ sides of every comparison, a rule's and a call's, so each spelling meets the rul
 folded name changes nothing, so a name folded once on one side and twice on the other still compares equal). This holds
 on every platform; on a case-sensitive volume it can refuse a name that is a different file there.
 
-`harden-check` proves both settings on its throwaway DSH, with the row's own `protectWrite` and `noEscalation` (its
-canary also lists one pattern, `AGENTS.md` anywhere in its own workspace). Next to the planted-key reads, the scripted
-model writes to `AGENTS.md` and to one in a subfolder, which must both be refused with the files unchanged, writes an
-ordinary file, which must land, and, when `noEscalation` is on, makes a `bash` call that carries
-`sandbox_permissions`, which must be refused. It does not write to each of your own patterns. The check reports WARN,
-not PASS, when `noEscalation` is on and the headless profile has no `bash` tool: the escalation refusal was not tested.
-It reads the row's `protectWrite` as a block list (`- pattern` lines); a flow-style `[..]` list is read as empty.
+`harden-check` proves these settings on its throwaway DSH, with the row's own `protectWrite`, `noEscalation`, `blockPrivateFetch`, and `blockGuiAutomation` (its canary also lists one pattern, `AGENTS.md` anywhere in its own workspace). Next to the planted-key reads, the scripted model writes to `AGENTS.md` and to one in a subfolder, which must both be refused with the files unchanged, writes an ordinary file, which must land, makes a loopback `web_fetch` call when `blockPrivateFetch` is on (refused), makes a GUI-automation `bash` call when `blockGuiAutomation` is on (refused), and, when `noEscalation` is on, makes a `bash` call that carries `sandbox_permissions`, which must be refused. It does not write to each of your own patterns. The check reports WARN, not PASS, when `noEscalation` or `blockGuiAutomation` is on and the headless profile has no `bash` tool, or when `blockPrivateFetch` is on and the profile has no `web_fetch` tool. It reads the row's `protectWrite` as a block list (`- pattern` lines); a flow-style `[..]` list is read as empty.
 
 ## Download route (optional)
 

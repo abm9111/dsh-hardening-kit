@@ -104,7 +104,7 @@ export function configFlag(rowText: string, key: string): boolean | undefined {
 		.map((line) => keyPattern(key).exec(line)?.[2])
 		.find((found) => found !== undefined)
 	if (raw === undefined) return undefined
-	const value = stripInlineComment(raw)
+	const value = stripInlineComment(raw).toLowerCase()
 	return value === 'true' ? true : value === 'false' ? false : undefined
 }
 

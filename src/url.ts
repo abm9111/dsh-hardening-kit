@@ -153,8 +153,22 @@ export function refusePrivateFetch(raw: string): string | undefined {
 		return 'the URL could not be read'
 	}
 	if (url.protocol !== 'http:' && url.protocol !== 'https:') return `protocol "${url.protocol}" is not http or https`
-	const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '')
-	if (host === '' || host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal')) {
+	let host = url.hostname.toLowerCase().replace(/^\[|\]$/g, '')
+	while (host.endsWith('.')) host = host.slice(0, -1)
+	if (
+		host === '' ||
+		host === 'localhost' ||
+		host === 'localhost.localdomain' ||
+		host === 'ip6-localhost' ||
+		host === 'ip6-loopback' ||
+		host === 'home.arpa' ||
+		host.endsWith('.localhost') ||
+		host.endsWith('.localhost.localdomain') ||
+		host.endsWith('.home.arpa') ||
+		host.endsWith('.local') ||
+		host.endsWith('.internal') ||
+		(!host.includes('.') && !host.includes(':'))
+	) {
 		return 'local or internal hostname'
 	}
 	const v4 = parseIPv4(host)

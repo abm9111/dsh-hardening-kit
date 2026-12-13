@@ -1627,6 +1627,15 @@ test('refusePrivateFetch and checkCall: loopback, private, link-local, internal,
 		'http://[fc00::1]/',
 		'http://[fe80::1]/',
 		'http://[fec0::1]/',
+		'http://198.18.0.1/',
+		'http://224.0.0.1/',
+		'http://[ff02::1]/',
+		'http://localhost.localdomain:3080/',
+		'http://ip6-localhost:3080/',
+		'http://ip6-loopback/',
+		'http://router.home.arpa/',
+		'http://metadata/',
+		'http://redis:6379/',
 		'file:///etc/passwd',
 	]
 	for (const url of blocked) {
@@ -1634,6 +1643,9 @@ test('refusePrivateFetch and checkCall: loopback, private, link-local, internal,
 		const reason = checkCall('web_fetch', { url }, [work], rules, [])
 		assert.match(reason ?? '', /"web_fetch" refused/, `expected checkCall to block ${url}`)
 	}
+	const dotT0 = performance.now()
+	refusePrivateFetch(`http://${'.'.repeat(65_000)}a/`)
+	assert.ok(performance.now() - dotT0 < 100, 'dot-heavy host took too long')
 	const allowed = [
 		'https://example.com/docs',
 		'https://1.1.1.1/',
@@ -1652,6 +1664,40 @@ test('refusePrivateFetch and checkCall: loopback, private, link-local, internal,
 	assert.equal(mount({ config: { blockPrivateFetch: false } }).status().blockPrivateFetch, false)
 	assert.equal(mount().status().blockGuiAutomation, true)
 	assert.equal(mount({ config: { blockGuiAutomation: false } }).status().blockGuiAutomation, false)
+})
+
+test('apply wires blockPrivateFetch and blockGuiAutomation across pre, guard, and execute layers', async () => {
+	const def = mount()
+	const privateFetchCall: ToolExecution = { name: 'web_fetch', arguments: { url: 'http://127.0.0.1:1/' }, agent, callId: 'pf1' }
+	const guiCall: ToolExecution = { name: 'bash', arguments: { command: 'cliclick -h' }, agent, callId: 'ga1' }
+	assert.equal((await need(def.pre)(privateFetchCall, allow)).kind, 'deny')
+	assert.notEqual(need(def.guard)(privateFetchCall), undefined)
+	await assert.rejects(need(def.execute)(privateFetchCall, () => Promise.resolve('ok')), /dsh-hardening-kit/)
+	assert.equal((await need(def.pre)(guiCall, allow)).kind, 'deny')
+	assert.notEqual(need(def.guard)(guiCall), undefined)
+	await assert.rejects(need(def.execute)(guiCall, () => Promise.resolve('ok')), /dsh-hardening-kit/)
+
+	const relaxed = mount({ config: { blockPrivateFetch: false, blockGuiAutomation: false } })
+	assert.equal((await need(relaxed.pre)(privateFetchCall, allow)).kind, 'allow')
+	assert.equal(need(relaxed.guard)(privateFetchCall), undefined)
+	assert.equal(await need(relaxed.execute)(privateFetchCall, () => Promise.resolve('ok')), 'ok')
+	assert.equal((await need(relaxed.pre)(guiCall, allow)).kind, 'allow')
+	assert.equal(need(relaxed.guard)(guiCall), undefined)
+	assert.equal(await need(relaxed.execute)(guiCall, () => Promise.resolve('ok')), 'ok')
+})
+
+test('dump: configFlag and guardConfigWarnings handle YAML 1.2 case booleans', async () => {
+	const { configFlag, guardConfigWarnings } = await import('../src/dump.ts')
+	const yaml = [
+		'blockPrivateFetch: False',
+		'fetchGuard: FALSE',
+		'blockGuiAutomation: False',
+	].join('\n')
+	assert.equal(configFlag(yaml, 'blockPrivateFetch'), false)
+	assert.equal(configFlag(yaml, 'fetchGuard'), false)
+	assert.equal(configFlag(yaml, 'blockGuiAutomation'), false)
+	const warnings = guardConfigWarnings(yaml)
+	assert.equal(warnings.length, 3)
 })
 
 test('extraRoots protects a single file from reads, command reads, and parent-folder grep', () => {

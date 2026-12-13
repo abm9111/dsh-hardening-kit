@@ -65,7 +65,27 @@ const REFUSED_COMMANDS = [
 	"x=$'cliclick c:1,2'; $x",
 	"source /dev/stdin <<<'cliclick c:1,2'",
 	"bash /dev/stdin <<<'cliclick c:1,2'",
+	"source /dev/./stdin <<<'cliclick c:1,2'",
+	"bash /dev/./stdin <<<'cliclick c:1,2'",
 	'python3 -c \'__import__("pyn" "put")\'',
+	'python3 -c \'__import__(f"pyn" f"put")\'',
+	'python3 -c \'__import__("pyn" f"put")\'',
+	"osascript /tmp/click.scpt -e 'return 1'",
+	'echo \'tell app "System Events" to keystroke return\' | osascript - -e \'return 1\'',
+	'printf \'tell app "System Events" to keystroke return\\n\' | osascript -i -e \'return 1\'',
+	"osascript -i -e 'return 1' < /tmp/click.scpt",
+	'osascript -ie \'tell app "System Events" to keystroke return\'',
+	'osascript -l JavaScript -e \'Application("com.apple.systemevents").processes.byName("SecurityAgent").windows[0].buttons[0].actions[0].perform()\'',
+	'osascript -l JavaScript -e \'var a = Application.currentApplication(); a.includeStandardAdditions = true; a.displayDialog("Password")\'',
+	'osascript -l JavaScript -e \'var a = Application.currentApplication(); a.includeStandardAdditions = true; a.doShellScript("id", { administratorPrivileges: true })\'',
+	'osascript -l JavaScript -e \'ObjC["import"]("AppKit")\'',
+	"python3 -uc 'import pyautogui; pyautogui.press(\"enter\")'",
+	"node -pe 'require(\"robotjs\").keyTap(\"enter\")'",
+	"deno eval 'import(\"@nut-tree/nut-js\")'",
+	"perl -p -e 'CGEventPost(0, e)'",
+	"perl -ne 'CGEventPost(0, e)'",
+	"ruby -I /tmp -e 'CGEventPost(0, e)'",
+	"ruby -we 'CGEventPost(0, e)'",
 ]
 
 const ALLOWED_COMMANDS = [
@@ -79,6 +99,7 @@ const ALLOWED_COMMANDS = [
 	'python3 -m pytest -q',
 	"node -e 'console.log(1 + 1)'",
 	'git status',
+	'perl -p pyautogui_notes.txt',
 ]
 
 test('refuseGuiAutomation catches OS GUI/Accessibility automation and allows ordinary commands', () => {
@@ -111,4 +132,10 @@ test('blockGuiAutomation config option defaults true, validates boolean, and tog
 	assert.throws(() => parseConfig({ blockGuiAutomation: null }), /blockGuiAutomation/)
 	assert.equal(checkCall('bash', { command: 'cliclick c:1,2' }, [work], rules, [], { blockGuiAutomation: false }), undefined)
 	assert.notEqual(checkCall('bash', { command: 'cliclick c:1,2' }, [work], rules, [], { blockGuiAutomation: true }), undefined)
+})
+
+test('refuseGuiAutomation finishes in linear time on deeply nested groups', () => {
+	const t0 = performance.now()
+	assert.equal(refuseGuiAutomation(`${'('.repeat(30)}echo ok${')'.repeat(30)}`, rules, [work]), undefined)
+	assert.ok(performance.now() - t0 < 200, 'nested groups took too long')
 })

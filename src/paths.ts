@@ -8,7 +8,7 @@
  */
 import { lstatSync, readlinkSync, realpathSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path'
+import { basename, dirname, isAbsolute, join, posix, resolve, sep } from 'node:path'
 
 /** Credential stores, relative to the home folder: the whole subtree is refused. */
 export const SECRET_SUBPATHS: readonly string[] = [
@@ -456,7 +456,21 @@ const STDIN_PATHS = new Set(['-', '/dev/stdin', '/dev/fd/0', '/proc/self/fd/0', 
 function isStdinPath(word: string | undefined): boolean {
 	if (word === undefined) return false
 	if (word === '-') return true
-	return STDIN_PATHS.has(fold(word.replace(/\/+/g, '/')))
+	const normalized = posix.normalize(stripFirmlink(stripOpenPrefixes(word.replace(/\/+/g, '/')))).replace(/\/+$/, '')
+	return STDIN_PATHS.has(fold(normalized))
+}
+
+/** Collapse adjacent string-literal concatenations (`"a" + "b"`, `"a" & "b"`, `"a" .. "b"`, or Python `"a" f"b"`). */
+export function collapseStringConcat(text: string): string {
+	let current = text
+	for (let pass = 0; pass < 16; pass += 1) {
+		const next = current
+			.replace(/["']\s*(?:[&+.]|\.\.)\s*(?:[rfbuRFBU]{1,2})?["']/g, '')
+			.replace(/(?<=[^=:,([\s])["']\s*(?:[rfbuRFBU]{1,2})?["']/g, '')
+		if (next === current) break
+		current = next
+	}
+	return current
 }
 
 function ifsPattern(state: ReadState): RegExp | undefined {
