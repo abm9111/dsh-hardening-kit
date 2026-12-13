@@ -299,7 +299,9 @@ home); each became a unit test and a rule-2 check. A model run is a sample, not 
   public hostnames through DNS (DNS rebinding) or follow HTTP `Location` redirects.
 - Process-environment command checks (`ps -E`/`e`, `/proc/.../environ`, `/proc/.../fd`, `/proc/.../mem`,
   `find`, `gdb -p`/`gcore`/`lldb -p`, and inline interpreters) are command-text tripwires — runtime-encoded
-  strings (such as hex decoding) or scripts already on disk require `--sandbox` for OS-level confinement.
+  strings (such as hex decoding) or scripts already on disk require `--sandbox` for OS-level confinement. A bare
+  `xargs` with no utility operand is modeled as `echo` (POSIX default) so piped or `-a` `/proc` targets are still
+  inspected.
 - A path is resolved when the guard checks the call, and DSH opens it a moment later (the execute layer checks again
   just before the tool body). A command running in the background can swap a link in between, so the file DSH opens
   may not be the one that was checked: a time-of-check race. Only an OS sandbox that denies the path closes it.

@@ -1285,7 +1285,7 @@ function visitCommands(
 		const cmdCwds = prefixChdirs.length > 0 ? [...prefixChdirs, ...activeCwds] : activeCwds
 		const cmdMentions = commandMentionsProcSearchRoot(cmd, cmdCwds, rules, new Set<SimpleCommand>())
 		const prefixLegacy = cmd.prefix.some((w) => /^(?:command_mode=legacy|ps_personality=bsd)$/i.test(w))
-		const cmdLegacyPs = envLegacyPs || prefixLegacy
+		const cmdLegacyPs = envLegacyPs || prefixLegacy || cmd.legacyPsEnv === true
 		const inXargs = inheritedInXargs || cmd.via.includes('xargs')
 		const placeholders = inXargs
 			? [...new Set([...inheritedXargsPlaceholders, ...extractXargsPlaceholders(cmd.prefix)])]
@@ -1312,7 +1312,7 @@ function visitCommands(
 					return 'a read of /proc process environment data'
 				}
 			}
-			if (effectiveBin === 'export' || effectiveBin === 'declare' || effectiveBin === 'typeset') {
+			if (effectiveBin === 'export' || effectiveBin === 'declare' || effectiveBin === 'typeset' || effectiveBin === 'readonly' || effectiveBin === 'local') {
 				for (const arg of effectiveArgv.slice(1)) {
 					if (/^(?:command_mode=legacy|ps_personality=bsd)$/i.test(arg) || (standaloneLegacyPs && /^(?:command_mode|ps_personality)$/i.test(arg))) {
 						envLegacyPs = true

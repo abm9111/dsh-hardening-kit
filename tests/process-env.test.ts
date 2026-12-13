@@ -313,6 +313,18 @@ const REFUSED_COMMANDS = [
 	"echo /proc/1 | xargs -I{} sh -c 'find \"$1\" -name env\"\"iron' _ {}",
 	"echo /proc/1 | xargs -I{} sh -c 'rg API \"$1\"' _ {}",
 	"echo /proc/1 | xargs -I{} python3 -c 'open(sys.argv[1] + \"/en\" + \"viron\")' {}",
+	'COMMAND_MODE=legacy; ps -e',
+	'COMMAND_MODE=legacy && ps -e',
+	'PS_PERSONALITY=bsd; ps -e',
+	'{ COMMAND_MODE=legacy; ps -e; }',
+	'{ COMMAND_MODE=legacy ps -e; }',
+	'if true; then COMMAND_MODE=legacy; ps -e; fi',
+	'f(){ COMMAND_MODE=legacy; ps -e; }; f',
+	'function f { COMMAND_MODE=legacy; ps -e; }; f',
+	'readonly COMMAND_MODE=legacy; ps -e',
+	'local COMMAND_MODE=legacy; ps -e',
+	'f(){ local COMMAND_MODE=legacy; ps -e; }; f',
+	'echo /proc | { X=1; xargs find -name environ; }',
 ]
 
 const ALLOWED_COMMANDS = [
@@ -395,6 +407,10 @@ const ALLOWED_COMMANDS = [
 	'find -- src -name "*.ts"',
 	"echo /proc/1 | xargs -I{} sh -c 'cat \"$1/status*\" && ls' _ {}",
 	"echo /proc/1 | xargs -I{} echo $(find src -name '*.ts')",
+	'ps -e; COMMAND_MODE=legacy',
+	'{ COMMAND_MODE=legacy echo hi; ps -ef; }',
+	'COMMAND_MODE=legacy; unset COMMAND_MODE; ps -e',
+	'echo "hi\\nCOMMAND_MODE=legacy\\n" && ps -ef',
 ]
 
 test('refuseProcessEnvDump catches ps environment flags and /proc/*/environ reads', () => {

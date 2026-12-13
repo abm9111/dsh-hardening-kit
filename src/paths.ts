@@ -436,7 +436,7 @@ function spend(state: ReadState, amount: number): void {
 /** A command being collected for `readCommands`; the same shape as `SimpleCommand`, still being filled in. */
 interface MutableCommand {
 	argv: string[]; via: string[]; prefix: string[]; redirects: Redirect[]; piped: boolean; grouped: boolean; procSubst: boolean; depth: number
-	inside: MutableCommand[]; holds: MutableCommand[]; stdin: string[]; readsScript: boolean
+	inside: MutableCommand[]; holds: MutableCommand[]; stdin: string[]; readsScript: boolean; legacyPsEnv: boolean
 }
 /** Where `readCommands` collects. Set only for that reader. */
 interface Sink { readonly out: MutableCommand[] }
@@ -568,7 +568,7 @@ function readCommand(text: string, state: ReadState, depth: number): string | un
 		// A `( ... )` that closed just before is recorded now, so the redirections written after it (`(a; b) > f`) belong to it.
 		if (sink !== undefined && closed !== undefined) {
 			spend(state, closed.end - closed.start)
-			sink.out.push({ argv: [GROUP], via: [], prefix: [], redirects: words.length === 0 ? redirects : [], piped: false, grouped: false, procSubst: false, depth, inside: [], holds: sink.out.slice(closed.start, closed.end), stdin: [], readsScript: false })
+			sink.out.push({ argv: [GROUP], via: [], prefix: [], redirects: words.length === 0 ? redirects : [], piped: false, grouped: false, procSubst: false, depth, inside: [], holds: sink.out.slice(closed.start, closed.end), stdin: [], readsScript: false, legacyPsEnv: false })
 			closed = undefined
 		}
 		const segment = words
@@ -1038,6 +1038,25 @@ function readSegment(words: readonly string[], state: ReadState, depth: number, 
 		if (head === 'for' || head === 'case' || head === 'select') shape.groups.push({ start: state.sink.out.length, paren: false })
 		else if (head === 'esac' && shape.groups[shape.groups.length - 1]?.paren === false) closedAt = shape.groups.pop()?.start
 	}
+	if (words[at] === 'function' && words[at + 2] === '{') {
+		if (state.sink !== undefined && shape !== undefined) shape.groups.push({ start: state.sink.out.length, paren: false })
+		at += 3
+	}
+	const postPrefixStart = at
+	let postPrefixEnd = postPrefixStart
+	if (at > prefixEnd) {
+		while (postPrefixEnd < words.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[postPrefixEnd] ?? '')) postPrefixEnd++
+		const postScoped = postPrefixEnd < words.length
+		for (let k = postPrefixStart; k < postPrefixEnd; k++) assign(words[k] ?? '', postScoped)
+		if (postScoped) at = postPrefixEnd
+		if (['export', 'local', 'declare', 'readonly', 'typeset'].includes(words[at] ?? '')) {
+			for (const word of words.slice(at + 1)) assign(word, false)
+		}
+	}
+	const assignPrefix = [
+		...(prefixEnd > 0 && prefixEnd < words.length ? words.slice(0, prefixEnd) : []),
+		...(postPrefixEnd > postPrefixStart && postPrefixEnd < words.length ? words.slice(postPrefixStart, postPrefixEnd) : []),
+	]
 	if (words[at] === 'for' && words[at + 2] === 'in' && words[at + 1] !== undefined) state.vars.set(words[at + 1] ?? '', UNKNOWN)
 	if (words[at] === 'read') for (const word of words.slice(at + 1)) if (/^[A-Za-z_]\w*$/.test(word)) state.vars.set(word, UNKNOWN)
 	// Wrappers: skip their options (and the arguments of those that take one) to find the command they run.
@@ -1067,7 +1086,7 @@ function readSegment(words: readonly string[], state: ReadState, depth: number, 
 				const word = words[at] ?? ''
 				if (name === 'env') {
 					const runEnvSplit = (attached: string | undefined): string | undefined => {
-						const outerPrefix = prefixEnd > 0 && prefixEnd < words.length ? [...words.slice(0, prefixEnd), ...words.slice(first, at)] : words.slice(first, at)
+						const outerPrefix = [...assignPrefix, ...words.slice(first, at)]
 						const outerVia = [...via]
 						const line = [attached ?? words[at + 1] ?? '', ...words.slice(at + (attached === undefined ? 2 : 1)).map(shellQuote)].join(' ')
 						const beforeSink = state.sink?.out.length ?? 0
@@ -1244,8 +1263,9 @@ function readSegment(words: readonly string[], state: ReadState, depth: number, 
 		const argv = rawArgv.length > 0 ? rawArgv : via.includes('xargs') ? ['echo'] : []
 		if (argv.length > 0) {
 			const command: MutableCommand = {
-				argv, via, prefix: prefixEnd > 0 && prefixEnd < words.length ? [...words.slice(0, prefixEnd), ...words.slice(first, at)] : words.slice(first, at), redirects: shape.redirects, piped: shape.piped, grouped: shape.grouped || words[0] === '{', procSubst: shape.procSubst, depth,
+				argv, via, prefix: [...assignPrefix, ...words.slice(first, at)], redirects: shape.redirects, piped: shape.piped, grouped: shape.grouped || words[0] === '{', procSubst: shape.procSubst, depth,
 				inside: shape.inside, holds: held, stdin: [], readsScript,
+				legacyPsEnv: /^legacy$/i.test(state.vars.get('COMMAND_MODE') ?? '') || /^bsd$/i.test(state.vars.get('PS_PERSONALITY') ?? ''),
 			}
 			state.sink.out.push(command)
 			for (const doc of shape.docs) doc.cmd = command
@@ -1253,7 +1273,7 @@ function readSegment(words: readonly string[], state: ReadState, depth: number, 
 		} else if (closedAt !== undefined) {
 			// `done`, `fi`, `}` and `esac` end a group: it is one command that holds what was inside, and takes the redirections written after it.
 			spend(state, state.sink.out.length - closedAt)
-			state.sink.out.push({ argv: [GROUP], via: [], prefix: [], redirects: shape.redirects, piped: false, grouped: false, procSubst: false, depth, inside: [], holds: state.sink.out.slice(closedAt), stdin: [], readsScript: false })
+			state.sink.out.push({ argv: [GROUP], via: [], prefix: [], redirects: shape.redirects, piped: false, grouped: false, procSubst: false, depth, inside: [], holds: state.sink.out.slice(closedAt), stdin: [], readsScript: false, legacyPsEnv: false })
 		}
 		return undefined
 	}
@@ -1515,6 +1535,8 @@ export interface SimpleCommand {
 	readonly holds: readonly SimpleCommand[]
 	/** The bodies of the here-documents fed to it. */
 	readonly stdin: readonly string[]
+	/** Whether `COMMAND_MODE=legacy` or `PS_PERSONALITY=bsd` is active in shell variables when this command runs. */
+	readonly legacyPsEnv?: boolean
 }
 
 /**
