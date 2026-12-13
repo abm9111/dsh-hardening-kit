@@ -105,7 +105,12 @@ if (!argv.includes('--no-canary')) {
 	else {
 		const path = mounted.name.startsWith('file:') ? fileURLToPath(mounted.name) : mounted.name
 		// The row's own settings go to the canary, so what it proves is what this profile runs.
-		const settings = { protectWrite: configList(mounted.text, 'protectWrite'), noEscalation: configFlag(mounted.text, 'noEscalation'), blockPrivateFetch: configFlag(mounted.text, 'blockPrivateFetch') !== false }
+		const settings = {
+			protectWrite: configList(mounted.text, 'protectWrite'),
+			noEscalation: configFlag(mounted.text, 'noEscalation'),
+			blockPrivateFetch: configFlag(mounted.text, 'blockPrivateFetch') !== false,
+			blockGuiAutomation: configFlag(mounted.text, 'blockGuiAutomation') !== false,
+		}
 		const result: CanaryResult = existsSync(path) ? await runCanary(dsh, path, settings) : { ok: false, detail: `the guard file is missing: ${path}` }
 		add('canary', !result.ok ? 'FAIL' : result.warn === true ? 'WARN' : 'PASS', result.detail)
 	}

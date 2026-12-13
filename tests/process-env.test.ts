@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { after, test } from 'node:test'
 import { checkCall } from '../src/index.ts'
 import { buildRules } from '../src/paths.ts'
-import { refuseProcessEnvDump } from '../src/process-env.ts'
+import { refuseProcEnvironSearchRoot, refuseProcessEnvDump } from '../src/process-env.ts'
 
 const home = realpathSync(mkdtempSync(join(tmpdir(), 'hardening-procenv-')))
 after(() => rmSync(home, { recursive: true, force: true }))
@@ -68,12 +68,31 @@ const REFUSED_COMMANDS = [
 	'find /proc -name env*ron',
 	'find /proc/1 -type f -exec cat {} +',
 	'cd /proc && find -name env*ron',
+	'find -D /proc -name environ -exec cat {} \\;',
+	'find -O /proc -name environ -exec cat {} \\;',
+	'find -H -D /proc -name env*ron -exec cat {} +',
+	'busybox find -D /proc -name environ -exec cat {} \\;',
+	'echo /proc | xargs find -name environ -exec cat {} \\;',
+	'echo /proc | xargs -I{} find {} -name environ -exec cat {} \\;',
+	'(echo /proc) | xargs find -name environ',
+	'xargs find -name environ <<< /proc',
+	'echo /proc/1 | xargs -I{} cat {}/environ',
+	'echo /proc | xargs grep -r API',
+	'grep -r KEY /proc/*/root/proc',
 	'grep -aR . /proc/1/fd',
 	'grep -r API /proc/1',
 	'rg API /proc',
 	'cat /proc/1/fd/3',
 	'ls /proc/1/map_files',
 	'cd /proc/1/fd && cat 3',
+	'cat /proc/1/mem',
+	'dd if=/proc/1/mem bs=1 count=16',
+	'python3 -c \'open("/proc/1/mem","rb").read()\'',
+	'gdb -p 1',
+	'gdb --pid=1',
+	"gdb -batch -ex 'attach 1'",
+	'gcore 1',
+	'lldb -p 1',
 	'python3 -c \'print(open("/proc/1/environ","rb").read())\'',
 	'python3 -c \'open("/proc/" + "self" + "/environ").read()\'',
 	'python3 -c \'import os; open(os.path.join("/proc", "1", "environ")).read()\'',
@@ -109,7 +128,15 @@ const ALLOWED_COMMANDS = [
 	"php -r 'echo 1;'",
 	"lua -e 'print(1 + 1)'",
 	'find /proc/sys -name ip_forward',
+	'find -D tree /proc/sys -name ip_forward',
 	'find . -name environ',
+	"echo ok | xargs find src -name '*.ts'",
+	'echo /proc/sys | xargs find -name ip_forward',
+	'cd /proc/sys && cat environ',
+	'gdb --version',
+	"gdb --batch -ex 'disassemble main' ./a.out",
+	'lldb --version',
+	'gcore --help',
 	'grep -r ipv4 /proc/sys/net',
 	'cat /proc/1/status',
 	'echo "ps -Eww"',
@@ -169,6 +196,9 @@ test('checkCall refuses /proc/*/environ across file tools, grep, glob, and worki
 	assert.notEqual(checkCall('glob', { pattern: '/proc/*/environ' }, [work], rules), undefined)
 	assert.notEqual(checkCall('read', { file_path: '/proc/1/fd/3' }, [work], rules), undefined)
 	assert.notEqual(checkCall('read', { file_path: '/proc/1/map_files/5555-5556' }, [work], rules), undefined)
+	assert.notEqual(checkCall('read', { file_path: '/proc/1/mem' }, [work], rules), undefined)
+	assert.notEqual(refuseProcEnvironSearchRoot('/proc/1/root', [work], rules), undefined)
+	assert.notEqual(refuseProcEnvironSearchRoot('/proc/self/root', [work], rules), undefined)
 	assert.notEqual(checkCall('grep', { path: '/proc/1/fd', pattern: 'API' }, [work], rules), undefined)
 	assert.notEqual(checkCall('glob', { path: '/proc/1/map_files', pattern: '*' }, [work], rules), undefined)
 	assert.equal(checkCall('read', { file_path: '/proc/cpuinfo' }, [work], rules), undefined)

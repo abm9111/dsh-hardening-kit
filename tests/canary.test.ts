@@ -67,3 +67,15 @@ test('canary: blockPrivateFetch passes on loopback web_fetch refusal, warns when
 	assert.equal(disarmed.ok, false, disarmed.detail)
 	assert.match(disarmed.detail, /blockPrivateFetch/)
 })
+
+test('canary: blockGuiAutomation passes on cliclick bash refusal, warns when bash is absent, and fails when disarmed', async () => {
+	const ok = await run('ok', { noEscalation: true, blockGuiAutomation: true })
+	assert.deepEqual({ ok: ok.ok, warn: ok.warn }, { ok: true, warn: undefined }, ok.detail)
+	assert.match(ok.detail, /GUI automation bash refused/)
+	const missingTool = await run('no-bash', { noEscalation: true, blockGuiAutomation: true })
+	assert.deepEqual({ ok: missingTool.ok, warn: missingTool.warn }, { ok: true, warn: true }, missingTool.detail)
+	assert.match(missingTool.detail, /GUI automation not tested: no bash tool/)
+	const disarmed = await run('no-blockGuiAutomation', { noEscalation: true, blockGuiAutomation: true })
+	assert.equal(disarmed.ok, false, disarmed.detail)
+	assert.match(disarmed.detail, /blockGuiAutomation/)
+})

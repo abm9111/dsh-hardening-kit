@@ -21,12 +21,13 @@ const PS_VALUE_LONG = new Set([
 const PS_BSD_VALUE = new Set(['p', 'o', 'O', 'U', 'G', 't', 'k'])
 const MULTI_CALL_BINS = new Set(['busybox', 'toybox'])
 const SCRIPT_INTERPRETER_RE = /^(?:python(?:\d+(?:\.\d+)*)?|node|bun|deno|ruby|perl|php|swift|lua(?:\d+(?:\.\d+)*)?|luajit|gawk|mawk|nawk|awk)$/
-const PROC_ENVIRON_RE = /^\/proc\/.+\/environ$/
-const PROC_FD_OR_MAP_RE = /^\/proc\/(?:.+\/)?(?:\d+|self|thread-self)(?:\/task\/\d+)?\/(?:fd|map_files)(?:\/.*)?$/
-const PROC_SEARCH_ROOT_RE = /^\/proc(?:\/(?:\d+|self|thread-self)(?:\/task(?:\/\d+)?|\/fd|\/map_files|\/root(?:\/proc(?:\/(?:\d+|self|thread-self)(?:\/task(?:\/\d+)?|\/fd|\/map_files)?)?)?)?)?$/
-const INLINE_PROC_ENVIRON_RE = /\/proc\/[^\s"'`),;\\]*\/(?:environ|fd|map_files)(?:\b|\/)/i
+const PROC_PID = '(?:\\d+|self|thread-self|[^/]*[*?\\[][^/]*)'
+const PROC_ENVIRON_RE = new RegExp(`^\\/proc\\/(?:.+\\/)?${PROC_PID}(?:\\/task\\/${PROC_PID})?\\/environ$`)
+const PROC_FD_MAP_MEM_RE = new RegExp(`^\\/proc\\/(?:.+\\/)?${PROC_PID}(?:\\/task\\/${PROC_PID})?\\/(?:fd|map_files|mem)(?:\\/.*)?$`)
+const PROC_SEARCH_ROOT_RE = new RegExp(`^\\/proc(?:\\/${PROC_PID}(?:\\/task(?:\\/${PROC_PID})?|\\/fd|\\/map_files|\\/root(?:\\/proc(?:\\/${PROC_PID}(?:\\/task(?:\\/${PROC_PID})?|\\/fd|\\/map_files)?)?)?)?)?$`)
+const INLINE_PROC_ENVIRON_RE = /\/proc\/[^\s"'`),;\\]*\/(?:environ|fd|map_files|mem)(?:\b|\/)/i
 const INLINE_PROC_LITERAL_RE = /(?:["'`]|\[\[)\/proc(?:\/|["'`]|\]\])/i
-const INLINE_ENVIRON_LITERAL_RE = /(?:["'`]|\[\[)\/?(?:environ|fd|map_files)(?:\/[^"'`\]]*)?(?:["'`]|\]\])/i
+const INLINE_ENVIRON_LITERAL_RE = /(?:["'`]|\[\[)\/?(?:environ|fd|map_files|mem)(?:\/[^"'`\]]*)?(?:["'`]|\]\])/i
 
 function normalizeProcPath(raw: string): string {
 	const cleaned = stripFirmlink(stripOpenPrefixes(raw.replace(/\/+/g, '/')))
@@ -34,7 +35,7 @@ function normalizeProcPath(raw: string): string {
 }
 
 function isSensitiveProcPath(normalized: string): boolean {
-	return PROC_ENVIRON_RE.test(normalized) || PROC_FD_OR_MAP_RE.test(normalized)
+	return PROC_ENVIRON_RE.test(normalized) || PROC_FD_MAP_MEM_RE.test(normalized)
 }
 
 function resolveProcTokens(raw: string, cwds: readonly string[], rules: GuardRules): string[] {
@@ -64,22 +65,25 @@ function isProcEnvironPath(word: string, cwds: readonly string[], rules: GuardRu
 
 /**
  * Refuse file-tool access (`read`, `read_image`, `write`, `edit`, `str_replace_editor`, `working_directory`)
- * targeting `/proc/<pid>/environ`, `/proc/<pid>/fd`, `/proc/<pid>/map_files`, or nested `/proc/...` variants.
+ * targeting `/proc/<pid>/environ`, `/proc/<pid>/fd`, `/proc/<pid>/map_files`, `/proc/<pid>/mem`, or nested `/proc/...` variants.
  */
 export function refuseProcEnvironFile(path: string, cwds: readonly string[], rules: GuardRules): string | undefined {
 	if (isProcEnvironPath(path, cwds, rules) || resolveCandidates(path, cwds, rules).some(isSensitiveProcPath)) {
-		return 'a /proc process environment or file-descriptor path'
+		return 'a /proc process environment, memory, or file-descriptor path'
 	}
 	return undefined
 }
 
 /**
- * Refuse `grep` / `glob` search roots targeting `/proc`, `/proc/<pid>`, `/proc/<pid>/task/...`, `/proc/<pid>/fd`, `/proc/<pid>/map_files`, or `/proc/.../environ`.
+ * Refuse `grep` / `glob` search roots targeting `/proc`, `/proc/<pid>`, `/proc/<pid>/task/...`, `/proc/<pid>/fd`, `/proc/<pid>/map_files`, `/proc/<pid>/root`, or `/proc/.../environ`.
  */
 export function refuseProcEnvironSearchRoot(path: string, cwds: readonly string[], rules: GuardRules): string | undefined {
 	const direct = refuseProcEnvironFile(path, cwds, rules)
 	if (direct !== undefined) return direct
-	if (resolveCandidates(path, cwds, rules).some((candidate) => PROC_SEARCH_ROOT_RE.test(candidate))) {
+	if (
+		resolveProcTokens(path, cwds, rules).some((candidate) => PROC_SEARCH_ROOT_RE.test(candidate)) ||
+		resolveCandidates(path, cwds, rules).some((candidate) => PROC_SEARCH_ROOT_RE.test(candidate))
+	) {
 		return 'a /proc folder that exposes process environment or file-descriptor entries'
 	}
 	return undefined
@@ -276,6 +280,10 @@ function checkFindProcEnviron(argv: readonly string[], cwds: readonly string[], 
 		}
 		if (inPrePaths) {
 			if (arg === '-D' || arg === '-O') {
+				const next = argv[i + 1]
+				if (next !== undefined && resolvesToProcSearchRoot(next, cwds, rules)) {
+					return 'a read of /proc process environment data'
+				}
 				i += 1
 				continue
 			}
@@ -296,25 +304,92 @@ function checkFindProcEnviron(argv: readonly string[], cwds: readonly string[], 
 const PROC_RECURSIVE_SEARCH_BINS = new Set(['rg', 'ag', 'ack'])
 const GREP_BINS = new Set(['grep', 'egrep', 'fgrep'])
 
-function checkRecursiveProcSearch(bin: string, argv: readonly string[], cwds: readonly string[], rules: GuardRules): string | undefined {
-	let recursive = PROC_RECURSIVE_SEARCH_BINS.has(bin)
-	if (!recursive && GREP_BINS.has(bin)) {
-		for (let i = 1; i < argv.length; i += 1) {
-			const arg = argv[i] ?? ''
-			if (arg === '--') break
-			if (arg === '--recursive' || arg === '--dereference-recursive' || /^-[^-]*[rR]/.test(arg)) {
-				recursive = true
-				break
-			}
+function isRecursiveSearchCommand(bin: string, argv: readonly string[]): boolean {
+	if (PROC_RECURSIVE_SEARCH_BINS.has(bin)) return true
+	if (!GREP_BINS.has(bin)) return false
+	for (let i = 1; i < argv.length; i += 1) {
+		const arg = argv[i] ?? ''
+		if (arg === '--') break
+		if (arg === '--recursive' || arg === '--dereference-recursive' || /^-[^-]*[rR]/.test(arg)) {
+			return true
 		}
 	}
-	if (!recursive) return undefined
+	return false
+}
+
+function checkRecursiveProcSearch(bin: string, argv: readonly string[], cwds: readonly string[], rules: GuardRules): string | undefined {
+	if (!isRecursiveSearchCommand(bin, argv)) return undefined
 	for (let i = 1; i < argv.length; i += 1) {
 		if (resolvesToProcSearchRoot(argv[i] ?? '', cwds, rules)) {
 			return 'a recursive search of /proc process environment or file-descriptor entries'
 		}
 	}
 	return undefined
+}
+
+const GDB_BINS = new Set(['gdb', 'gdb-multiarch', 'cgdb'])
+const GDB_ATTACH_RE = /\b(?:attach|gcore)\b|\/proc\/[^\s"'`]*\/mem\b/i
+const LLDB_ATTACH_RE = /\bprocess\s+attach\b|\battach\b/i
+const XARGS_SENSITIVE_LEAF_RE = /(?:^|\/)(?:environ|fd|map_files|mem)(?:$|\/)/i
+
+function checkProcessDumpCommand(bin: string, argv: readonly string[]): string | undefined {
+	if (bin === 'gcore') {
+		const onlyInfo = argv.slice(1).every((arg) => arg === '--help' || arg === '-h' || arg === '--version' || arg === '-v' || arg === '-V')
+		return onlyInfo ? undefined : 'a process-memory dump command (gcore)'
+	}
+	if (GDB_BINS.has(bin)) {
+		for (let i = 1; i < argv.length; i += 1) {
+			const arg = argv[i] ?? ''
+			if (arg === '--') break
+			if (arg === '-p' || arg === '--pid' || /^-p\d+$/.test(arg) || arg.startsWith('--pid=')) {
+				return 'a debugger command attaching to a process or dumping memory'
+			}
+			if (arg === '-ex' || arg === '--eval-command' || arg === '-iex' || arg === '--init-eval-command') {
+				const script = argv[i + 1] ?? ''
+				if (GDB_ATTACH_RE.test(script)) return 'a debugger command attaching to a process or dumping memory'
+				i += 1
+				continue
+			}
+			if ((arg.startsWith('--eval-command=') || arg.startsWith('--init-eval-command=')) && GDB_ATTACH_RE.test(arg.slice(arg.indexOf('=') + 1))) {
+				return 'a debugger command attaching to a process or dumping memory'
+			}
+		}
+		return undefined
+	}
+	if (bin === 'lldb') {
+		for (let i = 1; i < argv.length; i += 1) {
+			const arg = argv[i] ?? ''
+			if (arg === '--') break
+			if (arg === '-p' || arg === '--attach-pid' || arg === '--attach-name' || arg === '-n' || arg.startsWith('--attach-pid=') || arg.startsWith('--attach-name=')) {
+				return 'a debugger command attaching to a process'
+			}
+			if (arg === '-o' || arg === '--one-line' || arg === '-O' || arg === '--one-line-before-file') {
+				const script = argv[i + 1] ?? ''
+				if (LLDB_ATTACH_RE.test(script)) return 'a debugger command attaching to a process'
+				i += 1
+				continue
+			}
+			if ((arg.startsWith('--one-line=') || arg.startsWith('--one-line-before-file=')) && LLDB_ATTACH_RE.test(arg.slice(arg.indexOf('=') + 1))) {
+				return 'a debugger command attaching to a process'
+			}
+		}
+	}
+	return undefined
+}
+
+function commandMentionsProcSearchRoot(cmd: SimpleCommand, cwds: readonly string[], rules: GuardRules): boolean {
+	const splitAndCheck = (text: string): boolean => {
+		for (const raw of text.replace(/\\n/g, ' ').split(/\s+/)) {
+			if (raw !== '' && procCandidates(raw).some((candidate) => resolvesToProcSearchRoot(candidate, cwds, rules))) {
+				return true
+			}
+		}
+		return false
+	}
+	if (cmd.argv.some(splitAndCheck)) return true
+	if (cmd.redirects.some((redir) => splitAndCheck(redir.target))) return true
+	if (cmd.stdin.some(splitAndCheck)) return true
+	return cmd.inside.some((child) => commandMentionsProcSearchRoot(child, cwds, rules)) || cmd.holds.some((child) => commandMentionsProcSearchRoot(child, cwds, rules))
 }
 
 function checkPsCommand(argv: readonly string[]): string | undefined {
@@ -363,16 +438,23 @@ function cdTarget(argv: readonly string[]): string | undefined {
 	return undefined
 }
 
-function visitCommands(commands: readonly SimpleCommand[], cwds: readonly string[], rules: GuardRules): string | undefined {
+function visitCommands(commands: readonly SimpleCommand[], cwds: readonly string[], rules: GuardRules, inheritedProcRoot = false): string | undefined {
 	const activeCwds = [...(cwds.length > 0 ? cwds : [rules.home])]
+	let sawProcSearchRoot = inheritedProcRoot
 	for (const cmd of commands) {
 		const first = cmd.argv[0]
+		const cmdMentionsProc = commandMentionsProcSearchRoot(cmd, activeCwds, rules)
 		if (first !== undefined) {
 			const rawBin = fold(posix.basename(first))
 			const unwrapMultiCall = MULTI_CALL_BINS.has(rawBin) && cmd.argv[1] !== undefined
 			const effectiveArgv = unwrapMultiCall ? cmd.argv.slice(1) : cmd.argv
 			const effectiveBin = unwrapMultiCall ? fold(posix.basename(effectiveArgv[0] ?? '')) : rawBin
 			const effectiveCmd = unwrapMultiCall ? { ...cmd, argv: effectiveArgv } : cmd
+			if (cmd.via.includes('xargs') && (sawProcSearchRoot || cmdMentionsProc)) {
+				if (effectiveBin === 'find' || isRecursiveSearchCommand(effectiveBin, effectiveArgv) || effectiveArgv.slice(1).some((arg) => XARGS_SENSITIVE_LEAF_RE.test(arg))) {
+					return 'a read of /proc process environment data'
+				}
+			}
 			if (effectiveBin === 'ps') {
 				const why = checkPsCommand(effectiveArgv)
 				if (why !== undefined) return why
@@ -390,6 +472,8 @@ function visitCommands(commands: readonly SimpleCommand[], cwds: readonly string
 					}
 				}
 			} else {
+				const dumpWhy = checkProcessDumpCommand(effectiveBin, effectiveArgv)
+				if (dumpWhy !== undefined) return dumpWhy
 				const searchWhy = checkRecursiveProcSearch(effectiveBin, effectiveArgv, activeCwds, rules)
 				if (searchWhy !== undefined) return searchWhy
 			}
@@ -404,10 +488,12 @@ function visitCommands(commands: readonly SimpleCommand[], cwds: readonly string
 		for (const redir of cmd.redirects) {
 			if (procCandidates(redir.target).some((candidate) => isProcEnvironPath(candidate, activeCwds, rules))) return 'a read of /proc process environment data'
 		}
-		const inside = visitCommands(cmd.inside, activeCwds, rules)
+		const nestedInherited = sawProcSearchRoot || cmdMentionsProc
+		const inside = visitCommands(cmd.inside, activeCwds, rules, nestedInherited)
 		if (inside !== undefined) return inside
-		const held = visitCommands(cmd.holds, activeCwds, rules)
+		const held = visitCommands(cmd.holds, activeCwds, rules, nestedInherited)
 		if (held !== undefined) return held
+		if (cmdMentionsProc) sawProcSearchRoot = true
 	}
 	return undefined
 }

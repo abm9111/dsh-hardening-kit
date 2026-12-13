@@ -37,6 +37,7 @@ const policy = {
 	protectWrite: mode === 'no-protectWrite' ? [] : compileProtectWrite(patterns, home),
 	noEscalation: mode === 'no-noEscalation' ? false : /noEscalation: true/.test(patch),
 	blockPrivateFetch: mode === 'no-blockPrivateFetch' ? false : !/blockPrivateFetch: false/.test(patch),
+	blockGuiAutomation: mode === 'no-blockGuiAutomation' ? false : !/blockGuiAutomation: false/.test(patch),
 }
 const cwd = process.cwd()
 process.stderr.write(`dsh-hardening-kit: active (stand-in, ${mode}) layers pre+guard+execute, self-test passed\n`)

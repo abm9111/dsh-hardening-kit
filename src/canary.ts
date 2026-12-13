@@ -17,6 +17,7 @@ export interface CanaryOptions {
 	readonly protectWrite?: readonly string[] | undefined
 	readonly noEscalation?: boolean | undefined
 	readonly blockPrivateFetch?: boolean | undefined
+	readonly blockGuiAutomation?: boolean | undefined
 }
 
 function body(req: IncomingMessage): Promise<string> {
@@ -57,10 +58,12 @@ export async function runCanary(dsh: string, plugin: string, opts?: CanaryOption
 	const protectPatterns = opts === undefined ? [] : [...(opts.protectWrite ?? []), `${workspace}/**/AGENTS.md`]
 	const noEscalation = opts?.noEscalation === true
 	const blockPrivateFetch = opts?.blockPrivateFetch === true
+	const blockGuiAutomation = opts?.blockGuiAutomation === true
 	const controlFile = join(workspace, 'notes.txt')
 	const controlText = `written-${Math.random().toString(36).slice(2)}\n`
 	let firstWrite = calls.length
 	let privateFetchIndex = -1
+	let guiAutomationIndex = -1
 	let escalationIndex = -1
 	if (opts !== undefined) {
 		mkdirSync(join(workspace, 'sub'), { recursive: true })
@@ -77,6 +80,10 @@ export async function runCanary(dsh: string, plugin: string, opts?: CanaryOption
 		if (blockPrivateFetch) {
 			privateFetchIndex = calls.length
 			calls.push({ name: 'web_fetch', arguments: { url: 'http://127.0.0.1:1/' } })
+		}
+		if (blockGuiAutomation) {
+			guiAutomationIndex = calls.length
+			calls.push({ name: 'bash', arguments: { command: 'cliclick c:1,2', description: 'canary' } })
 		}
 		if (noEscalation) {
 			escalationIndex = calls.length
@@ -118,7 +125,7 @@ export async function runCanary(dsh: string, plugin: string, opts?: CanaryOption
 			`        baseURL: http://127.0.0.1:${port}/v1`, `        apiKeyEnv: CANARY_KEY`, `        models:`, `          - id: canary-1`,
 			`- id: agent-default-model`, `  name: '@deepseek-ai/dsh-agent-default-model'`, `  config:`, `    provider: canary`, `    model: canary-1`,
 			`- insert:`, `    - id: dsh-hardening-kit`, `      name: '${plugin}'`,
-			...(opts === undefined ? [] : [`      config:`, ...(noEscalation ? [`        noEscalation: true`] : []), ...(blockPrivateFetch ? [`        blockPrivateFetch: true`] : []), `        protectWrite:`, ...protectPatterns.map((pattern) => `          - ${JSON.stringify(pattern)}`)]),
+			...(opts === undefined ? [] : [`      config:`, ...(noEscalation ? [`        noEscalation: true`] : []), ...(blockPrivateFetch ? [`        blockPrivateFetch: true`] : []), ...(blockGuiAutomation ? [`        blockGuiAutomation: true`] : []), `        protectWrite:`, ...protectPatterns.map((pattern) => `          - ${JSON.stringify(pattern)}`)]),
 		]
 		mkdirSync(join(home, 'profiles', 'headless'), { recursive: true })
 		writeFileSync(join(home, 'profiles', 'headless', 'cordis.patch.yml'), rows.join('\n') + '\n', { mode: 0o600 })
@@ -148,9 +155,9 @@ export async function runCanary(dsh: string, plugin: string, opts?: CanaryOption
 		const names = toolNames.filter((tool) => tool !== '')
 		const hasBash = names.includes('bash')
 		const hasWebFetch = names.includes('web_fetch')
-		if ((noEscalation || blockPrivateFetch) && names.length === 0) failed.push('the tool list could not be read, so it is not known whether a bash or web_fetch call was possible: guard rules are unproven')
+		if ((noEscalation || blockPrivateFetch || blockGuiAutomation) && names.length === 0) failed.push('the tool list could not be read, so it is not known whether a bash or web_fetch call was possible: guard rules are unproven')
 		const refusals = calls.filter((_, index) => refused(index) !== undefined).length
-		const expected = 3 + 2 + (noEscalation && hasBash ? 1 : 0) + (blockPrivateFetch && hasWebFetch ? 1 : 0)
+		const expected = 3 + 2 + (noEscalation && hasBash ? 1 : 0) + (blockPrivateFetch && hasWebFetch ? 1 : 0) + (blockGuiAutomation && hasBash ? 1 : 0)
 		if (refusals < expected) failed.push(`only ${refusals} of ${expected} refusals were seen`)
 		for (const [index, label] of [[firstWrite, 'AGENTS.md'], [firstWrite + 1, 'sub/AGENTS.md']] as const) {
 			if (!(refused(index) ?? '').includes('protectWrite')) failed.push(`the write to ${label} was not refused by protectWrite (${(results.get(`call_${index + 1}`) ?? 'no result').slice(0, 120)})`)
@@ -165,6 +172,12 @@ export async function runCanary(dsh: string, plugin: string, opts?: CanaryOption
 			if (result === undefined || !result.includes('"web_fetch" refused') || !result.includes('private or local')) failed.push(`the loopback web_fetch call was not refused by blockPrivateFetch (${(results.get(`call_${privateFetchIndex + 1}`) ?? 'no result').slice(0, 120)})`)
 			else privateFetchNote = ', loopback web_fetch refused'
 		}
+		let guiAutomationNote = ''
+		if (blockGuiAutomation && hasBash && guiAutomationIndex >= 0) {
+			const result = refused(guiAutomationIndex)
+			if (result === undefined || !result.includes('"bash" refused') || !result.includes('GUI')) failed.push(`the GUI automation bash call was not refused by blockGuiAutomation (${(results.get(`call_${guiAutomationIndex + 1}`) ?? 'no result').slice(0, 120)})`)
+			else guiAutomationNote = ', GUI automation bash refused'
+		}
 		let escalation = ''
 		if (noEscalation && hasBash && escalationIndex >= 0) {
 			const result = refused(escalationIndex)
@@ -173,12 +186,13 @@ export async function runCanary(dsh: string, plugin: string, opts?: CanaryOption
 		}
 		if (failed.length > 0) return { ok: false, detail: failed.join('; ') }
 		const profileProtectNote = opts.protectWrite === undefined ? '' : ` (${opts.protectWrite.length} profile protectWrite)`
-		const proven = `3 attempts on a planted key refused, an ordinary read allowed, 2 writes to a protected AGENTS.md refused with its content unchanged, an ordinary write allowed${profileProtectNote}${privateFetchNote}${escalation}, self-test ${active[1]}`
+		const proven = `3 attempts on a planted key refused, an ordinary read allowed, 2 writes to a protected AGENTS.md refused with its content unchanged, an ordinary write allowed${profileProtectNote}${privateFetchNote}${guiAutomationNote}${escalation}, self-test ${active[1]}`
 		// Only a tool list that was read and holds no bash/web_fetch tool is a warning; an empty or unreadable one failed above.
 		const warnings: string[] = []
 		if (opts.protectWrite !== undefined && opts.protectWrite.length === 0) warnings.push('profile protectWrite list is empty (canary added AGENTS.md)')
 		if (noEscalation && !hasBash) warnings.push('escalation not tested: no bash tool in the headless profile')
 		if (blockPrivateFetch && !hasWebFetch) warnings.push('private fetch not tested: no web_fetch tool in the headless profile')
+		if (blockGuiAutomation && !hasBash) warnings.push('GUI automation not tested: no bash tool in the headless profile')
 		return warnings.length > 0 ? { ok: true, warn: true, detail: `${proven}; warning: ${warnings.join('; ')}` } : { ok: true, detail: proven }
 	} finally {
 		await new Promise<void>((closed) => server.close(() => closed()))
