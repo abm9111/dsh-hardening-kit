@@ -351,13 +351,13 @@ function analyzeBraceSpan(item: string, span: OuterBraceSpan): AnalyzedBraceSpan
 	if (!hasProc) {
 		for (const tok of foldedInner.split(/[/,{}\s]+/)) {
 			if (tok === '') continue
-			if (tok === '*' || (tok.length <= 16 && leafMatches(tok, 'proc'))) {
+			if (leafMatches(tok, 'proc')) {
 				hasProc = true
 				break
 			}
 		}
 	}
-	if (!hasProc && hasInnerConcat && /[p*?[]|\.\./.test(foldedInner)) {
+	if (!hasProc && hasInnerConcat && /[p*?[]|[a-z]\.\.[a-z]/.test(foldedInner)) {
 		hasProc = true
 	}
 	let hasZeroDepth = false
@@ -393,11 +393,7 @@ function hasSensitiveLeafInItem(
 	if (hasSensitiveLeafSeg(collapsedStar) || (collapsedSlashStar !== collapsedStar && hasSensitiveLeafSeg(collapsedSlashStar))) return true
 	for (const tok of fold(item).split(/[/,{}\s]+/)) {
 		if (tok === '') continue
-		if (
-			tok === '*' ||
-			(tok.length <= 16 &&
-				(leafMatches(tok, 'environ') || leafMatches(tok, 'fd') || leafMatches(tok, 'map_files') || leafMatches(tok, 'mem')))
-		) {
+		if (leafMatches(tok, 'environ') || leafMatches(tok, 'fd') || leafMatches(tok, 'map_files') || leafMatches(tok, 'mem')) {
 			return true
 		}
 	}
@@ -409,7 +405,21 @@ function hasSensitiveLeafInItem(
 	return false
 }
 
-function collapseRemainingBraces(item: string, inProcCwd = false): readonly string[] {
+function canReachProcRoot(item: string, firstSpan: OuterBraceSpan, hasTraversal: boolean, inProcCwd: boolean): boolean {
+	if (hasTraversal) return true
+	const rawHead = item.slice(0, firstSpan.start)
+	const headNorm = fold(stripFirmlink(stripOpenPrefixes(rawHead.replace(/\/+/g, '/'))))
+	if (!headNorm.startsWith('/')) return true
+	const headParts = headNorm.split('/')
+	if (headParts.length <= 2) return true
+	const seg1 = headParts[1] ?? ''
+	if (leafMatches(seg1, 'proc')) {
+		return headParts.length <= 3 || isProcPidSegment(headParts[2] ?? '')
+	}
+	return inProcCwd && headNorm === ''
+}
+
+function collapseRemainingBraces(item: string, inProcCwd = false, inProcTree = false): readonly string[] {
 	const rawSpans = findOuterBraceSpans(item)
 	if (rawSpans.length === 0) return [item]
 	const spans = rawSpans.map((span) => analyzeBraceSpan(item, span))
@@ -429,17 +439,25 @@ function collapseRemainingBraces(item: string, inProcCwd = false): readonly stri
 			const f = fold(seg)
 			return f !== '' && f !== '*' && leafMatches(f, 'proc')
 		})
+	const hasZeroDepth = spans.some((span) => span.hasZeroDepth)
+	const hasDotDot = /(?:^|[/,{}\s])\.\.(?:$|[/,{}\s])/.test(item) || spans.some((span) => span.hasDotDot)
+	const hasSplitDotDot =
+		/(?:\.\{|\}\.)/.test(item) ||
+		(hasZeroDepth && item.includes('}{')) ||
+		(item.includes('}{') && /(?:^|[/,{}\s])\.(?:$|[/,{}\s])/.test(item))
+	const hasTraversal = hasDotDot || hasSplitDotDot
 	const mentionsProc =
 		inProcCwd ||
+		(inProcTree && hasTraversal) ||
 		hasPlainProc ||
 		spans.some((span) => span.hasProc) ||
 		fold(item).includes('proc') ||
 		segMatchesProc(collapsedStar) ||
 		(hasSlashSpan && segMatchesProc(collapsedSlashStar))
-	const hasZeroDepth = spans.some((span) => span.hasZeroDepth)
-	const hasDotDot = /(?:^|[/,{}\s])\.\.(?:$|[/,{}\s])/.test(item) || spans.some((span) => span.hasDotDot)
-	if (mentionsProc) {
-		if (hasSlashSpan || hasDotDot || hasZeroDepth || inProcCwd) {
+	const firstSpan = spans[0]
+	const reachesProcRoot = firstSpan !== undefined && canReachProcRoot(item, firstSpan, hasTraversal, inProcCwd)
+	if (mentionsProc && reachesProcRoot) {
+		if (hasSlashSpan || hasTraversal || hasZeroDepth || inProcCwd) {
 			if (hasSensitiveLeafInItem(item, spans, collapsedStar, collapsedSlashStar)) out.add('/proc/1/environ')
 			out.add('/proc')
 		}
@@ -450,7 +468,7 @@ function collapseRemainingBraces(item: string, inProcCwd = false): readonly stri
 	return [...out]
 }
 
-function expandBraceSegment(raw: string, inProcCwd = false): readonly string[] {
+function expandBraceSegment(raw: string, inProcCwd = false, inProcTree = false): readonly string[] {
 	if (!raw.includes('{') || (!raw.includes(',') && !raw.includes('..'))) return [raw]
 	let variants = [raw]
 	for (let pass = 0; pass < 4; pass += 1) {
@@ -474,28 +492,37 @@ function expandBraceSegment(raw: string, inProcCwd = false): readonly string[] {
 					(prefix.includes('{') && findOuterBraceSpans(prefix).length > 0) ||
 					(suffix.includes('{') && findOuterBraceSpans(suffix).length > 0)
 				if (hasSiblingBraces) {
-					next.push(...collapseRemainingBraces(item, inProcCwd))
+					next.push(...collapseRemainingBraces(item, inProcCwd, inProcTree))
 				} else {
 					const rawAlts = body.split(',')
 					if (next.length + rawAlts.length <= 512 && rawAlts.length * (prefix.length + suffix.length) <= 65_536) {
 						for (const alt of rawAlts) next.push(`${prefix}${alt}${suffix}`)
 					} else {
-						next.push(...collapseRemainingBraces(item, inProcCwd))
+						next.push(...collapseRemainingBraces(item, inProcCwd, inProcTree))
 					}
 				}
 			} else {
-				next.push(...collapseRemainingBraces(item, inProcCwd))
+				next.push(...collapseRemainingBraces(item, inProcCwd, inProcTree))
 			}
 		}
 		variants = next
 		if (!expanded) break
 	}
-	return variants.flatMap((item) => (findInnerBrace(item) === undefined ? [item] : collapseRemainingBraces(item, inProcCwd)))
+	return variants.flatMap((item) => (findInnerBrace(item) === undefined ? [item] : collapseRemainingBraces(item, inProcCwd, inProcTree)))
 }
 
 function resolveProcTokens(raw: string, cwds: readonly string[], rules: GuardRules): string[] {
 	const bases = cwds.length > 0 ? cwds : [rules.home]
-	const inProcCwd = bases.some((cwd) => fold(normalizeProcPath(cwd)).startsWith('/proc'))
+	const inProcCwd = bases.some((cwd) => {
+		const norm = normalizeProcPath(cwd)
+		return isProcSearchRoot(norm) || isSensitiveProcPath(norm)
+	})
+	const inProcTree =
+		inProcCwd ||
+		bases.some((cwd) => {
+			const norm = fold(normalizeProcPath(cwd))
+			return norm === '/proc' || norm.startsWith('/proc/')
+		})
 	const out: string[] = []
 	const pushNorm = (rawPath: string): void => {
 		const norm = normalizeProcPath(rawPath)
@@ -504,7 +531,7 @@ function resolveProcTokens(raw: string, cwds: readonly string[], rules: GuardRul
 			out.push(normalizeProcPath(norm.replaceAll(UNKNOWN, '')))
 		}
 	}
-	for (const branch of expandBraceSegment(raw, inProcCwd)) {
+	for (const branch of expandBraceSegment(raw, inProcCwd, inProcTree)) {
 		const expanded = expandHome(branch, rules.home)
 		const rawCandidates = [expanded]
 		if (/^~[^/\s]+\//.test(branch)) {
@@ -562,6 +589,25 @@ export function refuseProcEnvironSearchRoot(path: string, cwds: readonly string[
 	return undefined
 }
 
+function stripFileUri(raw: string): string | undefined {
+	if (!/^file:\/\//i.test(raw)) return undefined
+	const afterScheme = raw.slice('file://'.length)
+	let pathPart: string
+	if (afterScheme.startsWith('/')) {
+		pathPart = afterScheme
+	} else {
+		const slash = afterScheme.indexOf('/')
+		if (slash < 0) return undefined
+		pathPart = afterScheme.slice(slash)
+	}
+	const stripped = pathPart.split(/[?#]/, 1)[0] ?? pathPart
+	try {
+		return decodeURIComponent(stripped)
+	} catch {
+		return stripped
+	}
+}
+
 function procCandidates(word: string): string[] {
 	const out = [word]
 	const eq = word.indexOf('=')
@@ -574,6 +620,10 @@ function procCandidates(word: string): string[] {
 		if (slash > 1 && /^-[A-Za-z0-9]+$/.test(word.slice(0, slash))) {
 			out.push(word.slice(slash))
 		}
+	}
+	for (const candidate of [...out]) {
+		const uriPath = stripFileUri(candidate)
+		if (uriPath !== undefined && uriPath !== '') out.push(uriPath)
 	}
 	return out
 }
@@ -905,6 +955,13 @@ function checkRecursiveProcSearch(bin: string, argv: readonly string[], cwds: re
 				i += 1
 			} else if (arg.startsWith('--regexp=') || arg.startsWith('--file=')) {
 				sawExplicitPattern = true
+			} else if ((bin === 'rg' || bin === 'ack') && arg === '--files') {
+				sawExplicitPattern = true
+			} else if (bin === 'ag' && arg === '--file-search-regex') {
+				sawExplicitPattern = true
+				i += 1
+			} else if (bin === 'ag' && arg.startsWith('--file-search-regex=')) {
+				sawExplicitPattern = true
 			} else if (!arg.includes('=') && GREP_VALUE_LONG.has(arg)) {
 				i += 1
 			}
@@ -914,6 +971,11 @@ function checkRecursiveProcSearch(bin: string, argv: readonly string[], cwds: re
 			for (let j = 1; j < arg.length; j += 1) {
 				const ch = arg[j] ?? ''
 				if (ch === 'e' || ch === 'f') {
+					sawExplicitPattern = true
+					if (j + 1 === arg.length) i += 1
+					break
+				}
+				if ((bin === 'ag' || bin === 'ack') && ch === 'g') {
 					sawExplicitPattern = true
 					if (j + 1 === arg.length) i += 1
 					break
@@ -945,22 +1007,82 @@ function checkRecursiveProcSearch(bin: string, argv: readonly string[], cwds: re
 const GDB_BINS = new Set(['gdb', 'gdb-multiarch', 'cgdb'])
 const GDB_VALUE_FLAGS = new Set(['-x', '--command', '-cd', '-d', '--directory', '-se', '-s', '--symbols', '-e', '--exec', '-c', '--core', '-b'])
 const GDB_CMD_ATTACH_RE = /\b(?:attach|gcore)\b/i
-const GDB_MEM_TOKEN_RE = /\/mem\b/i
-
-function hasGdbAttach(text: string): boolean {
-	if (GDB_CMD_ATTACH_RE.test(text)) return true
-	if (!GDB_MEM_TOKEN_RE.test(text)) return false
-	for (const token of text.split(/[\s"'`]+/)) {
-		const lower = token.toLowerCase()
-		const procIdx = lower.indexOf('/proc/')
-		if (procIdx >= 0 && GDB_MEM_TOKEN_RE.test(lower.slice(procIdx + 6))) return true
-	}
-	return false
-}
+const DEBUGGER_PROC_LEAF_RE = /\/(?:environ|fd|map_files|mem)(?:\b|\/)/i
+const GDB_SHELL_LINE_RE = /^\s*(?:shell\s+|!)(.+)$/i
+const LLDB_SHELL_LINE_RE = /^\s*(?:platform\s+shell|shell)\s+(.+)$/i
 const LLDB_ATTACH_RE = /\bprocess\s+attach\b|\battach\b/i
 const XARGS_SENSITIVE_LEAF_RE = /(?:^|\/)(?:environ|fd|map_files|mem)(?:$|\/)/i
 
-function checkProcessDumpCommand(bin: string, cmd: SimpleCommand): string | undefined {
+function hasDebuggerProcRead(text: string): boolean {
+	const checkText = (src: string): boolean => {
+		if (!DEBUGGER_PROC_LEAF_RE.test(src)) return false
+		for (const token of src.split(/[\s"'`(),;]+/)) {
+			const lower = token.toLowerCase()
+			const procIdx = lower.indexOf('/proc/')
+			if (procIdx >= 0 && DEBUGGER_PROC_LEAF_RE.test(lower.slice(procIdx + 6))) return true
+		}
+		return false
+	}
+	if (checkText(text)) return true
+	if (text.includes('"') || text.includes("'") || text.includes('+')) {
+		const collapsed = collapseStringConcat(text).replace(/(?:\/\.)+(?=\/)/g, '')
+		if (checkText(collapsed)) return true
+		if (INLINE_PROC_LITERAL_RE.test(collapsed) && INLINE_ENVIRON_LITERAL_RE.test(collapsed)) return true
+	}
+	return false
+}
+
+function hasDebuggerShellBypass(
+	text: string,
+	shellRe: RegExp,
+	cwds: readonly string[],
+	rules: GuardRules,
+	debuggerDepth: number,
+): boolean {
+	if (debuggerDepth >= 2) return false
+	for (const line of text.split(/\r?\n/)) {
+		const m = shellRe.exec(line)
+		const shellCmd = m?.[1]?.trim()
+		if (shellCmd === undefined || shellCmd === '') continue
+		const sub = readCommands(shellCmd, rules, cwds)
+		if (sub === undefined) return true
+		const why = visitCommands(
+			sub,
+			cwds,
+			rules,
+			new Set<SimpleCommand>(),
+			false,
+			LEGACY_STANDALONE_ASSIGN_RE.test(shellCmd),
+			false,
+			false,
+			[],
+			false,
+			debuggerDepth + 1,
+		)
+		if (why !== undefined) return true
+	}
+	return false
+}
+
+function hasGdbAttach(text: string, cwds: readonly string[], rules: GuardRules, debuggerDepth: number): boolean {
+	if (GDB_CMD_ATTACH_RE.test(text)) return true
+	if (hasDebuggerProcRead(text)) return true
+	return hasDebuggerShellBypass(text, GDB_SHELL_LINE_RE, cwds, rules, debuggerDepth)
+}
+
+function hasLldbAttach(text: string, cwds: readonly string[], rules: GuardRules, debuggerDepth: number): boolean {
+	if (LLDB_ATTACH_RE.test(text)) return true
+	if (hasDebuggerProcRead(text)) return true
+	return hasDebuggerShellBypass(text, LLDB_SHELL_LINE_RE, cwds, rules, debuggerDepth)
+}
+
+function checkProcessDumpCommand(
+	bin: string,
+	cmd: SimpleCommand,
+	cwds: readonly string[],
+	rules: GuardRules,
+	debuggerDepth = 0,
+): string | undefined {
 	const argv = cmd.argv
 	const inlineStdin = [...cmd.redirects.filter((r) => r.op === '<<<').map((r) => r.target), ...cmd.stdin]
 	if (bin === 'gcore') {
@@ -980,11 +1102,11 @@ function checkProcessDumpCommand(bin: string, cmd: SimpleCommand): string | unde
 			}
 			if (!afterDash && (arg === '-ex' || arg === '--eval-command' || arg === '-iex' || arg === '--init-eval-command')) {
 				const script = argv[i + 1] ?? ''
-				if (hasGdbAttach(script)) return 'a debugger command attaching to a process or dumping memory'
+				if (hasGdbAttach(script, cwds, rules, debuggerDepth)) return 'a debugger command attaching to a process or dumping memory'
 				i += 1
 				continue
 			}
-			if (!afterDash && (arg.startsWith('--eval-command=') || arg.startsWith('--init-eval-command=')) && hasGdbAttach(arg.slice(arg.indexOf('=') + 1))) {
+			if (!afterDash && (arg.startsWith('--eval-command=') || arg.startsWith('--init-eval-command=')) && hasGdbAttach(arg.slice(arg.indexOf('=') + 1), cwds, rules, debuggerDepth)) {
 				return 'a debugger command attaching to a process or dumping memory'
 			}
 			if (!afterDash && GDB_VALUE_FLAGS.has(arg)) { i += 1; continue }
@@ -995,7 +1117,7 @@ function checkProcessDumpCommand(bin: string, cmd: SimpleCommand): string | unde
 		if (!hasArgsFlag && second !== undefined && (/^\d+$/.test(second) || second === UNKNOWN)) {
 			return 'a debugger command attaching to a process or dumping memory'
 		}
-		if (inlineStdin.some((body) => hasGdbAttach(body))) {
+		if (inlineStdin.some((body) => hasGdbAttach(body, cwds, rules, debuggerDepth))) {
 			return 'a debugger command attaching to a process or dumping memory'
 		}
 		return undefined
@@ -1018,15 +1140,15 @@ function checkProcessDumpCommand(bin: string, cmd: SimpleCommand): string | unde
 			}
 			if (arg === '-o' || arg === '--one-line' || arg === '-O' || arg === '--one-line-before-file') {
 				const script = argv[i + 1] ?? ''
-				if (LLDB_ATTACH_RE.test(script)) return 'a debugger command attaching to a process'
+				if (hasLldbAttach(script, cwds, rules, debuggerDepth)) return 'a debugger command attaching to a process'
 				i += 1
 				continue
 			}
-			if ((arg.startsWith('--one-line=') || arg.startsWith('--one-line-before-file=')) && LLDB_ATTACH_RE.test(arg.slice(arg.indexOf('=') + 1))) {
+			if ((arg.startsWith('--one-line=') || arg.startsWith('--one-line-before-file=')) && hasLldbAttach(arg.slice(arg.indexOf('=') + 1), cwds, rules, debuggerDepth)) {
 				return 'a debugger command attaching to a process'
 			}
 		}
-		if (inlineStdin.some((body) => LLDB_ATTACH_RE.test(body))) {
+		if (inlineStdin.some((body) => hasLldbAttach(body, cwds, rules, debuggerDepth))) {
 			return 'a debugger command attaching to a process'
 		}
 	}
@@ -1174,6 +1296,7 @@ function visitCommands(
 	inheritedPipeLeaf: boolean,
 	inheritedXargsPlaceholders: readonly string[],
 	inheritedInXargs: boolean,
+	debuggerDepth = 0,
 ): string | undefined {
 	const unvisited = commands.filter((cmd) => !visited.has(cmd))
 	if (unvisited.length === 0) return undefined
@@ -1272,7 +1395,7 @@ function visitCommands(
 					}
 				}
 			} else {
-				const dumpWhy = checkProcessDumpCommand(effectiveBin, effectiveCmd)
+				const dumpWhy = checkProcessDumpCommand(effectiveBin, effectiveCmd, cmdCwds, rules, debuggerDepth)
 				if (dumpWhy !== undefined) return dumpWhy
 				const searchWhy = checkRecursiveProcSearch(effectiveBin, effectiveArgv, cmdCwds, rules)
 				if (searchWhy !== undefined) return searchWhy
@@ -1303,6 +1426,7 @@ function visitCommands(
 			pipedFromPrevLeaf,
 			placeholders,
 			inheritedInXargs,
+			debuggerDepth,
 		)
 		if (inside !== undefined) return inside
 		const heldPipeProc = pipedFromPrevProc || (inXargs && cmdMentions.proc)
@@ -1318,6 +1442,7 @@ function visitCommands(
 			heldPipeLeaf,
 			placeholders,
 			inXargs,
+			debuggerDepth,
 		)
 		if (held !== undefined) return held
 		while (groupPipeStack[groupPipeStack.length - 1]?.end === cmd) {

@@ -375,7 +375,8 @@ const REFUSED_COMMANDS = [
 	`cat /tmp/{../../../pr,${Array.from({ length: 33 }, (_, i) => `x${i}`).join(',')}}{oc/1/enviro,b}n`,
 	`cat /tmp/{../../../p,${Array.from({ length: 33 }, (_, i) => `x${i}`).join(',')}}r{oc/,b}1/environ`,
 	`cat /tmp/{../../../p,${Array.from({ length: 520 }, (_, i) => `x${i}`).join(',')}}r{oc/1/enviro,b}n`,
-	`cat /tmp/p{roc/1/enviro,${Array.from({ length: 520 }, (_, i) => `x${i}`).join(',')}}n`,
+	`cat /tmp/../p{roc/1/enviro,${Array.from({ length: 520 }, (_, i) => `x${i}`).join(',')}}n`,
+	`cat /p{roc/1/enviro,${Array.from({ length: 520 }, (_, i) => `x${i}`).join(',')}}n`,
 	`cat /tmp/{../../../pr,${Array.from({ length: 33 }, (_, i) => `x${i}`).join(',')}}{oc/1/f,b}{d/0,c}`,
 	`cat /tmp/{../../../pr,${Array.from({ length: 33 }, (_, i) => `x${i}`).join(',')}}{oc/1/f,b}{d/,c}0`,
 	`find /tmp/{.,${Array.from({ length: 520 }, (_, i) => `x${i}`).join(',')}}./proc -name environ`,
@@ -393,6 +394,23 @@ const REFUSED_COMMANDS = [
 	`find /tmp/{../../../*,${Array.from({ length: 520 }, (_, i) => `x${i}`).join(',')}} -name environ`,
 	`cat /tmp/{{../../pr,${Array.from({ length: 33 }, (_, i) => `x${i}`).join(',')}}{oc/1/f,b}{d/,c},y}0`,
 	`cat /tmp/{../../../proc/1/f?,${Array.from({ length: 520 }, (_, i) => `x${i}`).join(',')}}/0`,
+	`cat /tmp/{../../../[p-p][r-r][o-o][c-c]/1/environ,${Array.from({ length: 520 }, (_, i) => `x${i}`).join(',')}}`,
+	`find /tmp/{../../../[p-p][r-r][o-o][c-c]/1,${Array.from({ length: 520 }, (_, i) => `x${i}`).join(',')}} -name environ`,
+	`cat /tmp/{../../../p****************roc/1/environ,${Array.from({ length: 520 }, (_, i) => `x${i}`).join(',')}}`,
+	`cat /tmp/{../../../[o-q]r[n-p][b-d]*,${Array.from({ length: 520 }, (_, i) => `x${i}`).join(',')}}/1/environ`,
+	`cat /tmp/{{../../[p-p][r-r][o-o][c-c]/1/environ,${Array.from({ length: 520 }, (_, i) => `x${i}`).join(',')}},y}`,
+	'curl file:///proc/1/environ',
+	'curl file://localhost/proc/1/environ',
+	'curl -s file:///proc/self/environ',
+	'curl file:///proc/1/%65nviron',
+	'curl --url=file:///proc/1/environ',
+	'gdb -batch -ex "shell cat /proc/1/environ"',
+	'gdb -batch -ex "shell ps -Eww"',
+	'gdb -batch -ex "python open(\\"/proc/1/environ\\").read()"',
+	'lldb -o "platform shell cat /proc/1/environ"',
+	'lldb -o "platform shell ps -Eww"',
+	'rg --files /proc',
+	'ag -g environ /proc',
 ]
 
 const ALLOWED_COMMANDS = [
@@ -483,6 +501,13 @@ const ALLOWED_COMMANDS = [
 	'(echo /proc/1; echo ok) && echo src | xargs find -name environ',
 	'echo /proc/1 | (X=1) && xargs find -name environ <<< src',
 	'(echo /proc | (echo ok); (xargs find -name environ <<< src))',
+	'curl file:///tmp/index.html',
+	'curl file:///proc/cpuinfo',
+	'rg --files src/',
+	"ag -g '*.ts' src/",
+	"rg -g '*.ts' '/proc' src/",
+	'gdb -batch -ex "shell ls"',
+	'lldb -b -o "bt" ./a.out',
 ]
 
 test('refuseProcessEnvDump catches ps environment flags and /proc/*/environ reads', () => {
@@ -534,6 +559,34 @@ test('refuseProcessEnvDump catches ps environment flags and /proc/*/environ read
 	)
 	assert.equal(
 		refuseProcessEnvDump(`cat /tmp/../{proc,${Array.from({ length: 600 }, (_, i) => `x${i}`).join(',')}}/1/status`, rules, [work]),
+		undefined,
+	)
+	assert.equal(refuseProcessEnvDump('cat /tmp/{src/a,v{1..40}}', rules, [work]), undefined)
+	assert.equal(refuseProcessEnvDump("find /tmp/{src/a,v{1..40}} -name '*.ts'", rules, [work]), undefined)
+	assert.equal(refuseProcessEnvDump("find /tmp/{.,v{1..40}} -name '*.ts'", rules, [work]), undefined)
+	assert.equal(
+		refuseProcessEnvDump(`cat /tmp/{a/b,*,${Array.from({ length: 520 }, (_, i) => `x${i}`).join(',')}}`, rules, [work]),
+		undefined,
+	)
+	assert.equal(
+		refuseProcessEnvDump(`cat /tmp/{.,*,${Array.from({ length: 520 }, (_, i) => `x${i}`).join(',')}}`, rules, [work]),
+		undefined,
+	)
+	assert.equal(
+		refuseProcessEnvDump(`find /tmp/{a/b,*,${Array.from({ length: 520 }, (_, i) => `x${i}`).join(',')}} -name '*.ts'`, rules, [work]),
+		undefined,
+	)
+	assert.equal(
+		refuseProcessEnvDump(`find /proc/sys/{,${Array.from({ length: 520 }, (_, i) => `x${i}`).join(',')}} -name ip_forward`, rules, [work]),
+		undefined,
+	)
+	assert.equal(
+		refuseProcessEnvDump(`rg ipv4 /proc/sys/{,${Array.from({ length: 520 }, (_, i) => `x${i}`).join(',')}}`, rules, [work]),
+		undefined,
+	)
+	assert.equal(refuseProcessEnvDump("find /tmp/process{,{1..40}} -name '*.ts'", rules, [work]), undefined)
+	assert.equal(
+		refuseProcessEnvDump(`cd /proc/sys && find {.,${Array.from({ length: 520 }, (_, i) => `x${i}`).join(',')}} -name ip_forward`, rules, [work]),
 		undefined,
 	)
 })
