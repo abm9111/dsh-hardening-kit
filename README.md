@@ -1,5 +1,6 @@
 # dsh-hardening-kit
 
+[![npm version](https://img.shields.io/npm/v/dsh-hardening-kit)](https://www.npmjs.com/package/dsh-hardening-kit)
 [![upstream](https://github.com/abm9111/dsh-hardening-kit/actions/workflows/upstream.yml/badge.svg)](https://github.com/abm9111/dsh-hardening-kit/actions/workflows/upstream.yml)
 
 Fail-closed hardening for [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (DSH):
@@ -15,33 +16,34 @@ Fail-closed hardening for [DeepSeek Harness](https://github.com/deepseek-ai/deep
 - **`examples/privacy.patch.yml`**, profile rows that turn DSH's uploads and telemetry off and start new sessions in
   `workspace-write`.
 
-Status: v0.2.0. Tested daily and on every push in CI against real DSH (`latest`, `next`, and `alpha`) on macOS and Ubuntu 24.04 (unit tests, real-DSH end-to-end suite, and OS sandbox), plus Node 24 LTS. Currently installed from a git checkout (not yet published to npm).
+Status: v0.2.0 (published on [npm](https://www.npmjs.com/package/dsh-hardening-kit)). Tested daily and on every push in CI against real DSH (`latest`, `next`, and `alpha`) on macOS and Ubuntu 24.04 (unit tests, real-DSH end-to-end suite, and OS sandbox), plus Node 24 LTS.
 
 ## Quick Start (60 seconds)
 
 Requires Node 24.9+ (matching DSH).
 
 ```sh
-git clone https://github.com/abm9111/dsh-hardening-kit.git
-cd dsh-hardening-kit
-npm ci --ignore-scripts && npm run build
-
 # 1. Read-only audit of your existing DSH profile (makes no changes)
-node lib/bin/harden-check.js --dsh "$(command -v dsh)" --profile web
+npx -p dsh-hardening-kit harden-check --dsh "$(command -v dsh)" --profile web
 ```
 
 A stock DSH `web` profile reports 7 failures (no guard, four telemetry senders, two DeepSeek request fields). To close all 7:
 
-1. Merge `examples/privacy.patch.yml` into `~/.dsh/profiles/web/cordis.patch.yml` and mount the plugin:
+1. Install globally (or see **Install (from a checkout)** below):
+   ```sh
+   npm install -g dsh-hardening-kit
+   echo "$(npm root -g)/dsh-hardening-kit/lib/index.js"
+   ```
+2. Merge `examples/privacy.patch.yml` (from `$(npm root -g)/dsh-hardening-kit/examples/privacy.patch.yml`) into `~/.dsh/profiles/web/cordis.patch.yml` and mount the plugin path printed above:
    ```yaml
    - insert:
        - id: dsh-hardening-kit
-         name: '/absolute/path/to/dsh-hardening-kit/lib/index.js'
+         name: '/path/from/npm-root-g/dsh-hardening-kit/lib/index.js'
    ```
-2. Start DSH fail-closed through the launcher and re-run the audit:
+3. Start DSH fail-closed through the launcher and re-run the audit:
    ```sh
-   node lib/bin/dsh-guarded.js -- dsh --profile web --no-open
-   node lib/bin/harden-check.js --dsh "$(command -v dsh)" --profile web
+   dsh-guarded -- dsh --profile web --no-open
+   harden-check --dsh "$(command -v dsh)" --profile web
    ```
 
 ## Why
