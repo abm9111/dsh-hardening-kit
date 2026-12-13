@@ -1067,7 +1067,7 @@ function readSegment(words: readonly string[], state: ReadState, depth: number, 
 				const word = words[at] ?? ''
 				if (name === 'env') {
 					const runEnvSplit = (attached: string | undefined): string | undefined => {
-						const outerPrefix = words.slice(first, at)
+						const outerPrefix = prefixEnd > 0 && prefixEnd < words.length ? [...words.slice(0, prefixEnd), ...words.slice(first, at)] : words.slice(first, at)
 						const outerVia = [...via]
 						const line = [attached ?? words[at + 1] ?? '', ...words.slice(at + (attached === undefined ? 2 : 1)).map(shellQuote)].join(' ')
 						const beforeSink = state.sink?.out.length ?? 0
@@ -1404,7 +1404,7 @@ function braceAlternatives(pattern: string): string[] {
 }
 
 /** Glob match in O(pattern × name) time: `*` and `?` and `[...]`, with one backtrack point (no regex). */
-function globMatch(pattern: string, name: string): boolean {
+export function globMatch(pattern: string, name: string): boolean {
 	let p = 0
 	let n = 0
 	let starP = -1

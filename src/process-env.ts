@@ -1,5 +1,5 @@
 import { posix } from 'node:path'
-import { collapseStringConcat, expandHome, fold, GROUP, readCommands, resolveCandidates, stripFirmlink, stripOpenPrefixes, UNKNOWN, type GuardRules, type SimpleCommand } from './paths.ts'
+import { collapseStringConcat, expandHome, fold, globMatch, GROUP, readCommands, resolveCandidates, stripFirmlink, stripOpenPrefixes, UNKNOWN, type GuardRules, type SimpleCommand } from './paths.ts'
 
 const PS_VALUE_SHORT = new Set(['p', 'o', 'O', 'u', 'U', 'G', 'g', 't', 's', 'k'])
 const PS_VALUE_LONG = new Set([
@@ -58,17 +58,8 @@ function isOpaqueProcPath(normalized: string): boolean {
 	return false
 }
 
-const XARGS_VALUE_FLAGS = new Set([
-	'-n',
-	'-P',
-	'-L',
-	'-d',
-	'-s',
-	'-E',
-	'-e',
-	'-a',
-	'-R',
-	'-S',
+const XARGS_VALUE_SHORT = 'nPLdsEeaRS'
+const XARGS_VALUE_LONG = new Set([
 	'--max-args',
 	'--max-procs',
 	'--max-lines',
@@ -87,25 +78,58 @@ function extractXargsPlaceholders(prefix: readonly string[]): string[] {
 			if (fold(posix.basename(arg)) === 'xargs') inXargs = true
 			continue
 		}
-		if (arg === '--' || !arg.startsWith('-')) break
-		if (arg === '-I' || arg === '-J') {
-			const next = prefix[i + 1]
-			if (next !== undefined && next !== '') {
-				out.add(next)
+		if (arg === '--') {
+			inXargs = false
+			continue
+		}
+		if (!arg.startsWith('-') || arg === '-') {
+			inXargs = fold(posix.basename(arg)) === 'xargs'
+			continue
+		}
+		if (arg.startsWith('--')) {
+			if (arg === '--replace') {
+				out.add('{}')
+			} else if (arg.startsWith('--replace=')) {
+				const val = arg.slice('--replace='.length)
+				out.add(val !== '' ? val : '{}')
+			} else if (!arg.includes('=') && XARGS_VALUE_LONG.has(arg)) {
 				i += 1
 			}
-		} else if ((arg.startsWith('-I') || arg.startsWith('-J') || arg.startsWith('-i')) && arg.length > 2) {
-			out.add(arg.slice(2))
-		} else if (arg === '-i' || arg === '--replace') {
-			out.add('{}')
-		} else if (arg.startsWith('--replace=')) {
-			const val = arg.slice('--replace='.length)
-			out.add(val !== '' ? val : '{}')
-		} else if (XARGS_VALUE_FLAGS.has(arg)) {
-			i += 1
+			continue
+		}
+		for (let j = 1; j < arg.length; j += 1) {
+			const ch = arg[j] ?? ''
+			if (ch === 'I' || ch === 'J') {
+				const tail = arg.slice(j + 1)
+				if (tail !== '') {
+					out.add(tail)
+				} else {
+					const next = prefix[i + 1]
+					if (next !== undefined && next !== '') {
+						out.add(next)
+						i += 1
+					}
+				}
+				break
+			}
+			if (ch === 'i') {
+				const tail = arg.slice(j + 1)
+				out.add(tail !== '' ? tail : '{}')
+				break
+			}
+			if (XARGS_VALUE_SHORT.includes(ch)) {
+				if (j + 1 === arg.length) i += 1
+				break
+			}
 		}
 	}
 	return [...out]
+}
+
+function leafMatches(seg: string, target: string): boolean {
+	if (seg === target) return true
+	if (!seg.includes('*') && !seg.includes('?') && !seg.includes('[')) return false
+	return globMatch(seg, target)
 }
 
 function isSensitiveProcPath(normalized: string): boolean {
@@ -113,12 +137,12 @@ function isSensitiveProcPath(normalized: string): boolean {
 	if (parts[0] !== '' || parts[1] !== 'proc' || parts.length < 4) return false
 	for (let i = 2; i < parts.length - 1; i += 1) {
 		if (!isProcPidSegment(parts[i] ?? '')) continue
-		const next = parts[i + 1]
-		if (next === 'environ' && i + 1 === parts.length - 1) return true
-		if (next === 'fd' || next === 'map_files' || next === 'mem') return true
-		if (next === 'task' && i + 3 < parts.length && isProcPidSegment(parts[i + 2] ?? '')) {
-			const leaf = parts[i + 3]
-			if ((leaf === 'environ' && i + 3 === parts.length - 1) || leaf === 'fd' || leaf === 'map_files' || leaf === 'mem') return true
+		const next = parts[i + 1] ?? ''
+		if (leafMatches(next, 'environ') && i + 1 === parts.length - 1) return true
+		if (leafMatches(next, 'fd') || leafMatches(next, 'map_files') || leafMatches(next, 'mem')) return true
+		if (leafMatches(next, 'task') && i + 3 < parts.length && isProcPidSegment(parts[i + 2] ?? '')) {
+			const leaf = parts[i + 3] ?? ''
+			if ((leafMatches(leaf, 'environ') && i + 3 === parts.length - 1) || leafMatches(leaf, 'fd') || leafMatches(leaf, 'map_files') || leafMatches(leaf, 'mem')) return true
 		}
 	}
 	return false
@@ -127,12 +151,12 @@ function isSensitiveProcPath(normalized: string): boolean {
 function checkProcRootFrom(parts: readonly string[], idx: number, depth: number): boolean {
 	if (idx >= parts.length || !isProcPidSegment(parts[idx] ?? '')) return false
 	if (idx === parts.length - 1) return true
-	const sub = parts[idx + 1]
-	if (sub === 'fd' || sub === 'map_files') return idx + 1 === parts.length - 1
-	if (sub === 'task') return idx + 1 === parts.length - 1 || (idx + 2 === parts.length - 1 && isProcPidSegment(parts[idx + 2] ?? ''))
-	if (sub === 'root') {
+	const sub = parts[idx + 1] ?? ''
+	if (leafMatches(sub, 'fd') || leafMatches(sub, 'map_files')) return idx + 1 === parts.length - 1
+	if (leafMatches(sub, 'task')) return idx + 1 === parts.length - 1 || (idx + 2 === parts.length - 1 && isProcPidSegment(parts[idx + 2] ?? ''))
+	if (leafMatches(sub, 'root')) {
 		if (idx + 1 === parts.length - 1) return true
-		if (depth < 2 && parts[idx + 2] === 'proc') {
+		if (depth < 2 && leafMatches(parts[idx + 2] ?? '', 'proc')) {
 			return idx + 2 === parts.length - 1 || checkProcRootFrom(parts, idx + 3, depth + 1)
 		}
 	}
@@ -147,18 +171,30 @@ function isProcSearchRoot(normalized: string): boolean {
 }
 
 function findInnerBrace(item: string): { start: number; end: number } | undefined {
-	let open = -1
+	const stack: { open: number; hasComma: boolean }[] = []
 	for (let i = 0; i < item.length; i += 1) {
 		const ch = item[i]
 		if (ch === '{') {
-			open = i
-		} else if (ch === '}' && open >= 0) {
-			const comma = item.indexOf(',', open + 1)
-			if (comma > open && comma < i) return { start: open, end: i }
-			open = -1
+			stack.push({ open: i, hasComma: false })
+		} else if (ch === ',') {
+			const top = stack[stack.length - 1]
+			if (top !== undefined) top.hasComma = true
+		} else if (ch === '}') {
+			const top = stack.pop()
+			if (top?.hasComma === true) return { start: top.open, end: i }
 		}
 	}
 	return undefined
+}
+
+function collapseRemainingBraces(item: string): string {
+	let cur = item
+	for (let i = 0; i < 64; i += 1) {
+		const span = findInnerBrace(cur)
+		if (span === undefined) break
+		cur = `${cur.slice(0, span.start)}*${cur.slice(span.end + 1)}`
+	}
+	return cur
 }
 
 function expandBraceSegment(raw: string): readonly string[] {
@@ -176,16 +212,17 @@ function expandBraceSegment(raw: string): readonly string[] {
 			expanded = true
 			const prefix = item.slice(0, span.start)
 			const suffix = item.slice(span.end + 1)
-			for (const alt of item.slice(span.start + 1, span.end).split(',')) {
-				next.push(`${prefix}${alt}${suffix}`)
-				if (next.length >= 32) break
+			const alts = item.slice(span.start + 1, span.end).split(',')
+			if (next.length + alts.length > 32) {
+				next.push(collapseRemainingBraces(item))
+			} else {
+				for (const alt of alts) next.push(`${prefix}${alt}${suffix}`)
 			}
-			if (next.length >= 32) break
 		}
-		variants = next.slice(0, 32)
-		if (!expanded || variants.length >= 32) break
+		variants = next
+		if (!expanded) break
 	}
-	return variants
+	return variants.map((item) => (findInnerBrace(item) === undefined ? item : collapseRemainingBraces(item)))
 }
 
 function resolveProcTokens(raw: string, cwds: readonly string[], rules: GuardRules): string[] {
@@ -433,7 +470,7 @@ function checkInterpreterProcEnviron(bin: string, cmd: SimpleCommand): string | 
 }
 
 const FIND_NON_PATH_TOKENS = new Set(['(', ')', '!', ',', ';', '+', '{}'])
-const FIND_TRAVERSAL_FLAGS = new Set(['-H', '-L', '-P', '-D', '-O'])
+const FIND_TRAVERSAL_FLAGS = new Set(['-H', '-L', '-P', '-D', '-O', '-E', '-X', '-s', '-x'])
 const FIND_PATTERN_PRIMARIES = new Set(['-name', '-iname', '-path', '-ipath', '-wholename', '-iwholename', '-regex', '-iregex', '-lname', '-ilname'])
 
 function resolvesToProcSearchRoot(raw: string, cwds: readonly string[], rules: GuardRules): boolean {
@@ -456,7 +493,7 @@ function checkFindProcEnviron(argv: readonly string[], cwds: readonly string[], 
 				i += 1
 				continue
 			}
-			if (FIND_TRAVERSAL_FLAGS.has(arg)) continue
+			if (arg.startsWith('-O') || arg.startsWith('-D') || FIND_TRAVERSAL_FLAGS.has(arg)) continue
 			if (arg === '-f') {
 				const next = argv[i + 1]
 				if (next !== undefined) {
@@ -805,13 +842,22 @@ function visitCommands(
 	const pipeByDepth = new Map<number, { proc: boolean; leaf: boolean }>()
 	let groupPipeProc = false
 	let groupPipeLeaf = false
-	for (const cmd of unvisited) {
-		if (ownedHere.has(cmd) || visited.has(cmd)) continue
+	let groupPipeEnd: SimpleCommand | undefined
+	for (let idx = 0; idx < unvisited.length; idx += 1) {
+		const cmd = unvisited[idx]
+		if (cmd === undefined || ownedHere.has(cmd) || visited.has(cmd)) continue
 		visited.add(cmd)
 		const prevDepth = pipeByDepth.get(cmd.depth) ?? { proc: false, leaf: false }
-		if (cmd.grouped) {
+		if (cmd.grouped && groupPipeEnd === undefined) {
 			groupPipeProc = prevDepth.proc || inheritedPipeProc
 			groupPipeLeaf = prevDepth.leaf || inheritedPipeLeaf
+			for (let k = unvisited.length - 1; k > idx; k -= 1) {
+				const candidate = unvisited[k]
+				if (candidate?.argv[0] === GROUP && candidate.holds.includes(cmd)) {
+					groupPipeEnd = candidate
+					break
+				}
+			}
 		}
 		const pipedFromPrevProc = cmd.piped ? prevDepth.proc : (groupPipeProc || inheritedPipeProc)
 		const pipedFromPrevLeaf = cmd.piped ? prevDepth.leaf : (groupPipeLeaf || inheritedPipeLeaf)
@@ -891,9 +937,10 @@ function visitCommands(
 		if (inside !== undefined) return inside
 		const held = visitCommands(cmd.holds, cmdCwds, rules, visited, cmdLegacyPs, standaloneLegacyPs, pipedFromPrevProc, pipedFromPrevLeaf, placeholders)
 		if (held !== undefined) return held
-		if (first === GROUP) {
+		if ((groupPipeEnd !== undefined && cmd === groupPipeEnd) || (groupPipeEnd === undefined && first === GROUP)) {
 			groupPipeProc = false
 			groupPipeLeaf = false
+			groupPipeEnd = undefined
 		}
 		pipeByDepth.set(cmd.depth, {
 			proc: cmdMentions.proc || (cmd.piped && prevDepth.proc),

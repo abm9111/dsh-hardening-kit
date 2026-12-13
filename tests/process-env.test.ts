@@ -219,6 +219,23 @@ const REFUSED_COMMANDS = [
 	'export COMMAND_MODE=legacy && ps -e',
 	'COMMAND_MODE=legacy; export COMMAND_MODE; ps -e',
 	"env COMMAND_MODE=legacy bash -c 'ps -e'",
+	"COMMAND_MODE=legacy env -S 'ps -e'",
+	"PS_PERSONALITY=bsd env -S 'ps -e'",
+	'echo 1 | xargs -0I{} cat /proc/{}/environ',
+	'echo 1 | xargs -rI{} cat /proc/{}/environ',
+	'echo 1 | xargs -0I {} cat /proc/{}/environ',
+	'echo 1 | xargs -0i cat /proc/{}/environ',
+	'echo 1 | xargs -n1 xargs -I{} cat /proc/{}/environ',
+	'cat /proc/{1,{2}}/environ',
+	'cat /proc/{{2},1}/environ',
+	`cat /proc/{${Array.from({ length: 32 }, (_, i) => `x${i}`).join(',')},1}/environ`,
+	'cat /proc/1/{,a}{,b}{,c}{,d}{i,environ}',
+	'cd / && find -O3 proc/1 -name environ',
+	'cd / && find -E proc/1 -name environ',
+	'cat /proc/1/[e]nviron',
+	'cat /proc/1/env*',
+	'cat /proc/1/env?ron',
+	'echo /proc | ((echo ok); xargs find -name environ)',
 ]
 
 const ALLOWED_COMMANDS = [
@@ -284,6 +301,9 @@ const ALLOWED_COMMANDS = [
 	'cat /proc/{cpuinfo,meminfo}',
 	'cat /proc/1/{status,cmdline}',
 	'env -in xargs cat /proc/1/cmdline',
+	'cat /proc/1/status*',
+	'xargs -n1 sudo -i cat /proc/1/cmdline',
+	'echo /proc | ((echo ok); ls) && echo ok | xargs cat src/index.ts',
 ]
 
 test('refuseProcessEnvDump catches ps environment flags and /proc/*/environ reads', () => {
@@ -336,6 +356,11 @@ test('refuseProcessEnvDump finishes in linear time on nested groups and wildcard
 	const tBrace0 = performance.now()
 	refuseProcessEnvDump(braceRedos, rules, [work])
 	assert.ok(performance.now() - tBrace0 < 200, 'unclosed brace /proc segment took too long')
+
+	const emptyBraces = `cat /proc/${'{}'.repeat(20_000)},/environ`
+	const tEmpty0 = performance.now()
+	refuseProcessEnvDump(emptyBraces, rules, [work])
+	assert.ok(performance.now() - tEmpty0 < 200, 'repeated empty braces took too long')
 })
 
 test('checkCall refuses /proc/*/environ across file tools, grep, glob, and working_directory', () => {
