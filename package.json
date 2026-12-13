@@ -4,6 +4,14 @@
   "private": true,
   "description": "Fail-closed hardening for DeepSeek Harness: file tools cannot read credential stores or agent transcripts, web_fetch asks before a data-carrying URL leaves, a launcher refuses to start DSH unguarded, and harden-check audits a profile with a planted-key canary",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/abm9111/dsh-hardening-kit.git"
+  },
+  "homepage": "https://github.com/abm9111/dsh-hardening-kit#readme",
+  "bugs": {
+    "url": "https://github.com/abm9111/dsh-hardening-kit/issues"
+  },
   "keywords": [
     "deepseek-harness",
     "dsh",
@@ -33,7 +41,7 @@
     }
   },
   "engines": {
-    "node": ">=26.0.0"
+    "node": ">=24.9.0"
   },
   "scripts": {
     "typecheck": "tsc -p tsconfig.json --noEmit",

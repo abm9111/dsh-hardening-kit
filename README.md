@@ -1,5 +1,7 @@
 # dsh-hardening-kit
 
+[![upstream](https://github.com/abm9111/dsh-hardening-kit/actions/workflows/upstream.yml/badge.svg)](https://github.com/abm9111/dsh-hardening-kit/actions/workflows/upstream.yml)
+
 Fail-closed hardening for [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (DSH):
 
 - a **plugin** that keeps the model's file tools out of credential stores and other agents' transcripts, makes
@@ -13,8 +15,34 @@ Fail-closed hardening for [DeepSeek Harness](https://github.com/deepseek-ai/deep
 - **`examples/privacy.patch.yml`**, profile rows that turn DSH's uploads and telemetry off and start new sessions in
   `workspace-write`.
 
-Status: v0.2.0. Its real-DSH run was made on DSH 0.2.1-rc.5 only (macOS; 2 of 15 tests skipped, see Tested with); v0.1.4
-was tested on 0.2.1-rc.5 and 0.2.2-rc.5 (macOS, Linux). Not published to npm; install from a checkout.
+Status: v0.2.0. Tested daily and on every push in CI against real DSH (`latest`, `next`, and `alpha`) on macOS and Ubuntu 24.04 (unit tests, real-DSH end-to-end suite, and OS sandbox), plus Node 24 LTS. Currently installed from a git checkout (not yet published to npm).
+
+## Quick Start (60 seconds)
+
+Requires Node 24.9+ (matching DSH).
+
+```sh
+git clone https://github.com/abm9111/dsh-hardening-kit.git
+cd dsh-hardening-kit
+npm ci --ignore-scripts && npm run build
+
+# 1. Read-only audit of your existing DSH profile (makes no changes)
+node lib/bin/harden-check.js --dsh "$(command -v dsh)" --profile web
+```
+
+A stock DSH `web` profile reports 7 failures (no guard, four telemetry senders, two DeepSeek request fields). To close all 7:
+
+1. Merge `examples/privacy.patch.yml` into `~/.dsh/profiles/web/cordis.patch.yml` and mount the plugin:
+   ```yaml
+   - insert:
+       - id: dsh-hardening-kit
+         name: '/absolute/path/to/dsh-hardening-kit/lib/index.js'
+   ```
+2. Start DSH fail-closed through the launcher and re-run the audit:
+   ```sh
+   node lib/bin/dsh-guarded.js -- dsh --profile web --no-open
+   node lib/bin/harden-check.js --dsh "$(command -v dsh)" --profile web
+   ```
 
 ## Why
 
@@ -151,10 +179,10 @@ key and rewriting the profile without `--sandbox`, and both refused by the OS wi
 
 ## Install (from a checkout)
 
-Requires Node 26.
+Requires Node 24.9+ (CI verifies Node 26 across the full DSH matrix and Node 24 on unit/build checks).
 
-    git clone <this repo> && cd dsh-hardening-kit
-    npm ci && npm run check
+    git clone https://github.com/abm9111/dsh-hardening-kit.git && cd dsh-hardening-kit
+    npm ci --ignore-scripts && npm run check
 
 Mount the build by path in your profile, `~/.dsh/profiles/<profile>/cordis.patch.yml`:
 
@@ -175,6 +203,8 @@ To run DSH web as a macOS LaunchAgent under the launcher, see `examples/macos-la
 (`--dry-run` first; it backs the plist up, verifies the guarded start and restores on failure).
 
 ## Tested with
+
+`.github/workflows/upstream.yml` runs the full unit + real-DSH integration + OS sandbox suite on every push and daily across macOS and Ubuntu 24.04 against DSH `latest`, `next`, and `alpha`.
 
 The real-DSH suite (`npm run test:integration`: planted key, each layer alone, launcher refusals, fetch guard,
 redaction, OS sandbox):
