@@ -436,7 +436,7 @@ function spend(state: ReadState, amount: number): void {
 /** A command being collected for `readCommands`; the same shape as `SimpleCommand`, still being filled in. */
 interface MutableCommand {
 	argv: string[]; via: string[]; prefix: string[]; redirects: Redirect[]; piped: boolean; grouped: boolean; procSubst: boolean; depth: number
-	inside: MutableCommand[]; holds: MutableCommand[]; stdin: string[]; readsScript: boolean; legacyPsEnv: boolean; groupPiped: boolean
+	inside: MutableCommand[]; holds: MutableCommand[]; stdin: string[]; readsScript: boolean; legacyPsEnv: boolean; groupPiped: boolean; argProcSubstIn?: MutableCommand[]
 }
 /** Where `readCommands` collects. Set only for that reader. */
 interface Sink { readonly out: MutableCommand[] }
@@ -445,7 +445,7 @@ interface HereDoc { readonly fd: string; readonly delim: string; readonly strip:
 /** An open `( ... )`, `{ ... }`, loop, `if` or `case` of one reader frame: where its commands start in the sink, whether `)` closes it, and whether it opened on a pipe's RHS. */
 interface Group { readonly start: number; readonly paren: boolean; readonly piped: boolean }
 /** What the reader knows about one segment besides its words, while a sink is collecting. */
-interface Shape { readonly redirects: Redirect[]; readonly piped: boolean; readonly grouped: boolean; readonly procSubst: boolean; readonly inside: MutableCommand[]; readonly docs: HereDoc[]; readonly groups: Group[] }
+interface Shape { readonly redirects: Redirect[]; readonly piped: boolean; readonly grouped: boolean; readonly procSubst: boolean; readonly inside: MutableCommand[]; readonly argProcSubstIn: MutableCommand[]; readonly docs: HereDoc[]; readonly groups: Group[] }
 /** The name of the command a closed group is recorded as. */
 export const GROUP = '{group}'
 const shellQuote = (word: string): string => `'${word.replace(/'/g, "'\\''")}'`
@@ -540,6 +540,7 @@ function readCommand(text: string, state: ReadState, depth: number): string | un
 	let groupOpen = false
 	let procSubst = false
 	let wordInProcSubst: MutableCommand[] = []
+	let argInProcSubst: MutableCommand[] = []
 	const owed: HereDoc[] = []
 	const groups: Group[] = []
 	let closed: { readonly start: number; readonly end: number; readonly piped: boolean } | undefined
@@ -547,6 +548,7 @@ function readCommand(text: string, state: ReadState, depth: number): string | un
 		if (started) {
 			if (waiting === undefined) {
 				words.push(current)
+				if (wordInProcSubst.length > 0) argInProcSubst.push(...wordInProcSubst)
 				if (
 					/^TMPDIR=/.test(current) &&
 					words.slice(0, -1).every((w) => /^[A-Za-z_][A-Za-z0-9_]*=/.test(w) || ['export', 'local', 'declare', 'readonly', 'typeset', 'env', 'sudo'].includes(basename(w)) || w.startsWith('-'))
@@ -580,13 +582,14 @@ function readCommand(text: string, state: ReadState, depth: number): string | un
 			closed = undefined
 		}
 		const segment = words
-		const shape: Shape | undefined = sink === undefined ? undefined : { redirects, piped: lastEnd === '|', grouped: groupOpen, procSubst, inside: frame.splice(0), docs: opened, groups }
+		const shape: Shape | undefined = sink === undefined ? undefined : { redirects, piped: lastEnd === '|', grouped: groupOpen, procSubst, inside: frame.splice(0), argProcSubstIn: argInProcSubst, docs: opened, groups }
 		state.segmentTmpdir = false
 		if (words.length > 0) groupOpen = false
 		procSubst = false
 		owed.push(...opened)
 		words = []
 		redirects = []
+		argInProcSubst = []
 		opened = []
 		waiting = undefined
 		return segment.length === 0 ? undefined : readSegment(segment, state, depth, shape)
@@ -1288,6 +1291,7 @@ function readSegment(words: readonly string[], state: ReadState, depth: number, 
 				inside: shape.inside, holds: held, stdin: [], readsScript,
 				legacyPsEnv: /^legacy$/i.test(state.vars.get('COMMAND_MODE') ?? '') || /^bsd$/i.test(state.vars.get('PS_PERSONALITY') ?? ''),
 				groupPiped: false,
+				...(shape.argProcSubstIn.length > 0 ? { argProcSubstIn: shape.argProcSubstIn } : {}),
 			}
 			state.sink.out.push(command)
 			for (const doc of shape.docs) doc.cmd = command
@@ -1569,6 +1573,8 @@ export interface SimpleCommand {
 	readonly legacyPsEnv?: boolean
 	/** For a `{group}` command, whether the group itself was opened directly on the right-hand side of a pipe. */
 	readonly groupPiped?: boolean
+	/** Commands inside `<(...)` passed as word operands to this command (excluding redirections). */
+	readonly argProcSubstIn?: readonly SimpleCommand[]
 }
 
 /**

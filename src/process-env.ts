@@ -1163,7 +1163,7 @@ function extractStdinRedirects(cmd: SimpleCommand): string[] {
 	return out
 }
 
-function extractGroupStdinStream(grp: SimpleCommand): PipeTextStream {
+function extractCommandStdinStream(grp: SimpleCommand): PipeTextStream {
 	const direct = extractStdinRedirects(grp)
 	const procSubstCmds: SimpleCommand[] = []
 	for (const r of grp.redirects) {
@@ -1602,7 +1602,7 @@ function visitCommands(
 				const top = groupPipeStack[groupPipeStack.length - 1]
 				const incomingProc = grp.groupPiped === true ? prevDepth.proc : (top?.proc ?? inheritedPipeProc)
 				const incomingLeaf = grp.groupPiped === true ? prevDepth.leaf : (top?.leaf ?? inheritedPipeLeaf)
-				const grpStdin = extractGroupStdinStream(grp)
+				const grpStdin = extractCommandStdinStream(grp)
 				const hasGrpStdin = grpStdin.texts.length > 0 || grpStdin.truncated
 				if (hasGrpStdin) openedWithStdinOverride = true
 				const incomingTexts: PipeTextStream = hasGrpStdin
@@ -1766,7 +1766,7 @@ function visitCommands(
 			if (held !== undefined) return held
 		}
 		let poppedStream: PipeTextStream = EMPTY_PIPE_TEXTS
-		const nextCmd = unvisited[idx + 1]
+		const nextCmd = nextVisible[idx + 1]
 		const nextConsumesPipe =
 			nextCmd !== undefined &&
 			(nextCmd.piped || (groupsStartingAt.get(nextCmd)?.some((g) => g.groupPiped === true) ?? false))
@@ -1783,13 +1783,22 @@ function visitCommands(
 			const unwrappedArgv = unwrapMultiCallArgv(cmd.argv)
 			const outBin = first !== undefined ? fold(posix.basename(unwrappedArgv[0] ?? '')) : ''
 			const outArgs = unwrappedArgv.slice(1)
-			const forwardPipe =
-				(pipedFromPrevStream.texts.length > 0 || pipedFromPrevStream.truncated) &&
-				(outBin === 'tee' || (outBin === 'cat' && catReadsStdin(outArgs)))
-			if (forwardPipe) {
+			const cmdStdinStream = extractCommandStdinStream(cmd)
+			const hasCmdStdin = cmdStdinStream.texts.length > 0 || cmdStdinStream.truncated
+			const catArgProcStream =
+				outBin === 'cat' && cmd.argProcSubstIn !== undefined && cmd.argProcSubstIn.length > 0
+					? collectInsideTexts(cmd.argProcSubstIn, new Set<SimpleCommand>())
+					: EMPTY_PIPE_TEXTS
+			const hasCatArgProc = catArgProcStream.texts.length > 0 || catArgProcStream.truncated
+			const readsStdin = outBin === 'tee' || (outBin === 'cat' && catReadsStdin(outArgs))
+			const hasPipeInput = pipedFromPrevStream.texts.length > 0 || pipedFromPrevStream.truncated
+			if ((readsStdin && (hasPipeInput || hasCmdStdin)) || hasCatArgProc) {
 				const acc = createAccumulator()
-				appendStreamToAccumulator(acc, pipedFromPrevStream)
-				appendStreamToAccumulator(acc, { texts: extractStdinRedirects(cmd), truncated: false })
+				if (readsStdin) {
+					if (hasPipeInput) appendStreamToAccumulator(acc, pipedFromPrevStream)
+					if (hasCmdStdin) appendStreamToAccumulator(acc, cmdStdinStream)
+				}
+				if (hasCatArgProc) appendStreamToAccumulator(acc, catArgProcStream)
 				ownStream = { texts: acc.emitted, truncated: acc.truncated }
 			} else {
 				ownStream = extractCommandDirectTexts(cmd)
