@@ -1616,3 +1616,14 @@ test('refusePrivateFetch and checkCall: loopback, private, link-local, internal,
 	assert.equal(parseConfig({}).blockPrivateFetch, true)
 	assert.throws(() => parseConfig({ blockPrivateFetch: 'yes' }), /blockPrivateFetch/)
 })
+
+test('extraRoots protects a single file from reads, command reads, and parent-folder grep', () => {
+	const toolsDir = join(home, '.tools')
+	mkdirSync(toolsDir, { recursive: true })
+	const extraRules = buildRules({ home, extraRoots: ['.tools/gate'] })
+	assert.notEqual(checkCall('read', { file_path: '~/.tools/gate' }, [work], extraRules), undefined)
+	assert.notEqual(checkCall('bash', { command: 'cat ~/.tools/gate | head -40' }, [work], extraRules), undefined)
+	assert.notEqual(checkCall('bash', { command: 'grep -r foo ~/.tools' }, [work], extraRules), undefined)
+	assert.equal(checkCall('bash', { command: 'echo ok' }, [work], extraRules), undefined)
+	assert.equal(checkCall('read', { file_path: 'src/a.ts' }, [work], extraRules), undefined)
+})

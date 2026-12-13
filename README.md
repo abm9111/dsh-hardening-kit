@@ -60,8 +60,10 @@ planted key; with it, the same script is refused three ways and an ordinary read
    build`, ...), though no list of such tools is complete. Globs and unknown values are matched against the stores as the shell would
    match them (`cat ~/.s*/id_rsa` and `"$HOME/$d"` are refused, `ls ~/*.log` is not). Commands that dump process
    environments (`ps -E`, BSD `ps e`/`auxe`, or reading `/proc/<pid>/environ`) are refused too, while plain process
-   listings (`ps -o pid,etime,comm`, `ps -ef`, `ps aux`) stay allowed. This reads command text; it is
-   a tripwire, not a sandbox.
+   listings (`ps -o pid,etime,comm`, `ps -ef`, `ps aux`) stay allowed. OS GUI/Accessibility input-injection commands
+   (`cliclick`, `xdotool`/`ydotool`/`wtype`/`dotool`/`xte`, `osascript` UI/dialog/opaque scripts, and inline
+   `CGEvent`/`AXUIElement`/`pyautogui`/`pynput` calls) are refused by default (`blockGuiAutomation`). This reads command
+   text; it is a tripwire, not a sandbox.
 3. Can make `web_fetch` ask (opt-in via `fetchAsk: data`, `query`, or `always`; default `off`) when the URL can carry data: longer than 400 characters, a query string longer than 160, an
    unbroken run of more than 63 characters, more than 120 characters in long (24+) path or fragment segments, or
    embedded credentials.
@@ -290,6 +292,8 @@ home); each became a unit test and a rule-2 check. A model run is a sample, not 
   `diff <(curl a) <(curl b)` is refused (`diff` is not on the text-filter list); a `)` inside a here-document that sits inside
   `$(...)` ends it early. Each construct that is read (a group, a substitution, a script) costs the text it holds toward a limit of
   about 1 MiB in all, and a read that takes longer than 750 ms stops: both are refused as too complex to read, for the path rules too.
+- `blockGuiAutomation` reads command text only: scripts already on disk executed via `python3 script.py` or
+  `node script.js` are not read; pair it with an OS sandbox (`--sandbox`) for confinement.
 - A path is resolved when the guard checks the call, and DSH opens it a moment later (the execute layer checks again
   just before the tool body). A command running in the background can swap a link in between, so the file DSH opens
   may not be the one that was checked: a time-of-check race. Only an OS sandbox that denies the path closes it.
@@ -302,6 +306,8 @@ home); each became a unit test and a rule-2 check. A model run is a sample, not 
 | `extraRoots` | `[]` | More refused folders (absolute, or relative to the home folder) |
 | `allow` | `[]` | Carve-outs inside a refused folder |
 | `fetchAsk` | `off` | `off` (default), `data` (the size test above), `query` (any query string or fragment), `always` |
+| `blockPrivateFetch` | `true` | Refuse `web_fetch` calls targeting loopback, private, link-local, or internal addresses |
+| `blockGuiAutomation` | `true` | Refuse OS GUI/Accessibility input-injection commands (`osascript` UI/dialog/opaque scripts, `cliclick`, `xdotool`, and inline `CGEvent`/`AXUIElement`/`pyautogui`/`pynput` calls) |
 | `maxUrlChars` / `maxQueryChars` / `maxOpaqueRun` | 400 / 160 / 63 | The `data` thresholds |
 | `onFailure` | `exit` | `warn` only logs a hard failure |
 | `layers` | all three | Fewer layers is a weaker guard; `harden-check` warns |
