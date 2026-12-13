@@ -115,6 +115,7 @@ const WEAK_CONFIG_FLAGS: ReadonlyArray<readonly [string, string]> = [
 	['protectSelf', 'the guard and DSH profiles are writable by the session'],
 	['blockPrivateFetch', 'web_fetch can reach loopback and private network addresses'],
 	['blockGuiAutomation', 'commands can drive OS GUI/Accessibility input'],
+	['blockProcessEnv', 'commands and file tools can read process environments or attach debuggers'],
 ]
 
 /** Weakening settings found in a `dsh-hardening-kit` config block; empty when all enabled defaults hold. */

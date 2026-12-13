@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, test } from 'node:test'
-import { checkCall } from '../src/index.ts'
+import { checkCall, parseConfig } from '../src/index.ts'
 import { buildRules } from '../src/paths.ts'
 import { refuseProcEnvironSearchRoot, refuseProcessEnvDump } from '../src/process-env.ts'
 
@@ -590,4 +590,21 @@ test('checkCall refuses /proc/*/environ across file tools, grep, glob, and worki
 	assert.equal(checkCall('grep', { path: '/proc/sys/net', pattern: 'ipv4' }, [work], rules), undefined)
 	assert.equal(checkCall('grep', { path: work, pattern: 'KEY' }, [work], rules), undefined)
 	assert.equal(checkCall('glob', { path: work, pattern: '**/*.ts' }, [work], rules), undefined)
+})
+
+test('blockProcessEnv config option defaults true, validates boolean, and toggles checkCall', () => {
+	assert.equal(parseConfig({}).blockProcessEnv, true)
+	assert.equal(parseConfig({ blockProcessEnv: false }).blockProcessEnv, false)
+	assert.throws(() => parseConfig({ blockProcessEnv: 'yes' }), /blockProcessEnv/)
+	assert.throws(() => parseConfig({ blockProcessEnv: null }), /blockProcessEnv/)
+	const off = { blockProcessEnv: false }
+	assert.equal(checkCall('bash', { command: 'lldb -p 1' }, [work], rules, [], off), undefined)
+	assert.equal(checkCall('bash', { command: 'ps -Eww' }, [work], rules, [], off), undefined)
+	assert.equal(checkCall('bash', { command: 'cat /proc/1/environ' }, [work], rules, [], off), undefined)
+	assert.equal(checkCall('read', { file_path: '/proc/1/environ' }, [work], rules, [], off), undefined)
+	assert.equal(checkCall('grep', { path: '/proc/1', pattern: 'KEY' }, [work], rules, [], off), undefined)
+	assert.equal(checkCall('working_directory', { path: '/proc/1' }, [work], rules, [], off), undefined)
+	assert.equal(checkCall('bash', { command: 'echo ok', workdir: '/proc/1' }, [work], rules, [], off), undefined)
+	assert.notEqual(checkCall('read', { file_path: '~/.secrets/x' }, [work], rules, [], off), undefined)
+	assert.notEqual(checkCall('bash', { command: 'lldb -p 1' }, [work], rules, [], { blockProcessEnv: true }), undefined)
 })

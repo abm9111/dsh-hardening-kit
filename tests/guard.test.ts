@@ -1664,26 +1664,35 @@ test('refusePrivateFetch and checkCall: loopback, private, link-local, internal,
 	assert.equal(mount({ config: { blockPrivateFetch: false } }).status().blockPrivateFetch, false)
 	assert.equal(mount().status().blockGuiAutomation, true)
 	assert.equal(mount({ config: { blockGuiAutomation: false } }).status().blockGuiAutomation, false)
+	assert.equal(mount().status().blockProcessEnv, true)
+	assert.equal(mount({ config: { blockProcessEnv: false } }).status().blockProcessEnv, false)
 })
 
-test('apply wires blockPrivateFetch and blockGuiAutomation across pre, guard, and execute layers', async () => {
+test('apply wires blockPrivateFetch, blockGuiAutomation, and blockProcessEnv across pre, guard, and execute layers', async () => {
 	const def = mount()
 	const privateFetchCall: ToolExecution = { name: 'web_fetch', arguments: { url: 'http://127.0.0.1:1/' }, agent, callId: 'pf1' }
 	const guiCall: ToolExecution = { name: 'bash', arguments: { command: 'cliclick -h' }, agent, callId: 'ga1' }
+	const procEnvCall: ToolExecution = { name: 'bash', arguments: { command: 'lldb -p 1' }, agent, callId: 'pe1' }
 	assert.equal((await need(def.pre)(privateFetchCall, allow)).kind, 'deny')
 	assert.notEqual(need(def.guard)(privateFetchCall), undefined)
 	await assert.rejects(need(def.execute)(privateFetchCall, () => Promise.resolve('ok')), /dsh-hardening-kit/)
 	assert.equal((await need(def.pre)(guiCall, allow)).kind, 'deny')
 	assert.notEqual(need(def.guard)(guiCall), undefined)
 	await assert.rejects(need(def.execute)(guiCall, () => Promise.resolve('ok')), /dsh-hardening-kit/)
+	assert.equal((await need(def.pre)(procEnvCall, allow)).kind, 'deny')
+	assert.notEqual(need(def.guard)(procEnvCall), undefined)
+	await assert.rejects(need(def.execute)(procEnvCall, () => Promise.resolve('ok')), /dsh-hardening-kit/)
 
-	const relaxed = mount({ config: { blockPrivateFetch: false, blockGuiAutomation: false } })
+	const relaxed = mount({ config: { blockPrivateFetch: false, blockGuiAutomation: false, blockProcessEnv: false } })
 	assert.equal((await need(relaxed.pre)(privateFetchCall, allow)).kind, 'allow')
 	assert.equal(need(relaxed.guard)(privateFetchCall), undefined)
 	assert.equal(await need(relaxed.execute)(privateFetchCall, () => Promise.resolve('ok')), 'ok')
 	assert.equal((await need(relaxed.pre)(guiCall, allow)).kind, 'allow')
 	assert.equal(need(relaxed.guard)(guiCall), undefined)
 	assert.equal(await need(relaxed.execute)(guiCall, () => Promise.resolve('ok')), 'ok')
+	assert.equal((await need(relaxed.pre)(procEnvCall, allow)).kind, 'allow')
+	assert.equal(need(relaxed.guard)(procEnvCall), undefined)
+	assert.equal(await need(relaxed.execute)(procEnvCall, () => Promise.resolve('ok')), 'ok')
 })
 
 test('dump: configFlag and guardConfigWarnings handle YAML 1.2 case booleans', async () => {
@@ -1692,12 +1701,14 @@ test('dump: configFlag and guardConfigWarnings handle YAML 1.2 case booleans', a
 		'blockPrivateFetch: False',
 		'fetchGuard: FALSE',
 		'blockGuiAutomation: False',
+		'blockProcessEnv: False',
 	].join('\n')
 	assert.equal(configFlag(yaml, 'blockPrivateFetch'), false)
 	assert.equal(configFlag(yaml, 'fetchGuard'), false)
 	assert.equal(configFlag(yaml, 'blockGuiAutomation'), false)
+	assert.equal(configFlag(yaml, 'blockProcessEnv'), false)
 	const warnings = guardConfigWarnings(yaml)
-	assert.equal(warnings.length, 3)
+	assert.equal(warnings.length, 4)
 })
 
 test('extraRoots protects a single file from reads, command reads, and parent-folder grep', () => {

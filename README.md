@@ -316,6 +316,7 @@ home); each became a unit test and a rule-2 check. A model run is a sample, not 
 | `fetchAsk` | `off` | `off` (default), `data` (the size test above), `query` (any query string or fragment), `always` |
 | `blockPrivateFetch` | `true` | Refuse `web_fetch` calls targeting loopback, private, link-local, or internal addresses |
 | `blockGuiAutomation` | `true` | Refuse OS GUI/Accessibility input-injection commands (`osascript` UI/dialog/opaque scripts, `cliclick`, `xdotool`, and inline `CGEvent`/`AXUIElement`/`pyautogui`/`pynput` calls) |
+| `blockProcessEnv` | `true` | Refuse `ps -E`/BSD `ps e`, `/proc/*/environ`/`fd`/`map_files`/`mem` reads, and `gdb -p`/`lldb -p`/`gcore` process-attach commands |
 | `maxUrlChars` / `maxQueryChars` / `maxOpaqueRun` | 400 / 160 / 63 | The `data` thresholds |
 | `onFailure` | `exit` | `warn` only logs a hard failure |
 | `layers` | all three | Fewer layers is a weaker guard; `harden-check` warns |

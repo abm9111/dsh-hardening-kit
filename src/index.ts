@@ -96,6 +96,8 @@ export interface GuardConfig extends UrlLimits {
 	readonly blockPrivateFetch: boolean
 	/** Refuse commands that drive OS GUI/Accessibility input (`osascript` UI/dialog/opaque scripts, `cliclick`, etc.; default true). */
 	readonly blockGuiAutomation: boolean
+	/** Refuse commands and file-tool reads targeting process environments or memory (`ps -E`, `/proc/<pid>/environ`, `gdb -p`, `lldb -p`, `gcore`; default true). */
+	readonly blockProcessEnv: boolean
 	readonly extraRoots: readonly string[]
 	readonly allow: readonly string[]
 	/** Home folder override, for tests. */
@@ -152,6 +154,8 @@ export interface GuardStatus {
 	readonly blockPrivateFetch: boolean
 	/** Whether commands that drive OS GUI/Accessibility input are refused. */
 	readonly blockGuiAutomation: boolean
+	/** Whether commands and file-tool reads targeting process environments or memory are refused. */
+	readonly blockProcessEnv: boolean
 	/** `srt` when `dsh-guarded --sandbox` started DSH under sandbox-runtime; `srt-open-loopback` with local binding on. */
 	sandbox: SandboxMode
 	failure?: string
@@ -169,7 +173,7 @@ export interface GuardHooks {
 
 const FETCH_MODES: readonly FetchAsk[] = ['off', 'data', 'query', 'always']
 const LAYERS: readonly Layer[] = ['pre', 'guard', 'execute']
-const KEYS = new Set(['guardTraces', 'extraRoots', 'allow', 'home', 'fetchAsk', 'blockPrivateFetch', 'blockGuiAutomation', 'maxUrlChars', 'maxQueryChars', 'maxOpaqueRun', 'onFailure', 'layers', 'armTimeoutMs', 'heartbeatMs', 'statusDir', 'fetchGuard', 'blockedHosts', 'redact', 'redactTimeoutMs', 'protectSelf', 'protectWrite', 'noEscalation', 'downloadRoute', 'netfence'])
+const KEYS = new Set(['guardTraces', 'extraRoots', 'allow', 'home', 'fetchAsk', 'blockPrivateFetch', 'blockGuiAutomation', 'blockProcessEnv', 'maxUrlChars', 'maxQueryChars', 'maxOpaqueRun', 'onFailure', 'layers', 'armTimeoutMs', 'heartbeatMs', 'statusDir', 'fetchGuard', 'blockedHosts', 'redact', 'redactTimeoutMs', 'protectSelf', 'protectWrite', 'noEscalation', 'downloadRoute', 'netfence'])
 
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -200,6 +204,8 @@ export function parseConfig(raw: unknown): GuardConfig {
 	if (typeof blockPrivateFetch !== 'boolean') throw new Error('dsh-hardening-kit: blockPrivateFetch must be true or false')
 	const blockGuiAutomation = record['blockGuiAutomation'] ?? true
 	if (typeof blockGuiAutomation !== 'boolean') throw new Error('dsh-hardening-kit: blockGuiAutomation must be true or false')
+	const blockProcessEnv = record['blockProcessEnv'] ?? true
+	if (typeof blockProcessEnv !== 'boolean') throw new Error('dsh-hardening-kit: blockProcessEnv must be true or false')
 	const guardTraces = record['guardTraces'] ?? true
 	if (typeof guardTraces !== 'boolean') throw new Error('dsh-hardening-kit: guardTraces must be true or false')
 	const home = record['home'] ?? homedir()
@@ -222,6 +228,7 @@ export function parseConfig(raw: unknown): GuardConfig {
 		fetchAsk: fetchAsk as FetchAsk,
 		blockPrivateFetch,
 		blockGuiAutomation,
+		blockProcessEnv,
 		maxUrlChars: positiveInt(record['maxUrlChars'], 'maxUrlChars', DEFAULT_LIMITS.maxUrlChars),
 		maxQueryChars: positiveInt(record['maxQueryChars'], 'maxQueryChars', DEFAULT_LIMITS.maxQueryChars),
 		maxOpaqueRun: positiveInt(record['maxOpaqueRun'], 'maxOpaqueRun', DEFAULT_LIMITS.maxOpaqueRun),
@@ -272,8 +279,8 @@ function refusal(tool: string, what: string, why: string): string {
 	return `dsh-hardening-kit: "${tool}" refused: ${what} is ${why}. The model and its tools do not read credential stores, agent transcripts or values files; if the task needs a key, ask the user to supply it to the command's environment.`
 }
 
-/** Settings beyond the protect list that decide a call: compiled protectWrite patterns, noEscalation, downloadRoute, blockPrivateFetch, and blockGuiAutomation. */
-export interface CallPolicy { readonly protectWrite?: readonly RegExp[]; readonly noEscalation?: boolean; readonly downloadRoute?: DownloadRoute | undefined; readonly blockPrivateFetch?: boolean; readonly blockGuiAutomation?: boolean }
+/** Settings beyond the protect list that decide a call: compiled protectWrite patterns, noEscalation, downloadRoute, blockPrivateFetch, blockGuiAutomation, and blockProcessEnv. */
+export interface CallPolicy { readonly protectWrite?: readonly RegExp[]; readonly noEscalation?: boolean; readonly downloadRoute?: DownloadRoute | undefined; readonly blockPrivateFetch?: boolean; readonly blockGuiAutomation?: boolean; readonly blockProcessEnv?: boolean }
 
 /**
  * Why a tool call is refused, or `undefined` when this guard has no objection.
@@ -336,7 +343,7 @@ export function checkCall(tool: string, rawArgs: unknown, cwds: readonly string[
 	if (FILE_TOOLS.has(tool)) {
 		for (const field of ['file_path', 'path']) {
 			const path = text(args, field)
-			const why = path === undefined ? undefined : (adrift(path) ?? refuseFile(path, cwds, rules) ?? refuseProcEnvironFile(path, cwds, rules))
+			const why = path === undefined ? undefined : (adrift(path) ?? refuseFile(path, cwds, rules) ?? (policy.blockProcessEnv !== false ? refuseProcEnvironFile(path, cwds, rules) : undefined))
 			if (path !== undefined && why !== undefined) return refusal(tool, path, why)
 		}
 		return undefined
@@ -353,14 +360,14 @@ export function checkCall(tool: string, rawArgs: unknown, cwds: readonly string[
 		const literal = /^[^*?[{]*\//.exec(pattern)?.[0]
 		if ((prefix === undefined || pattern !== pattern.trim()) && literal !== undefined && !isAbsolute(literal)) roots.push(`${roots[0] ?? '.'}/${literal}`)
 		for (const root of roots) {
-			const why = adrift(root) ?? refuseSearchRoot(root, cwds, rules) ?? refuseProcEnvironSearchRoot(root, cwds, rules)
+			const why = adrift(root) ?? refuseSearchRoot(root, cwds, rules) ?? (policy.blockProcessEnv !== false ? refuseProcEnvironSearchRoot(root, cwds, rules) : undefined)
 			if (why !== undefined) return refusal(tool, root, why)
 		}
 		return undefined
 	}
 	if (tool === 'working_directory') {
 		const path = text(args, 'path') ?? text(args, 'directory')
-		const why = path === undefined ? undefined : (adrift(path) ?? refuseFile(path, cwds, rules) ?? refuseProcEnvironSearchRoot(path, cwds, rules))
+		const why = path === undefined ? undefined : (adrift(path) ?? refuseFile(path, cwds, rules) ?? (policy.blockProcessEnv !== false ? refuseProcEnvironSearchRoot(path, cwds, rules) : undefined))
 		return path !== undefined && why !== undefined ? refusal(tool, path, why) : undefined
 	}
 	if (tool === 'web_fetch' && policy.blockPrivateFetch !== false) {
@@ -387,8 +394,10 @@ export function checkCall(tool: string, rawArgs: unknown, cwds: readonly string[
 			if (hit !== undefined) return refusal(tool, hit, 'a credential store or agent transcript')
 			const why = command === undefined ? undefined : refuseCommandPaths(command, commandCwds, rules)
 			if (command !== undefined && why !== undefined) return refusal(tool, command.length > 120 ? `${command.slice(0, 117)}...` : command, `a command with a path that leads to ${why}`)
-			const envDump = command === undefined ? undefined : refuseProcessEnvDump(command, rules, commandCwds)
-			if (command !== undefined && envDump !== undefined) return refusal(tool, command.length > 120 ? `${command.slice(0, 117)}...` : command, envDump)
+			if (policy.blockProcessEnv !== false) {
+				const envDump = command === undefined ? undefined : refuseProcessEnvDump(command, rules, commandCwds)
+				if (command !== undefined && envDump !== undefined) return refusal(tool, command.length > 120 ? `${command.slice(0, 117)}...` : command, envDump)
+			}
 			if (policy.blockGuiAutomation !== false) {
 				const guiAuto = command === undefined ? undefined : refuseGuiAutomation(command, rules, commandCwds)
 				if (command !== undefined && guiAuto !== undefined) return `dsh-hardening-kit: "${tool}" refused: ${command.length > 120 ? `${command.slice(0, 117)}...` : command} is ${guiAuto}. Ask the user to interact with OS dialogs directly.`
@@ -398,7 +407,7 @@ export function checkCall(tool: string, rawArgs: unknown, cwds: readonly string[
 			const download = command === undefined || route === undefined ? undefined : refuseDownload(command, route, rules, commandCwds, undefined, known)
 			if (download !== undefined && route !== undefined) return downloadRefusal(tool, download, route)
 		}
-		const why = workdir === undefined ? undefined : (refuseFile(workdir, known, rules) ?? refuseProcEnvironSearchRoot(workdir, known, rules))
+		const why = workdir === undefined ? undefined : (refuseFile(workdir, known, rules) ?? (policy.blockProcessEnv !== false ? refuseProcEnvironSearchRoot(workdir, known, rules) : undefined))
 		if (workdir !== undefined && why !== undefined) return refusal(tool, workdir, why)
 	}
 	return undefined
@@ -433,7 +442,7 @@ export function sandboxMode(value: string | undefined): SandboxMode {
 export function apply(ctx: GuardContext, raw?: unknown, hooks: GuardHooks = {}): void {
 	const config = parseConfig(raw)
 	// Compiled before anything is mounted, like parseConfig: a bad pattern or missing runner throws, so DSH reports the row as not activated.
-	const policy: CallPolicy = { protectWrite: compileProtectWrite(config.protectWrite, config.home), noEscalation: config.noEscalation, downloadRoute: config.downloadRoute, blockPrivateFetch: config.blockPrivateFetch, blockGuiAutomation: config.blockGuiAutomation }
+	const policy: CallPolicy = { protectWrite: compileProtectWrite(config.protectWrite, config.home), noEscalation: config.noEscalation, downloadRoute: config.downloadRoute, blockPrivateFetch: config.blockPrivateFetch, blockGuiAutomation: config.blockGuiAutomation, blockProcessEnv: config.blockProcessEnv }
 	const resolvedNetfence: ResolvedNetfence | undefined = config.netfence === undefined ? undefined : resolveNetfence(config.netfence)
 	const rules = buildRules({ home: config.home, guardTraces: config.guardTraces, extraRoots: config.extraRoots, allow: config.allow })
 	// The status folder too: harden-check trusts status.json, so a session must not be able to forge it (Grok review, v0.1.0).
@@ -447,7 +456,7 @@ export function apply(ctx: GuardContext, raw?: unknown, hooks: GuardHooks = {}):
 	const status: GuardStatus = {
 		name, version: VERSION, pid: process.pid, startedAt: new Date().toISOString(), updatedAt: new Date().toISOString(), state: 'starting',
 		layers: [], selfTest: 'pending', degraded: [], fetchGuard: 'off', netfence: 'off', redaction: 'off', redactRules: 0,
-		protectWrite: config.protectWrite.length, noEscalation: config.noEscalation, downloadRoute: config.downloadRoute !== undefined, blockPrivateFetch: config.blockPrivateFetch, blockGuiAutomation: config.blockGuiAutomation,
+		protectWrite: config.protectWrite.length, noEscalation: config.noEscalation, downloadRoute: config.downloadRoute !== undefined, blockPrivateFetch: config.blockPrivateFetch, blockGuiAutomation: config.blockGuiAutomation, blockProcessEnv: config.blockProcessEnv,
 		sandbox: sandboxMode(process.env['DSH_HARDENING_SANDBOX']),
 		counts: { pre: 0, guard: 0, execute: 0, refused: 0, asked: 0, redacted: 0, withheld: 0, fenced: 0 },
 	}
@@ -515,7 +524,7 @@ export function apply(ctx: GuardContext, raw?: unknown, hooks: GuardHooks = {}):
 		holder[slot] = mine
 		const beat = setInterval(() => { if (holder[slot] === mine) writeStatus(); else clearInterval(beat) }, config.heartbeatMs)
 		beat.unref()
-		console.error(`dsh-hardening-kit: active (${rules.subpaths.length} folders, ${rules.files.length} files, traces ${config.guardTraces ? 'on' : 'off'}, web_fetch ask "${config.fetchAsk}", layers ${status.layers.join('+')}, self-test ${status.selfTest}, fetch guard ${status.fetchGuard}, netfence ${status.netfence}, redaction ${status.redaction}, sandbox ${status.sandbox}, self-protection ${protect.length > 0 ? 'on' : 'off'}, download route ${config.downloadRoute === undefined ? 'off' : 'on'}, private fetch ${config.blockPrivateFetch ? 'blocked' : 'allowed'}, gui automation ${config.blockGuiAutomation ? 'blocked' : 'allowed'})`)
+		console.error(`dsh-hardening-kit: active (${rules.subpaths.length} folders, ${rules.files.length} files, traces ${config.guardTraces ? 'on' : 'off'}, web_fetch ask "${config.fetchAsk}", layers ${status.layers.join('+')}, self-test ${status.selfTest}, fetch guard ${status.fetchGuard}, netfence ${status.netfence}, redaction ${status.redaction}, sandbox ${status.sandbox}, self-protection ${protect.length > 0 ? 'on' : 'off'}, download route ${config.downloadRoute === undefined ? 'off' : 'on'}, private fetch ${config.blockPrivateFetch ? 'blocked' : 'allowed'}, gui automation ${config.blockGuiAutomation ? 'blocked' : 'allowed'}, process env ${config.blockProcessEnv ? 'blocked' : 'allowed'})`)
 	}
 	const deadline = setTimeout(() => {
 		if (!armed) {
