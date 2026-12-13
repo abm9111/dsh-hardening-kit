@@ -354,6 +354,22 @@ const REFUSED_COMMANDS = [
 	'echo /proc/1 | ((cat)) | xargs find -name environ',
 	'echo /proc/1 | (X=1; xargs find -name environ)',
 	"echo /proc/1 | bash -c 'cat' | xargs find -name environ",
+	`cat /proc/1/net/d1/{../../../../..,a,a/b,${Array.from({ length: 40 }, (_, i) => `x${i}`).join(',')}}/../../d3/d4/{../../../../../..,a,${Array.from({ length: 40 }, (_, i) => `y${i}`).join(',')}}/../../d5/d6/d7/d8/{../..,a/b/c/d,${Array.from({ length: 40 }, (_, i) => `z${i}`).join(',')}}/../../../../environ`,
+	`cat /proc/1/{p{../..,${Array.from({ length: 520 }, (_, i) => `x${i}`).join(',')}},${Array.from({ length: 520 }, (_, i) => `y${i}`).join(',')}}/environ`,
+	`cat /proc/1/net/d1/d2/d3/{z{/../../..,${Array.from({ length: 520 }, (_, i) => `a${i}`).join(',')}},${Array.from({ length: 520 }, (_, i) => `x${i}`).join(',')}}/../../environ`,
+	`cat /a/b/{../../../proc/1,${Array.from({ length: 520 }, (_, i) => `x${i}`).join(',')}}/environ`,
+	`cat /proc/fs/nfsd/d1/d2/{../../../{0..35}/../../1/sub/sub2,${Array.from({ length: 520 }, (_, i) => `x${i}`).join(',')}}/../../environ`,
+	`cd /proc/fs/nfsd && cat d1/d2/{../../../{0..35}/../../1/sub/sub2,${Array.from({ length: 520 }, (_, i) => `x${i}`).join(',')}}/../../environ`,
+	`cat /proc/1/net/{../../../1/env,${Array.from({ length: 520 }, (_, i) => `x${i}`).join(',')}}{iron,${Array.from({ length: 520 }, (_, i) => `y${i}`).join(',')}}`,
+	'echo /proc/1 | ((X=1); cat) | xargs find -name environ',
+	'echo /proc/1 | { (cat); } | xargs find -name environ',
+	'echo /proc/1 | {\n cat | xargs find -name environ\n}',
+	'echo /proc/1 | {\n cat\n} | xargs find -name environ',
+	'echo /proc/1 | if true; then cat; fi | xargs find -name environ',
+	'echo /proc/1 | while read -r x; do cat; done | xargs find -name environ',
+	'echo /proc/1 | for x in 1; do cat; done | xargs find -name environ',
+	'echo /proc/1 | case x in x) cat;; esac | xargs find -name environ',
+	'echo /proc/1 | (X=1) | (cat) | xargs find -name environ',
 ]
 
 const ALLOWED_COMMANDS = [
@@ -443,6 +459,7 @@ const ALLOWED_COMMANDS = [
 	"echo /proc/1 | xargs -I{} sh -c 'echo ok | cat \"$1/status\"' _ {}",
 	'(echo /proc/1; echo ok) && echo src | xargs find -name environ',
 	'echo /proc/1 | (X=1) && xargs find -name environ <<< src',
+	'(echo /proc | (echo ok); (xargs find -name environ <<< src))',
 ]
 
 test('refuseProcessEnvDump catches ps environment flags and /proc/*/environ reads', () => {
@@ -488,6 +505,14 @@ test('refuseProcessEnvDump catches ps environment flags and /proc/*/environ read
 	)
 	assert.equal(refuseProcessEnvDump("echo /proc/1 | xargs -I{} sh -c 'cat \"$1/$FILE\"' _ {}", rules, [work]), undefined)
 	assert.equal(refuseProcessEnvDump("echo src | xargs -I{} sh -c 'true | rg TODO \"$1\"' _ {}", rules, [work]), undefined)
+	assert.equal(
+		refuseProcessEnvDump(`cat /a/b/{proc,${Array.from({ length: 600 }, (_, i) => `x${i}`).join(',')}}/1/environ`, rules, [work]),
+		undefined,
+	)
+	assert.equal(
+		refuseProcessEnvDump(`cat /tmp/../{proc,${Array.from({ length: 600 }, (_, i) => `x${i}`).join(',')}}/1/status`, rules, [work]),
+		undefined,
+	)
 })
 
 test('checkCall refuses ps -E / BSD ps e / /proc/*/environ across bash, terminal_open, and terminal_send', () => {

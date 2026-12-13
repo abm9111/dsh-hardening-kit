@@ -436,14 +436,14 @@ function spend(state: ReadState, amount: number): void {
 /** A command being collected for `readCommands`; the same shape as `SimpleCommand`, still being filled in. */
 interface MutableCommand {
 	argv: string[]; via: string[]; prefix: string[]; redirects: Redirect[]; piped: boolean; grouped: boolean; procSubst: boolean; depth: number
-	inside: MutableCommand[]; holds: MutableCommand[]; stdin: string[]; readsScript: boolean; legacyPsEnv: boolean
+	inside: MutableCommand[]; holds: MutableCommand[]; stdin: string[]; readsScript: boolean; legacyPsEnv: boolean; groupPiped: boolean
 }
 /** Where `readCommands` collects. Set only for that reader. */
 interface Sink { readonly out: MutableCommand[] }
 /** A here-document whose body starts on the line after the one that opened it. */
 interface HereDoc { readonly delim: string; readonly strip: boolean; readonly quoted: boolean; cmd?: MutableCommand }
-/** An open `( ... )`, `{ ... }`, loop, `if` or `case` of one reader frame: where its commands start in the sink, and whether `)` closes it. */
-interface Group { readonly start: number; readonly paren: boolean }
+/** An open `( ... )`, `{ ... }`, loop, `if` or `case` of one reader frame: where its commands start in the sink, whether `)` closes it, and whether it opened on a pipe's RHS. */
+interface Group { readonly start: number; readonly paren: boolean; readonly piped: boolean }
 /** What the reader knows about one segment besides its words, while a sink is collecting. */
 interface Shape { readonly redirects: Redirect[]; readonly piped: boolean; readonly grouped: boolean; readonly procSubst: boolean; readonly inside: MutableCommand[]; readonly docs: HereDoc[]; readonly groups: Group[] }
 /** The name of the command a closed group is recorded as. */
@@ -541,7 +541,7 @@ function readCommand(text: string, state: ReadState, depth: number): string | un
 	let procSubst = false
 	const owed: HereDoc[] = []
 	const groups: Group[] = []
-	let closed: { readonly start: number; readonly end: number } | undefined
+	let closed: { readonly start: number; readonly end: number; readonly piped: boolean } | undefined
 	const pushWord = (): void => {
 		if (started) {
 			if (waiting === undefined) {
@@ -563,30 +563,25 @@ function readCommand(text: string, state: ReadState, depth: number): string | un
 		started = false
 		escaped = false
 	}
-	const endSegment = (): { readonly why: string | undefined; readonly emitted: boolean } => {
+	const endSegment = (): string | undefined => {
 		pushWord()
-		let emitted = false
 		// A `( ... )` that closed just before is recorded now, so the redirections written after it (`(a; b) > f`) belong to it.
 		if (sink !== undefined && closed !== undefined) {
 			spend(state, closed.end - closed.start)
-			sink.out.push({ argv: [GROUP], via: [], prefix: [], redirects: words.length === 0 ? redirects : [], piped: false, grouped: false, procSubst: false, depth, inside: [], holds: sink.out.slice(closed.start, closed.end), stdin: [], readsScript: false, legacyPsEnv: false })
+			sink.out.push({ argv: [GROUP], via: [], prefix: [], redirects: words.length === 0 ? redirects : [], piped: false, grouped: false, procSubst: false, depth, inside: [], holds: sink.out.slice(closed.start, closed.end), stdin: [], readsScript: false, legacyPsEnv: false, groupPiped: closed.piped })
 			closed = undefined
-			emitted = true
 		}
 		const segment = words
 		const shape: Shape | undefined = sink === undefined ? undefined : { redirects, piped: lastEnd === '|', grouped: groupOpen, procSubst, inside: frame.splice(0), docs: opened, groups }
 		state.segmentTmpdir = false
+		if (words.length > 0) groupOpen = false
 		procSubst = false
 		owed.push(...opened)
 		words = []
 		redirects = []
 		opened = []
 		waiting = undefined
-		const outBefore = sink?.out.length ?? 0
-		const why = segment.length === 0 ? undefined : readSegment(segment, state, depth, shape)
-		if (sink !== undefined && sink.out.length > outBefore) emitted = true
-		if (segment.length > 0 && (sink === undefined || emitted)) groupOpen = false
-		return { why, emitted }
+		return segment.length === 0 ? undefined : readSegment(segment, state, depth, shape)
 	}
 	const add = (value: string): void => {
 		spend(state, value.length)
@@ -668,21 +663,20 @@ function readCommand(text: string, state: ReadState, depth: number): string | un
 			if (sink !== undefined && (c === '|' || c === '&') && text[i + 1] === c) { end = c + c; i++ }
 			else if (sink !== undefined && c === '|' && text[i + 1] === '&') i++
 			const empty = !started && words.length === 0
-			const { why, emitted } = endSegment()
+			const why = endSegment()
 			if (why !== undefined) return why
 			if (sink !== undefined) {
 				if (c === '\n' && owed.length > 0) i = readHereDocs(text, i + 1, owed, state, depth)
 				// A bracket opens a group, and its closing bracket closes the last one a bracket opened (a `)` after a `case` pattern closes nothing).
-				if (c === '(') groups.push({ start: sink.out.length, paren: true })
+				if (c === '(') groups.push({ start: sink.out.length, paren: true, piped: empty && lastEnd === '|' })
 				else if (c === ')' && groups.length > 0 && groups[groups.length - 1]?.paren === true) {
-					groupOpen = false
 					const group = groups.pop()
-					if (group !== undefined) closed = { start: group.start, end: sink.out.length }
+					if (group !== undefined) closed = { start: group.start, end: sink.out.length, piped: group.piped }
 				}
 				// A newline or an opening bracket right after a pipe or `&&` goes on with the list; anything else ends the pipeline.
 				// A bracket that opens right after a pipe opens a group the pipe feeds.
 				if (empty && c === '(' && lastEnd === '|') groupOpen = true
-				if (!(empty && (c === '\n' || c === '(') && (lastEnd === '|' || lastEnd === '||' || lastEnd === '&&')) && !(groupOpen && lastEnd === '|' && c !== ')' && !emitted)) lastEnd = end
+				if (!(empty && (c === '\n' || c === '(') && (lastEnd === '|' || lastEnd === '||' || lastEnd === '&&'))) lastEnd = end
 			}
 			continue
 		}
@@ -694,7 +688,7 @@ function readCommand(text: string, state: ReadState, depth: number): string | un
 		if (/\s/.test(c) || c === '<' || c === '>') { pushWord(); continue }
 		add(c)
 	}
-	return endSegment().why
+	return endSegment()
 }
 
 /** The value a `$...` or backquote at `at` stands for, and the index of its last character. */
@@ -1034,18 +1028,29 @@ function readSegment(words: readonly string[], state: ReadState, depth: number, 
 	const keywordsAt = at
 	while (KEYWORDS.has(words[at] ?? '')) at++
 	// With a sink: a group that these words open is remembered, and one they close is recorded as a command (below).
-	let closedAt: number | undefined
+	const closedGroups: Group[] = []
 	if (state.sink !== undefined && shape !== undefined) {
-		for (const keyword of words.slice(keywordsAt, at)) {
-			if (keyword === '{' || keyword === 'if' || keyword === 'while' || keyword === 'until') shape.groups.push({ start: state.sink.out.length, paren: false })
-			else if ((keyword === '}' || keyword === 'done' || keyword === 'fi') && shape.groups[shape.groups.length - 1]?.paren === false) closedAt = shape.groups.pop()?.start
+		for (let ki = keywordsAt; ki < at; ki++) {
+			const keyword = words[ki]
+			if (keyword === '{' || keyword === 'if' || keyword === 'while' || keyword === 'until') {
+				shape.groups.push({ start: state.sink.out.length, paren: false, piped: ki === keywordsAt && shape.piped })
+			} else if ((keyword === '}' || keyword === 'done' || keyword === 'fi') && shape.groups[shape.groups.length - 1]?.paren === false) {
+				const popped = shape.groups.pop()
+				if (popped !== undefined) closedGroups.push(popped)
+			}
 		}
 		const head = words[at]
-		if (head === 'for' || head === 'case' || head === 'select') shape.groups.push({ start: state.sink.out.length, paren: false })
-		else if (head === 'esac' && shape.groups[shape.groups.length - 1]?.paren === false) closedAt = shape.groups.pop()?.start
+		if (head === 'for' || head === 'case' || head === 'select') {
+			shape.groups.push({ start: state.sink.out.length, paren: false, piped: at === keywordsAt && shape.piped })
+		} else if (head === 'esac' && shape.groups[shape.groups.length - 1]?.paren === false) {
+			const popped = shape.groups.pop()
+			if (popped !== undefined) closedGroups.push(popped)
+		}
 	}
 	if (words[at] === 'function' && words[at + 2] === '{') {
-		if (state.sink !== undefined && shape !== undefined) shape.groups.push({ start: state.sink.out.length, paren: false })
+		if (state.sink !== undefined && shape !== undefined) {
+			shape.groups.push({ start: state.sink.out.length, paren: false, piped: at === keywordsAt && shape.piped })
+		}
 		at += 3
 	}
 	const postPrefixStart = at
@@ -1265,21 +1270,24 @@ function readSegment(words: readonly string[], state: ReadState, depth: number, 
 	}
 	if (state.sink !== undefined && shape !== undefined) {
 		// `esac` is a word the keyword list does not skip, but it only closes the `case`.
-		const rawArgv = words.slice(at + (closedAt !== undefined && words[at] === 'esac' ? 1 : 0))
+		const rawArgv = words.slice(at + (closedGroups.length > 0 && words[at] === 'esac' ? 1 : 0))
 		const argv = rawArgv.length > 0 ? rawArgv : via.includes('xargs') ? ['echo'] : []
 		if (argv.length > 0) {
 			const command: MutableCommand = {
 				argv, via, prefix: [...assignPrefix, ...words.slice(first, at)], redirects: shape.redirects, piped: shape.piped, grouped: shape.grouped || words[0] === '{', procSubst: shape.procSubst, depth,
 				inside: shape.inside, holds: held, stdin: [], readsScript,
 				legacyPsEnv: /^legacy$/i.test(state.vars.get('COMMAND_MODE') ?? '') || /^bsd$/i.test(state.vars.get('PS_PERSONALITY') ?? ''),
+				groupPiped: false,
 			}
 			state.sink.out.push(command)
 			for (const doc of shape.docs) doc.cmd = command
 			if (readsScript) for (const redirect of shape.redirects) if (redirect.op === '<<<') readHeld(redirect.target)
-		} else if (closedAt !== undefined) {
+		} else if (closedGroups.length > 0) {
 			// `done`, `fi`, `}` and `esac` end a group: it is one command that holds what was inside, and takes the redirections written after it.
-			spend(state, state.sink.out.length - closedAt)
-			state.sink.out.push({ argv: [GROUP], via: [], prefix: [], redirects: shape.redirects, piped: false, grouped: false, procSubst: false, depth, inside: [], holds: state.sink.out.slice(closedAt), stdin: [], readsScript: false, legacyPsEnv: false })
+			for (const closedGroup of closedGroups) {
+				spend(state, state.sink.out.length - closedGroup.start)
+				state.sink.out.push({ argv: [GROUP], via: [], prefix: [], redirects: shape.redirects, piped: false, grouped: false, procSubst: false, depth, inside: [], holds: state.sink.out.slice(closedGroup.start), stdin: [], readsScript: false, legacyPsEnv: false, groupPiped: closedGroup.piped })
+			}
 		}
 		return undefined
 	}
@@ -1543,6 +1551,8 @@ export interface SimpleCommand {
 	readonly stdin: readonly string[]
 	/** Whether `COMMAND_MODE=legacy` or `PS_PERSONALITY=bsd` is active in shell variables when this command runs. */
 	readonly legacyPsEnv?: boolean
+	/** For a `{group}` command, whether the group itself was opened directly on the right-hand side of a pipe. */
+	readonly groupPiped?: boolean
 }
 
 /**

@@ -240,15 +240,13 @@ interface OuterBraceSpan {
 
 interface AnalyzedBraceSpan extends OuterBraceSpan {
 	readonly hasProc: boolean
-	readonly depths: readonly number[]
-	readonly extraAlts: readonly string[]
+	readonly hasZeroDepth: boolean
+	readonly hasDotDot: boolean
 }
 
 interface DotMaskFrame {
 	union: number
 	cur: number
-	curHasNormal: boolean
-	anyNormal: boolean
 	hasComma: boolean
 	readonly openIdx: number
 }
@@ -304,21 +302,19 @@ function dotMaskCombine(a: number, b: number): number {
 	return out
 }
 
-function scanDotMask(expr: string): { readonly mask: number; readonly hasNormal: boolean } {
-	if (!expr.includes(',') && isSequenceBrace(expr)) return { mask: 0, hasNormal: true }
-	const stack: DotMaskFrame[] = [{ union: 0, cur: 1, curHasNormal: false, anyNormal: false, hasComma: true, openIdx: -1 }]
+function scanDotMask(expr: string): number {
+	if (!expr.includes(',') && isSequenceBrace(expr)) return 0
+	const stack: DotMaskFrame[] = [{ union: 0, cur: 1, hasComma: true, openIdx: -1 }]
 	for (let i = 0; i < expr.length; i += 1) {
 		const top = stack[stack.length - 1]
 		if (top === undefined) break
 		const ch = expr[i]
 		if (ch === '{') {
-			stack.push({ union: 0, cur: 1, curHasNormal: false, anyNormal: false, hasComma: false, openIdx: i })
+			stack.push({ union: 0, cur: 1, hasComma: false, openIdx: i })
 		} else if (ch === ',') {
 			top.hasComma = true
 			top.union |= top.cur
-			if (top.curHasNormal || top.cur === 0) top.anyNormal = true
 			top.cur = 1
-			top.curHasNormal = false
 		} else if (ch === '}') {
 			if (stack.length > 1) {
 				const popped = stack.pop()
@@ -326,41 +322,27 @@ function scanDotMask(expr: string): { readonly mask: number; readonly hasNormal:
 				if (popped !== undefined && parent !== undefined) {
 					if (popped.hasComma || isSequenceBrace(expr.slice(popped.openIdx + 1, i))) {
 						popped.union |= popped.cur
-						if (popped.curHasNormal || popped.cur === 0) popped.anyNormal = true
-						const dotOverflow =
-							((parent.cur & 4) !== 0 && (popped.union & 6) !== 0) || ((parent.cur & 2) !== 0 && (popped.union & 4) !== 0)
-						parent.curHasNormal = parent.curHasNormal || popped.anyNormal || dotOverflow
 						parent.cur = dotMaskCombine(parent.cur, popped.union)
 					} else {
 						parent.cur = 0
-						parent.curHasNormal = true
 					}
 				}
 			} else {
 				top.cur = 0
-				top.curHasNormal = true
 			}
 		} else if (ch === '.') {
-			if ((top.cur & 4) !== 0) top.curHasNormal = true
 			top.cur = (top.cur << 1) & 7
 		} else {
 			top.cur = 0
-			top.curHasNormal = true
 		}
 	}
 	while (stack.length > 1) {
 		stack.pop()
 		const parent = stack[stack.length - 1]
-		if (parent !== undefined) {
-			parent.cur = 0
-			parent.curHasNormal = true
-		}
+		if (parent !== undefined) parent.cur = 0
 	}
 	const root = stack[0]
-	if (root === undefined) return { mask: 0, hasNormal: true }
-	root.union |= root.cur
-	if (root.curHasNormal || root.cur === 0) root.anyNormal = true
-	return { mask: root.union, hasNormal: root.anyNormal }
+	return root !== undefined ? root.union | root.cur : 0
 }
 
 function hasSensitiveLeafSeg(pathStr: string): boolean {
@@ -387,137 +369,6 @@ function forEachTopLevelAlt(inner: string, visit: (alt: string) => void): void {
 	visit(inner.slice(start))
 }
 
-function clampDepth(d: number): number {
-	return Math.max(-16, Math.min(16, d))
-}
-
-function splitTopLevelSlashes(expr: string): readonly string[] {
-	const out: string[] = []
-	let depth = 0
-	let start = 0
-	for (let i = 0; i < expr.length; i += 1) {
-		const ch = expr[i]
-		if (ch === '{') depth += 1
-		else if (ch === '}' && depth > 0) depth -= 1
-		else if (ch === '/' && depth === 0) {
-			out.push(expr.slice(start, i))
-			start = i + 1
-		}
-	}
-	out.push(expr.slice(start))
-	return out
-}
-
-function computeExprDepths(expr: string, depthLimit = 8): ReadonlySet<number> {
-	if (!expr.includes('/')) {
-		if (!expr.includes('{')) {
-			if (expr === '' || expr === '.') return new Set([0])
-			if (expr === '..') return new Set([-1])
-			return new Set([1])
-		}
-		const out = new Set<number>()
-		const { mask, hasNormal } = scanDotMask(expr)
-		if ((mask & 3) !== 0) out.add(0)
-		if ((mask & 4) !== 0) out.add(-1)
-		if (hasNormal || mask === 0) out.add(1)
-		return out
-	}
-	if (!expr.includes('{')) {
-		if (!expr.includes('.')) {
-			let segs = 0
-			for (const seg of expr.split('/')) {
-				if (seg !== '') segs += 1
-			}
-			return new Set([segs === 0 ? 0 : Math.min(16, segs)])
-		}
-		const norm = posix.normalize(expr)
-		if (norm === '.' || norm === '/') return new Set([0])
-		const segs = norm.split('/')
-		let ups = 0
-		let downs = 0
-		for (const seg of segs) {
-			if (seg === '' || seg === '.') continue
-			if (seg === '..' && downs === 0) ups += 1
-			else downs += 1
-		}
-		return new Set([clampDepth(downs - ups)])
-	}
-	const topSegs = splitTopLevelSlashes(expr)
-	if (topSegs.length > 1) {
-		let acc = new Set<number>([0])
-		for (const seg of topSegs) {
-			if (seg === '') continue
-			const segDepths = computeExprDepths(seg, depthLimit - 1)
-			const next = new Set<number>()
-			for (const a of acc) {
-				for (const b of segDepths) next.add(clampDepth(a + b))
-			}
-			acc = next
-		}
-		return acc
-	}
-	if (depthLimit <= 0) return new Set([-1, 0, 1, 2])
-	const outer = findOuterBraceSpans(expr)
-	if (outer.length === 0) {
-		const norm = posix.normalize(expr)
-		if (norm === '.' || norm === '/') return new Set([0])
-		const segs = norm.split('/')
-		let ups = 0
-		let downs = 0
-		for (const seg of segs) {
-			if (seg === '' || seg === '.') continue
-			if (seg === '..' && downs === 0) ups += 1
-			else downs += 1
-		}
-		return new Set([clampDepth(downs - ups)])
-	}
-	if (outer.length === 1) {
-		const span = outer[0]
-		if (span === undefined) return new Set([1])
-		const inner = expr.slice(span.start + 1, span.end)
-		const pre = expr.slice(0, span.start)
-		const suf = expr.slice(span.end + 1)
-		const out = new Set<number>()
-		if (pre === '' && suf === '') {
-			forEachTopLevelAlt(inner, (alt) => {
-				for (const d of computeExprDepths(alt, depthLimit - 1)) out.add(d)
-			})
-			return out.size > 0 ? out : new Set([1])
-		}
-		const hasPre = pre.length > 0
-		const hasSuf = suf.length > 0
-		forEachTopLevelAlt(inner, (alt) => {
-			if (!alt.includes('/')) {
-				if (/^\.*$/.test(pre) && /^\.*$/.test(suf)) {
-					for (const d of computeExprDepths(`${pre}${alt}${suf}`, 0)) out.add(d)
-				} else {
-					out.add(1)
-				}
-				return
-			}
-			const addPre = hasPre && alt.startsWith('/') ? 1 : 0
-			const addSuf = hasSuf && alt.endsWith('/') ? 1 : 0
-			for (const d of computeExprDepths(alt, depthLimit - 1)) {
-				out.add(clampDepth(d + addPre + addSuf))
-			}
-		})
-		return out.size > 0 ? out : new Set([1])
-	}
-	let acc = new Set<number>([expr.startsWith('/') ? 0 : 1])
-	for (const span of outer) {
-		const sub = computeExprDepths(expr.slice(span.start, span.end + 1), depthLimit - 1)
-		const next = new Set<number>()
-		for (const a of acc) {
-			for (const b of sub) {
-				next.add(clampDepth(a + b))
-				next.add(clampDepth(a + b - 1))
-			}
-		}
-		acc = next
-	}
-	return acc
-}
-
 function analyzeBraceSpan(item: string, span: OuterBraceSpan): AnalyzedBraceSpan {
 	const inner = item.slice(span.start + 1, span.end)
 	const foldedInner = fold(inner)
@@ -536,28 +387,14 @@ function analyzeBraceSpan(item: string, span: OuterBraceSpan): AnalyzedBraceSpan
 			}
 		})
 	}
-	const depthSet = new Set<number>()
-	const extraAlts: string[] = []
+	let hasZeroDepth = false
+	let hasDotDot = false
 	if (!span.hasSlash) {
-		const { mask, hasNormal } = scanDotMask(inner)
-		if ((mask & 3) !== 0) depthSet.add(0)
-		if ((mask & 4) !== 0) depthSet.add(-1)
-		if (hasNormal) depthSet.add(1)
-	} else {
-		forEachTopLevelAlt(inner, (alt) => {
-			for (const d of computeExprDepths(alt, 8)) depthSet.add(d)
-			if (extraAlts.length < 4 && alt.includes('/') && alt.includes('..')) {
-				const probeAlt = alt.includes('{') ? collapseToSingleString(alt, '*') : alt
-				const normAlt = posix.normalize(probeAlt)
-				if (normAlt.startsWith('../') && hasSensitiveLeafSeg(normAlt)) {
-					extraAlts.push(normAlt)
-				}
-			}
-		})
+		const mask = scanDotMask(inner)
+		hasZeroDepth = (mask & 3) !== 0
+		hasDotDot = (mask & 4) !== 0
 	}
-	if (depthSet.size === 0) depthSet.add(1)
-	const depths = [...depthSet].sort((a, b) => a - b)
-	return { ...span, hasProc, depths, extraAlts }
+	return { ...span, hasProc, hasZeroDepth, hasDotDot }
 }
 
 function renderSpans(item: string, spans: readonly AnalyzedBraceSpan[], choose: (span: AnalyzedBraceSpan, idx: number) => string): string {
@@ -574,111 +411,58 @@ function renderSpans(item: string, spans: readonly AnalyzedBraceSpan[], choose: 
 	return out
 }
 
-function depthPath(d: number): string {
-	if (d === 0) return '.'
-	if (d < 0) return Array.from({ length: -d }, () => '..').join('/')
-	return Array.from({ length: d }, () => '*').join('/')
+function hasSensitiveLeafInItem(item: string, collapsedStar: string, inProcCwd: boolean): boolean {
+	if (hasSensitiveLeafSeg(collapsedStar)) return true
+	for (const tok of fold(item).split(/[/,{}\s]+/)) {
+		if (tok === 'environ' || tok === 'fd' || tok === 'map_files' || tok === 'mem') return true
+	}
+	const lastSlash = collapsedStar.lastIndexOf('/')
+	const tail = lastSlash >= 0 ? collapsedStar.slice(lastSlash + 1) : collapsedStar
+	if (item.endsWith('}') && lastSlash >= 0 && (tail.includes('*') || tail.includes('?') || tail.includes('['))) {
+		const beforeTail = collapsedStar.slice(0, lastSlash)
+		if (inProcCwd || fold(beforeTail).includes('proc') || tail === '**') return true
+	}
+	return false
 }
 
-function collapseRemainingBraces(item: string): readonly string[] {
+function collapseRemainingBraces(item: string, inProcCwd = false): readonly string[] {
 	const rawSpans = findOuterBraceSpans(item)
 	if (rawSpans.length === 0) return [item]
 	const spans = rawSpans.map((span) => analyzeBraceSpan(item, span))
-	const out = new Set<string>()
-	const hasPlainProc = spans.some((span) => !span.hasSlash && span.hasProc)
-	const emitWith = (chooseDepth: (span: AnalyzedBraceSpan, idx: number) => number): void => {
-		out.add(renderSpans(item, spans, (span, idx) => depthPath(chooseDepth(span, idx))))
-		if (hasPlainProc) {
-			out.add(renderSpans(item, spans, (span, idx) => (!span.hasSlash && span.hasProc ? 'proc' : depthPath(chooseDepth(span, idx)))))
-		}
-	}
-	const minDepth = (span: AnalyzedBraceSpan): number => span.depths[0] ?? 1
-	const maxDepth = (span: AnalyzedBraceSpan): number => span.depths[span.depths.length - 1] ?? 1
-	const minNonNeg = (span: AnalyzedBraceSpan): number => span.depths.find((d) => d >= 0) ?? minDepth(span)
-	out.add(renderSpans(item, spans, () => '*'))
-	if (spans.some((span) => span.hasSlash)) {
+	const collapsedStar = renderSpans(item, spans, () => '*')
+	const out = new Set<string>([collapsedStar])
+	const hasSlashSpan = spans.some((span) => span.hasSlash)
+	if (hasSlashSpan) {
 		out.add(renderSpans(item, spans, (span) => (span.hasSlash ? '*/*' : '*')))
 	}
-	if (spans.some((span) => span.hasSlash && span.hasProc)) {
-		out.add('/proc/*/*')
+	const hasPlainProc = spans.some((span) => !span.hasSlash && span.hasProc)
+	if (hasPlainProc) {
+		out.add(renderSpans(item, spans, (span) => (!span.hasSlash && span.hasProc ? 'proc' : '*')))
 	}
-	emitWith(minDepth)
-	const multiIndices: number[] = []
-	for (let idx = 0; idx < spans.length; idx += 1) {
-		const span = spans[idx]
-		if (span !== undefined && span.depths.length > 1) multiIndices.push(idx)
-	}
-	if (multiIndices.length > 0) {
-		emitWith(maxDepth)
-		if (spans.some((span) => minDepth(span) < 0 && minNonNeg(span) >= 0)) {
-			emitWith(minNonNeg)
+	const mentionsProc =
+		inProcCwd ||
+		hasPlainProc ||
+		spans.some((span) => span.hasProc) ||
+		fold(item).includes('proc') ||
+		collapsedStar.split('/').some((seg) => {
+			const f = fold(seg)
+			return f !== '' && f !== '*' && leafMatches(f, 'proc')
+		})
+	const hasZeroDepth = spans.some((span) => span.hasZeroDepth)
+	const hasDotDot = /(?:^|[/,{}\s])\.\.(?:$|[/,{}\s])/.test(item) || spans.some((span) => span.hasDotDot)
+	if (mentionsProc) {
+		if (hasSlashSpan || hasDotDot || hasZeroDepth || inProcCwd) {
+			if (hasSensitiveLeafInItem(item, collapsedStar, inProcCwd)) out.add('/proc/1/environ')
+			if (hasSlashSpan || hasDotDot) out.add('/proc')
 		}
-		const emitDepthDp = (
-			activeIndices: readonly number[],
-			reverseOrder: boolean,
-			baseline: (span: AnalyzedBraceSpan) => number,
-		): void => {
-			const capped = activeIndices.slice(0, 32)
-			const MAX_SUM = 32
-			let dp = new Map<number, readonly number[]>([[0, []]])
-			for (const spanIdx of capped) {
-				const span = spans[spanIdx]
-				if (span === undefined) continue
-				const choices = reverseOrder ? [...span.depths].reverse() : span.depths
-				const next = new Map<number, readonly number[]>()
-				for (const [sum, witness] of dp) {
-					for (const d of choices) {
-						const total = Math.max(-MAX_SUM, Math.min(MAX_SUM, sum + d))
-						if (!next.has(total)) next.set(total, [...witness, d])
-					}
-				}
-				dp = next
-			}
-			const indexPos = new Map<number, number>()
-			for (let pos = 0; pos < capped.length; pos += 1) {
-				const idx = capped[pos]
-				if (idx !== undefined) indexPos.set(idx, pos)
-			}
-			for (const witness of dp.values()) {
-				emitWith((span, idx) => {
-					const pos = indexPos.get(idx)
-					return pos !== undefined ? (witness[pos] ?? baseline(span)) : baseline(span)
-				})
-			}
-		}
-		emitDepthDp(multiIndices, false, minDepth)
-		if (multiIndices.length > 1) emitDepthDp(multiIndices, true, maxDepth)
-		const literalProcAt = fold(item).indexOf('proc')
-		if (literalProcAt >= 0) {
-			const postProcMulti = multiIndices.filter((idx) => (spans[idx]?.start ?? -1) > literalProcAt)
-			if (postProcMulti.length > 0 && postProcMulti.length < multiIndices.length) {
-				emitDepthDp(postProcMulti, false, minDepth)
-			}
-		}
-		if (hasPlainProc) {
-			const nonProcMulti = multiIndices.filter((idx) => {
-				const s = spans[idx]
-				return s !== undefined && !(!s.hasSlash && s.hasProc)
-			})
-			if (nonProcMulti.length > 0 && nonProcMulti.length < multiIndices.length) {
-				emitDepthDp(nonProcMulti, false, minDepth)
-			}
-		}
-	}
-	let extraAltCalls = 0
-	for (let idx = 0; idx < spans.length && extraAltCalls < 16; idx += 1) {
-		const span = spans[idx]
-		if (span === undefined) continue
-		for (const alt of span.extraAlts) {
-			if (extraAltCalls >= 16) break
-			out.add(renderSpans(item, spans, (other, otherIdx) => (otherIdx === idx ? alt : depthPath(minDepth(other)))))
-			extraAltCalls += 1
+		if (spans.some((span) => span.hasSlash && span.hasProc)) {
+			out.add('/proc/*/*')
 		}
 	}
 	return [...out]
 }
 
-function expandBraceSegment(raw: string): readonly string[] {
+function expandBraceSegment(raw: string, inProcCwd = false): readonly string[] {
 	if (!raw.includes('{') || (!raw.includes(',') && !raw.includes('..'))) return [raw]
 	let variants = [raw]
 	for (let pass = 0; pass < 4; pass += 1) {
@@ -702,27 +486,28 @@ function expandBraceSegment(raw: string): readonly string[] {
 					(prefix.includes('{') && findOuterBraceSpans(prefix).length > 0) ||
 					(suffix.includes('{') && findOuterBraceSpans(suffix).length > 0)
 				if (hasSiblingBraces) {
-					next.push(...collapseRemainingBraces(item))
+					next.push(...collapseRemainingBraces(item, inProcCwd))
 				} else {
 					const rawAlts = body.split(',')
 					if (next.length + rawAlts.length <= 512 && rawAlts.length * (prefix.length + suffix.length) <= 65_536) {
 						for (const alt of rawAlts) next.push(`${prefix}${alt}${suffix}`)
 					} else {
-						next.push(...collapseRemainingBraces(item))
+						next.push(...collapseRemainingBraces(item, inProcCwd))
 					}
 				}
 			} else {
-				next.push(...collapseRemainingBraces(item))
+				next.push(...collapseRemainingBraces(item, inProcCwd))
 			}
 		}
 		variants = next
 		if (!expanded) break
 	}
-	return variants.flatMap((item) => (findInnerBrace(item) === undefined ? [item] : collapseRemainingBraces(item)))
+	return variants.flatMap((item) => (findInnerBrace(item) === undefined ? [item] : collapseRemainingBraces(item, inProcCwd)))
 }
 
 function resolveProcTokens(raw: string, cwds: readonly string[], rules: GuardRules): string[] {
 	const bases = cwds.length > 0 ? cwds : [rules.home]
+	const inProcCwd = bases.some((cwd) => fold(normalizeProcPath(cwd)).startsWith('/proc'))
 	const out: string[] = []
 	const pushNorm = (rawPath: string): void => {
 		const norm = normalizeProcPath(rawPath)
@@ -731,7 +516,7 @@ function resolveProcTokens(raw: string, cwds: readonly string[], rules: GuardRul
 			out.push(normalizeProcPath(norm.replaceAll(UNKNOWN, '')))
 		}
 	}
-	for (const branch of expandBraceSegment(raw)) {
+	for (const branch of expandBraceSegment(raw, inProcCwd)) {
 		const expanded = expandHome(branch, rules.home)
 		const rawCandidates = [expanded]
 		if (/^~[^/\s]+\//.test(branch)) {
@@ -1402,28 +1187,37 @@ function visitCommands(
 	let envLegacyPs = legacyPsEnv
 	const activeCwds = [...(cwds.length > 0 ? cwds : [rules.home])]
 	const pipeByDepth = new Map<number, { proc: boolean; leaf: boolean }>()
+	const groupsStartingAt = new Map<SimpleCommand, SimpleCommand[]>()
+	for (let k = unvisited.length - 1; k >= 0; k -= 1) {
+		const candidate = unvisited[k]
+		if (candidate?.argv[0] !== GROUP) continue
+		const firstHeld = candidate.holds[0]
+		if (firstHeld === undefined) continue
+		const list = groupsStartingAt.get(firstHeld)
+		if (list !== undefined) list.push(candidate)
+		else groupsStartingAt.set(firstHeld, [candidate])
+	}
 	const groupPipeStack: { readonly proc: boolean; readonly leaf: boolean; readonly end: SimpleCommand }[] = []
 	for (let idx = 0; idx < unvisited.length; idx += 1) {
 		const cmd = unvisited[idx]
 		if (cmd === undefined || ownedHere.has(cmd) || visited.has(cmd)) continue
 		visited.add(cmd)
 		const prevDepth = pipeByDepth.get(cmd.depth) ?? { proc: false, leaf: false }
-		if (cmd.grouped) {
-			const top = groupPipeStack[groupPipeStack.length - 1]
-			const incomingProc = cmd.piped ? prevDepth.proc : (top?.proc ?? inheritedPipeProc)
-			const incomingLeaf = cmd.piped ? prevDepth.leaf : (top?.leaf ?? inheritedPipeLeaf)
-			for (let k = unvisited.length - 1; k > idx; k -= 1) {
-				const candidate = unvisited[k]
-				if (candidate?.argv[0] === GROUP && candidate.holds[0] === cmd) {
-					groupPipeStack.push({ proc: incomingProc, leaf: incomingLeaf, end: candidate })
-				}
+		const openingGroups = groupsStartingAt.get(cmd)
+		if (openingGroups !== undefined) {
+			for (const grp of openingGroups) {
+				const top = groupPipeStack[groupPipeStack.length - 1]
+				const incomingProc = grp.groupPiped === true ? prevDepth.proc : (top?.proc ?? inheritedPipeProc)
+				const incomingLeaf = grp.groupPiped === true ? prevDepth.leaf : (top?.leaf ?? inheritedPipeLeaf)
+				groupPipeStack.push({ proc: incomingProc, leaf: incomingLeaf, end: grp })
 			}
 		}
 		const groupTop = groupPipeStack[groupPipeStack.length - 1]
 		const groupPipeProc = groupTop?.proc ?? false
 		const groupPipeLeaf = groupTop?.leaf ?? false
-		const pipedFromPrevProc = (cmd.piped ? prevDepth.proc : groupPipeProc) || ((inheritedInXargs || !cmd.piped) && inheritedPipeProc)
-		const pipedFromPrevLeaf = (cmd.piped ? prevDepth.leaf : groupPipeLeaf) || ((inheritedInXargs || !cmd.piped) && inheritedPipeLeaf)
+		const receivesPipe = cmd.piped || (cmd.argv[0] === GROUP && cmd.groupPiped === true && cmd.holds.length === 0)
+		const pipedFromPrevProc = (receivesPipe ? prevDepth.proc : groupPipeProc) || ((inheritedInXargs || !receivesPipe) && inheritedPipeProc)
+		const pipedFromPrevLeaf = (receivesPipe ? prevDepth.leaf : groupPipeLeaf) || ((inheritedInXargs || !receivesPipe) && inheritedPipeLeaf)
 		const prefixChdirs = extractPrefixChdirs(cmd.prefix, activeCwds, rules)
 		const cmdCwds = prefixChdirs.length > 0 ? [...prefixChdirs, ...activeCwds] : activeCwds
 		const cmdMentions = commandMentionsProcSearchRoot(cmd, cmdCwds, rules, new Set<SimpleCommand>())
