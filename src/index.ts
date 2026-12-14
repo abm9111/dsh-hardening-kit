@@ -49,7 +49,7 @@ import { DEFAULT_LIMITS, fetchNeedsApproval, refusePrivateFetch, type FetchAsk, 
 export { installNetfence, parseNetfence, resolveNetfence, type NetfenceConfig, type ResolvedNetfence, type SubprocessServiceLike, type SubprocessSpawnSpec } from './netfence.ts'
 
 export const name = 'dsh-hardening-kit'
-export const VERSION = '0.2.0'
+export const VERSION = '0.2.1'
 /** Empty on purpose: see "Guarding the guard" above. */
 export const inject: readonly string[] = []
 

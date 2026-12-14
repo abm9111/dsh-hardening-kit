@@ -911,7 +911,7 @@ test('status.json reports protectWrite patterns and noEscalation', () => {
 	const status = mounted.status()
 	assert.equal(status.protectWrite, 2)
 	assert.equal(status.noEscalation, true)
-	assert.equal(status.version, '0.2.0')
+	assert.equal(status.version, '0.2.1')
 })
 
 test('dump: configList, configFlag, and guardConfigWarnings read a row config', async () => {
