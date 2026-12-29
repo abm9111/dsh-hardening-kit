@@ -2,7 +2,7 @@
   "private": true,
   "description": "sandbox-runtime for the CI sandbox tests; a package file so Dependabot can raise it",
   "dependencies": {
-    "@anthropic-ai/sandbox-runtime": "0.0.83"
+    "@anthropic-ai/sandbox-runtime": "0.0.84"
   },
   "overrides": {
     "node-forge": "1.4.4"
